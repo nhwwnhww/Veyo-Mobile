@@ -178,12 +178,25 @@ public final class AVFoundationFrameDecoder: VideoFrameDecoder {
         return (decoder, initialFrame)
     }
 
+    #if os(iOS)
+    private nonisolated static let audioSessionQueue = DispatchQueue(
+        label: "com.veyo.mobile.audioSession",
+        qos: .userInitiated
+    )
+
+    private nonisolated static func configureAudioSessionAsync() {
+        audioSessionQueue.async {
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .moviePlayback)
+            try? session.setActive(true)
+        }
+    }
+    #endif
+
     public func play() {
         guard !isClosed else { return }
         #if os(iOS)
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .moviePlayback)
-        try? session.setActive(true)
+        Self.configureAudioSessionAsync()
         #endif
         if currentTimeSeconds >= max(0, durationSeconds - 0.05) {
             player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)

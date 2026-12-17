@@ -111,32 +111,236 @@ public struct ProjectMediaEntry: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+/// Transition style placed at the cut boundary between two adjacent Workspace timeline clips.
+public enum WorkspaceTransitionStyle: String, Codable, CaseIterable, Identifiable, Equatable, Sendable {
+    case none
+    case crossDissolve
+    case dipToBlack
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .none: "无转场"
+        case .crossDissolve: "叠化"
+        case .dipToBlack: "黑场"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .none: "circle.fill"
+        case .crossDissolve: "square.on.square.intersection.dashed"
+        case .dipToBlack: "circle.lefthalf.filled"
+        }
+    }
+}
+
+/// A single non-destructive clip instance placed on the project's Workspace multi-clip timeline.
+public struct WorkspaceTimelineClip: Identifiable, Codable, Equatable, Sendable {
+    public let id: UUID
+    public var mediaItemID: UUID
+    public var sourceStartSeconds: Double
+    public var sourceEndSeconds: Double
+    public var speed: Double
+    public var volume: Double
+    public var transitionToNext: WorkspaceTransitionStyle
+    public var transitionDurationSeconds: Double
+
+    public init(
+        id: UUID = UUID(),
+        mediaItemID: UUID,
+        sourceStartSeconds: Double = 0,
+        sourceEndSeconds: Double = 3.0,
+        speed: Double = 1.0,
+        volume: Double = 1.0,
+        transitionToNext: WorkspaceTransitionStyle = .none,
+        transitionDurationSeconds: Double = 0.4
+    ) {
+        self.id = id
+        self.mediaItemID = mediaItemID
+        self.sourceStartSeconds = max(0, sourceStartSeconds)
+        self.sourceEndSeconds = max(self.sourceStartSeconds + 0.1, sourceEndSeconds)
+        self.speed = min(max(speed, 0.25), 4.0)
+        self.volume = min(max(volume, 0.0), 1.0)
+        self.transitionToNext = transitionToNext
+        self.transitionDurationSeconds = min(max(transitionDurationSeconds, 0.1), 1.5)
+    }
+
+    public var sourceDurationSeconds: Double {
+        max(0.1, sourceEndSeconds - sourceStartSeconds)
+    }
+
+    public var timelineDurationSeconds: Double {
+        max(0.1, sourceDurationSeconds / max(0.25, speed))
+    }
+}
+
+/// Non-destructive multi-clip timeline sequence persisted inside `.veyoproj.json`.
+public struct WorkspaceTimelineSequence: Codable, Equatable, Sendable {
+    public var clips: [WorkspaceTimelineClip]
+
+    public static let empty = WorkspaceTimelineSequence(clips: [])
+
+    public init(clips: [WorkspaceTimelineClip] = []) {
+        self.clips = clips
+    }
+
+    public var totalDurationSeconds: Double {
+        clips.reduce(0) { $0 + $1.timelineDurationSeconds }
+    }
+
+    public func startTime(for clipID: UUID) -> Double? {
+        var cursor: Double = 0
+        for clip in clips {
+            if clip.id == clipID { return cursor }
+            cursor += clip.timelineDurationSeconds
+        }
+        return nil
+    }
+
+    public func endTime(for clipID: UUID) -> Double? {
+        guard let start = startTime(for: clipID),
+              let clip = clips.first(where: { $0.id == clipID }) else { return nil }
+        return start + clip.timelineDurationSeconds
+    }
+
+    public struct HitResult: Equatable, Sendable {
+        public let clip: WorkspaceTimelineClip
+        public let index: Int
+        public let clipStartOnTimeline: Double
+        public let localTimelineOffset: Double
+        public let sourceTimeSeconds: Double
+    }
+
+    public func hitTest(timelineSeconds: Double) -> HitResult? {
+        guard !clips.isEmpty else { return nil }
+        let clamped = max(0, timelineSeconds)
+        var cursor: Double = 0
+        for (idx, clip) in clips.enumerated() {
+            let dur = clip.timelineDurationSeconds
+            let end = cursor + dur
+            if clamped < end || idx == clips.count - 1 {
+                let localOffset = min(max(0, clamped - cursor), dur)
+                let srcTime = min(
+                    clip.sourceEndSeconds,
+                    clip.sourceStartSeconds + localOffset * max(0.25, clip.speed)
+                )
+                return HitResult(
+                    clip: clip,
+                    index: idx,
+                    clipStartOnTimeline: cursor,
+                    localTimelineOffset: localOffset,
+                    sourceTimeSeconds: srcTime
+                )
+            }
+            cursor = end
+        }
+        return nil
+    }
+}
+
+/// Project-level workflow mode controlling whether the multi-clip `Workspace` timeline tab is enabled.
+public enum ProjectWorkflowMode: String, Codable, CaseIterable, Identifiable, Equatable, Sendable {
+    case photo
+    case video
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .photo: "照片暗房"
+        case .video: "视频工作流"
+        }
+    }
+
+    public var shortBadge: String {
+        switch self {
+        case .photo: "照片"
+        case .video: "视频"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .photo: "精简界面 · 专注照片调色与遮罩"
+        case .video: "完整流程 · 含 Workspace 多片段时间线"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .photo: "camera.aperture"
+        case .video: "film.stack"
+        }
+    }
+}
+
 /// Pure-index project file referencing external USB-C / Files / Photos media with zero file duplication.
 public struct VeyoProject: Identifiable, Codable, Equatable, Sendable {
     public let id: UUID
     public var name: String
+    public var workflowMode: ProjectWorkflowMode
     public let createdAt: Date
     public var updatedAt: Date
     public var folderBookmarks: [String: Data]
     public var entries: [ProjectMediaEntry]
     public var coverEntryID: UUID?
+    public var workspaceTimeline: WorkspaceTimelineSequence
 
     public init(
         id: UUID = UUID(),
         name: String,
+        workflowMode: ProjectWorkflowMode = .video,
         createdAt: Date = Date(),
         updatedAt: Date = Date(),
         folderBookmarks: [String: Data] = [:],
         entries: [ProjectMediaEntry] = [],
-        coverEntryID: UUID? = nil
+        coverEntryID: UUID? = nil,
+        workspaceTimeline: WorkspaceTimelineSequence = .empty
     ) {
         self.id = id
         self.name = name
+        self.workflowMode = workflowMode
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.folderBookmarks = folderBookmarks
         self.entries = entries
         self.coverEntryID = coverEntryID
+        self.workspaceTimeline = workspaceTimeline
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case workflowMode
+        case createdAt
+        case updatedAt
+        case folderBookmarks
+        case entries
+        case coverEntryID
+        case workspaceTimeline
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.createdAt = try container.decode(Date.self, forKey: .createdAt)
+        self.updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        self.folderBookmarks = try container.decodeIfPresent([String: Data].self, forKey: .folderBookmarks) ?? [:]
+        let decodedEntries = try container.decodeIfPresent([ProjectMediaEntry].self, forKey: .entries) ?? []
+        self.entries = decodedEntries
+        self.coverEntryID = try container.decodeIfPresent(UUID.self, forKey: .coverEntryID)
+        let decodedTimeline = try container.decodeIfPresent(WorkspaceTimelineSequence.self, forKey: .workspaceTimeline) ?? .empty
+        self.workspaceTimeline = decodedTimeline
+        if let explicitMode = try container.decodeIfPresent(ProjectWorkflowMode.self, forKey: .workflowMode) {
+            self.workflowMode = explicitMode
+        } else if !decodedEntries.isEmpty && decodedEntries.allSatisfy({ $0.assetType == .photo }) && decodedTimeline.clips.isEmpty {
+            self.workflowMode = .photo
+        } else {
+            self.workflowMode = .video
+        }
     }
 
     /// Trims leading/trailing whitespace and returns `nil` when blank (enforcing mandatory naming).

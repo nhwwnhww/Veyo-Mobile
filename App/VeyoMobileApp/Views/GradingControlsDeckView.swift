@@ -124,6 +124,7 @@ struct GradingControlsDeckView: View {
     private enum VideoDeckMode: String, CaseIterable, Identifiable {
         case lut
         case grade
+        case trim
         case rating
 
         var id: String { rawValue }
@@ -132,6 +133,7 @@ struct GradingControlsDeckView: View {
             switch self {
             case .lut: return "LUT"
             case .grade: return "调色"
+            case .trim: return "剪辑"
             case .rating: return "评分"
             }
         }
@@ -140,6 +142,7 @@ struct GradingControlsDeckView: View {
             switch self {
             case .lut: return "cube.transparent"
             case .grade: return "slider.horizontal.3"
+            case .trim: return "scissors"
             case .rating: return "star.fill"
             }
         }
@@ -153,6 +156,11 @@ struct GradingControlsDeckView: View {
     @Binding var selectedPointColorID: UUID?
     let importedLUTs: [ImportedVideoLUT]
     let rating: Int
+    let durationSeconds: Double
+    let currentTimeSeconds: Double
+    let fps: Double
+    let isPlaying: Bool
+    let trimFilmstrip: [UIImage]
     let isDrawerExpanded: Bool
     let isEnabled: Bool
     let hasSelectedItem: Bool
@@ -179,6 +187,16 @@ struct GradingControlsDeckView: View {
     let onDeletePointColorSwatch: (UUID) -> Void
     let onResetPointColor: () -> Void
     let onCommitColorTools: () -> Void
+    let onLoadTrimFilmstrip: () -> Void
+    let onTogglePlay: () -> Void
+    let onUpdateTrimRange: (Double, Double, Double?) -> Void
+    let onCommitTrimRange: (Double?) -> Void
+    let onScrubStart: () -> Void
+    let onScrubChange: (Double) -> Void
+    let onScrubEnd: (Double) -> Void
+    let onSetTrimStartToCurrent: () -> Void
+    let onSetTrimEndToCurrent: () -> Void
+    let onResetTrimRange: () -> Void
 
     @State private var activeMode: VideoDeckMode = .lut
     @Namespace private var videoDeckModeNamespace
@@ -192,53 +210,62 @@ struct GradingControlsDeckView: View {
         grade.inputProfile != .off || grade.lookPresetID != nil
     }
 
+    private var isVideoTrimmed: Bool {
+        grade.trimRange.isTrimmed(forDuration: durationSeconds)
+    }
+
     var body: some View {
         VStack(spacing: isDrawerExpanded ? 10 : 0) {
             DevelopDrawerGrabber(
                 isExpanded: isDrawerExpanded,
-                collapsedTitle: "LUT / 调色 / 评分",
+                collapsedTitle: "LUT / 调色 / 剪辑 / 评分",
                 onSetExpanded: onToggleDrawer
             )
 
             if isDrawerExpanded {
                 VStack(spacing: 10) {
-                    // Mode switcher row: LUT | 调色 | 评分
-                    HStack(spacing: 8) {
-                        ForEach(VideoDeckMode.allCases) { mode in
-                            let selected = activeMode == mode
-                            Button {
-                                withAnimation(.developPanelSpring) {
-                                    activeMode = mode
-                                }
-                                if mode != .grade {
-                                    if isSamplingPointColor {
-                                        onToggleSamplingPointColor(false)
-                                    }
-                                    if isVisualizingPointColorRange {
-                                        onToggleVisualizePointColorRange()
-                                    }
-                                }
-                            } label: {
-                                Label(mode.title, systemImage: mode.icon)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(selected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background {
-                                        if selected {
-                                            Capsule()
-                                                .fill(VeyoTheme.activePill)
-                                                .matchedGeometryEffect(id: "videoDeckModePill", in: videoDeckModeNamespace)
-                                        } else {
-                                            Capsule()
-                                                .fill(VeyoTheme.controlSurface)
+                    // Mode switcher row: LUT | 调色 | 剪辑 | 评分
+                    HStack(spacing: 6) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(VideoDeckMode.allCases) { mode in
+                                    let selected = activeMode == mode
+                                    Button {
+                                        withAnimation(.developPanelSpring) {
+                                            activeMode = mode
                                         }
+                                        if mode == .trim {
+                                            onLoadTrimFilmstrip()
+                                        }
+                                        if mode != .grade {
+                                            if isSamplingPointColor {
+                                                onToggleSamplingPointColor(false)
+                                            }
+                                            if isVisualizingPointColorRange {
+                                                onToggleVisualizePointColorRange()
+                                            }
+                                        }
+                                    } label: {
+                                        Label(mode.title, systemImage: mode.icon)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(selected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background {
+                                                if selected {
+                                                    Capsule()
+                                                        .fill(VeyoTheme.activePill)
+                                                        .matchedGeometryEffect(id: "videoDeckModePill", in: videoDeckModeNamespace)
+                                                } else {
+                                                    Capsule()
+                                                        .fill(VeyoTheme.controlSurface)
+                                                }
+                                            }
                                     }
+                                    .buttonStyle(.plain)
+                                }
                             }
-                            .buttonStyle(.plain)
                         }
-
-                        Spacer()
 
                         if activeMode == .lut {
                             Button {
@@ -259,6 +286,15 @@ struct GradingControlsDeckView: View {
                                     .foregroundStyle(!grade.basic.isDefault ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
                             }
                             .disabled(!isEnabled || grade.basic.isDefault)
+                        } else if activeMode == .trim {
+                            Button {
+                                onResetTrimRange()
+                            } label: {
+                                Label("重置剪辑", systemImage: "arrow.counterclockwise")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(isVideoTrimmed ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                            }
+                            .disabled(!isEnabled || !isVideoTrimmed)
                         }
                     }
                     .padding(.horizontal, 2)
@@ -270,6 +306,29 @@ struct GradingControlsDeckView: View {
                     case .grade:
                         videoGradingContent
                             .transition(.opacity)
+                    case .trim:
+                        let bounds = grade.trimRange.resolved(forDuration: durationSeconds)
+                        VideoTrimPanelView(
+                            duration: durationSeconds,
+                            currentTime: currentTimeSeconds,
+                            fps: fps,
+                            trimStart: bounds.start,
+                            trimEnd: bounds.end,
+                            isTrimmed: isVideoTrimmed,
+                            isPlaying: isPlaying,
+                            isEnabled: isEnabled,
+                            filmstrip: trimFilmstrip,
+                            onLoadFilmstrip: onLoadTrimFilmstrip,
+                            onTogglePlay: onTogglePlay,
+                            onUpdateTrim: onUpdateTrimRange,
+                            onCommitTrim: onCommitTrimRange,
+                            onScrubStart: onScrubStart,
+                            onScrubChange: onScrubChange,
+                            onScrubEnd: onScrubEnd,
+                            onSetStartToCurrent: onSetTrimStartToCurrent,
+                            onSetEndToCurrent: onSetTrimEndToCurrent
+                        )
+                        .transition(.opacity)
                     case .rating:
                         DevelopRatingPanelView(
                             rating: rating,
@@ -581,7 +640,44 @@ struct GradingControlsDeckView: View {
     }
 
     private var videoBasicGradingContent: some View {
-        VStack(spacing: 12) {
+        let activeGroup = selectedParameter.group
+
+        return VStack(spacing: 10) {
+            // 0. 3-Module Switcher: 白平衡 | 色调 | 偏好
+            HStack(spacing: 6) {
+                ForEach(BasicGradeGroup.allCases) { group in
+                    let isSelected = activeGroup == group
+                    let groupModified = GradeParameter.parameters(in: group).contains { abs(grade.basic[$0]) > 1e-4 }
+                    Button {
+                        if group != activeGroup, let first = GradeParameter.parameters(in: group).first {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            withAnimation(.developPanelSpring) {
+                                selectedParameter = first
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(group.title)
+                                .font(.caption2.weight(isSelected ? .bold : .medium))
+                            if groupModified {
+                                Circle()
+                                    .fill(isSelected ? VeyoTheme.onActivePill : VeyoTheme.accent)
+                                    .frame(width: 4, height: 4)
+                            }
+                        }
+                        .foregroundStyle(isSelected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                        .background(
+                            isSelected ? VeyoTheme.activePill : VeyoTheme.controlSurface,
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!isEnabled)
+                }
+            }
+
             // 1. Single Precision Slider + Reset Current
             VStack(spacing: 6) {
                 HStack {
@@ -624,10 +720,10 @@ struct GradingControlsDeckView: View {
                     .stroke(VeyoTheme.border, lineWidth: 1)
             )
 
-            // 2. Horizontal Parameter Icon Switcher
+            // 2. Horizontal Parameter Icon Switcher (filtered by active 3-module group)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(GradeParameter.allCases) { param in
+                    ForEach(GradeParameter.parameters(in: activeGroup)) { param in
                         let isSelected = selectedParameter == param
                         let isModified = abs(grade.basic[param]) > 1e-4
                         Button {
@@ -638,7 +734,7 @@ struct GradingControlsDeckView: View {
                                     Image(systemName: param.systemImage)
                                         .font(.system(size: 16, weight: .medium))
                                         .foregroundStyle(isSelected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
-                                        .frame(width: 44, height: 34)
+                                        .frame(width: 48, height: 34)
                                         .background(
                                             isSelected ? VeyoTheme.activePill : VeyoTheme.controlSurface,
                                             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -655,13 +751,382 @@ struct GradingControlsDeckView: View {
                                 Text(param.displayName)
                                     .font(.caption2.weight(isSelected ? .semibold : .regular))
                                     .foregroundStyle(isSelected ? VeyoTheme.textPrimary : VeyoTheme.textSecondary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
-                            .frame(minWidth: 50)
+                            .frame(minWidth: 54)
                         }
                     }
                 }
                 .padding(.horizontal, 2)
             }
         }
+    }
+}
+
+// MARK: - Apple Photos-Style Video Trim Panel
+
+private struct VideoTrimPanelView: View {
+    private enum ActiveHandle {
+        case start
+        case end
+    }
+
+    let duration: Double
+    let currentTime: Double
+    let fps: Double
+    let trimStart: Double
+    let trimEnd: Double
+    let isTrimmed: Bool
+    let isPlaying: Bool
+    let isEnabled: Bool
+    let filmstrip: [UIImage]
+    let onLoadFilmstrip: () -> Void
+    let onTogglePlay: () -> Void
+    let onUpdateTrim: (Double, Double, Double?) -> Void
+    let onCommitTrim: (Double?) -> Void
+    let onScrubStart: () -> Void
+    let onScrubChange: (Double) -> Void
+    let onScrubEnd: (Double) -> Void
+    let onSetStartToCurrent: () -> Void
+    let onSetEndToCurrent: () -> Void
+
+    @State private var activeHandle: ActiveHandle?
+    @State private var dragInitialStart: Double = 0
+    @State private var dragInitialEnd: Double = 0
+    @State private var isScrubbingFilmstrip: Bool = false
+
+    private let handleWidth: CGFloat = 18
+    private let stripHeight: CGFloat = 54
+
+    private var safeDuration: Double {
+        max(0.001, duration)
+    }
+
+    private var trimmedDuration: Double {
+        max(0, trimEnd - trimStart)
+    }
+
+    private var activeFrameColor: Color {
+        (isTrimmed || activeHandle != nil) ? VeyoTheme.accent : Color.white.opacity(0.72)
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            // Row 1: In / Out timecode readout + effective trimmed duration badge
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    Text(formatTrimTime(trimStart))
+                        .foregroundStyle(isTrimmed ? VeyoTheme.textPrimary : VeyoTheme.textSecondary)
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(VeyoTheme.textMuted)
+                    Text(formatTrimTime(trimEnd))
+                        .foregroundStyle(isTrimmed ? VeyoTheme.textPrimary : VeyoTheme.textSecondary)
+                }
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .monospacedDigit()
+
+                Spacer()
+
+                Text(isTrimmed ? "已剪辑 \(formatTrimTime(trimmedDuration))" : "总时长 \(formatTrimTime(duration))")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(isTrimmed ? VeyoTheme.onAccent : VeyoTheme.textSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        isTrimmed ? VeyoTheme.accent : VeyoTheme.controlSurface,
+                        in: Capsule()
+                    )
+            }
+
+            // Row 2: Apple Photos-style Play button + Filmstrip with draggable < > trim handles & playhead
+            HStack(spacing: 2) {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onTogglePlay()
+                } label: {
+                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(isEnabled ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                        .frame(width: 40, height: stripHeight)
+                        .background(
+                            VeyoTheme.controlSurface,
+                            in: UnevenRoundedRectangle(
+                                topLeadingRadius: 10,
+                                bottomLeadingRadius: 10,
+                                bottomTrailingRadius: 3,
+                                topTrailingRadius: 3,
+                                style: .continuous
+                            )
+                        )
+                        .overlay(
+                            UnevenRoundedRectangle(
+                                topLeadingRadius: 10,
+                                bottomLeadingRadius: 10,
+                                bottomTrailingRadius: 3,
+                                topTrailingRadius: 3,
+                                style: .continuous
+                            )
+                            .stroke(VeyoTheme.border, lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(!isEnabled)
+                .accessibilityLabel(isPlaying ? "暂停" : "播放")
+
+                GeometryReader { geo in
+                    let totalWidth = max(handleWidth * 2 + 20, geo.size.width)
+                    let trackWidth = max(1, totalWidth - handleWidth * 2)
+                    let startRatio = CGFloat(min(max(trimStart / safeDuration, 0), 1))
+                    let endRatio = CGFloat(min(max(trimEnd / safeDuration, 0), 1))
+                    let playheadRatio = CGFloat(min(max(currentTime / safeDuration, 0), 1))
+                    let leftEdgeX = handleWidth + startRatio * trackWidth
+                    let rightEdgeX = handleWidth + endRatio * trackWidth
+                    let playheadX = handleWidth + playheadRatio * trackWidth
+                    let activeWidth = max(0, rightEdgeX - leftEdgeX)
+                    let minGapSeconds = min(safeDuration, 0.25)
+
+                    ZStack(alignment: .leading) {
+                        // Filmstrip background track
+                        filmstripTrack(width: trackWidth)
+                            .frame(width: trackWidth, height: stripHeight - 6)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            .offset(x: handleWidth)
+                            .contentShape(Rectangle())
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { value in
+                                        guard isEnabled, duration > 0, activeHandle == nil else { return }
+                                        if !isScrubbingFilmstrip {
+                                            isScrubbingFilmstrip = true
+                                            onScrubStart()
+                                        }
+                                        let fraction = min(max(Double(value.location.x / trackWidth), 0), 1)
+                                        onScrubChange(fraction * safeDuration)
+                                    }
+                                    .onEnded { value in
+                                        guard isScrubbingFilmstrip else { return }
+                                        isScrubbingFilmstrip = false
+                                        let fraction = min(max(Double(value.location.x / trackWidth), 0), 1)
+                                        onScrubEnd(fraction * safeDuration)
+                                    }
+                            )
+
+                        // Dimmed trimmed-out regions (left & right)
+                        if startRatio > 0.001 {
+                            Rectangle()
+                                .fill(Color.black.opacity(0.64))
+                                .frame(width: max(0, leftEdgeX - handleWidth), height: stripHeight - 6)
+                                .offset(x: handleWidth)
+                                .allowsHitTesting(false)
+                        }
+
+                        if endRatio < 0.999 {
+                            Rectangle()
+                                .fill(Color.black.opacity(0.64))
+                                .frame(width: max(0, (handleWidth + trackWidth) - rightEdgeX), height: stripHeight - 6)
+                                .offset(x: rightEdgeX)
+                                .allowsHitTesting(false)
+                        }
+
+                        // Active top & bottom frame bars
+                        VStack(spacing: 0) {
+                            Rectangle()
+                                .fill(activeFrameColor)
+                                .frame(width: activeWidth, height: 3)
+                            Spacer(minLength: 0)
+                            Rectangle()
+                                .fill(activeFrameColor)
+                                .frame(width: activeWidth, height: 3)
+                        }
+                        .frame(width: activeWidth, height: stripHeight)
+                        .offset(x: leftEdgeX)
+                        .allowsHitTesting(false)
+
+                        // White vertical playhead bar
+                        Capsule()
+                            .fill(Color.white)
+                            .frame(width: 3, height: stripHeight - 4)
+                            .shadow(color: Color.black.opacity(0.55), radius: 2, x: 0, y: 0)
+                            .position(x: playheadX, y: stripHeight / 2)
+                            .allowsHitTesting(false)
+
+                        // Left Trim Handle (<)
+                        trimHandleView(isLeading: true)
+                            .frame(width: 34, height: stripHeight)
+                            .contentShape(Rectangle())
+                            .position(x: leftEdgeX - handleWidth / 2, y: stripHeight / 2)
+                            .highPriorityGesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { value in
+                                        guard isEnabled, duration > 0 else { return }
+                                        if activeHandle != .start {
+                                            activeHandle = .start
+                                            dragInitialStart = trimStart
+                                            dragInitialEnd = trimEnd
+                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        }
+                                        let deltaSec = Double(value.translation.width / trackWidth) * safeDuration
+                                        let maxStart = max(0, dragInitialEnd - minGapSeconds)
+                                        let newStart = min(max(0, dragInitialStart + deltaSec), maxStart)
+                                        onUpdateTrim(newStart, dragInitialEnd, newStart)
+                                    }
+                                    .onEnded { value in
+                                        guard activeHandle == .start else { return }
+                                        let deltaSec = Double(value.translation.width / trackWidth) * safeDuration
+                                        let maxStart = max(0, dragInitialEnd - minGapSeconds)
+                                        let finalStart = min(max(0, dragInitialStart + deltaSec), maxStart)
+                                        activeHandle = nil
+                                        onCommitTrim(finalStart)
+                                    }
+                            )
+
+                        // Right Trim Handle (>)
+                        trimHandleView(isLeading: false)
+                            .frame(width: 34, height: stripHeight)
+                            .contentShape(Rectangle())
+                            .position(x: rightEdgeX + handleWidth / 2, y: stripHeight / 2)
+                            .highPriorityGesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { value in
+                                        guard isEnabled, duration > 0 else { return }
+                                        if activeHandle != .end {
+                                            activeHandle = .end
+                                            dragInitialStart = trimStart
+                                            dragInitialEnd = trimEnd
+                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        }
+                                        let deltaSec = Double(value.translation.width / trackWidth) * safeDuration
+                                        let minEnd = min(safeDuration, dragInitialStart + minGapSeconds)
+                                        let newEnd = max(min(safeDuration, dragInitialEnd + deltaSec), minEnd)
+                                        onUpdateTrim(dragInitialStart, newEnd, newEnd)
+                                    }
+                                    .onEnded { value in
+                                        guard activeHandle == .end else { return }
+                                        let deltaSec = Double(value.translation.width / trackWidth) * safeDuration
+                                        let minEnd = min(safeDuration, dragInitialStart + minGapSeconds)
+                                        let finalEnd = max(min(safeDuration, dragInitialEnd + deltaSec), minEnd)
+                                        activeHandle = nil
+                                        onCommitTrim(finalEnd)
+                                    }
+                            )
+                    }
+                    .frame(width: totalWidth, height: stripHeight)
+                    .background(
+                        VeyoTheme.canvas.opacity(0.9),
+                        in: UnevenRoundedRectangle(
+                            topLeadingRadius: 3,
+                            bottomLeadingRadius: 3,
+                            bottomTrailingRadius: 10,
+                            topTrailingRadius: 10,
+                            style: .continuous
+                        )
+                    )
+                }
+                .frame(height: stripHeight)
+            }
+
+            // Row 3: Quick In/Out point buttons + subtle guidance
+            HStack(spacing: 8) {
+                Button {
+                    onSetStartToCurrent()
+                } label: {
+                    Label("设为入点", systemImage: "arrow.right.to.line")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(isEnabled ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(VeyoTheme.controlSurface, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!isEnabled || duration <= 0.25)
+
+                Button {
+                    onSetEndToCurrent()
+                } label: {
+                    Label("设为出点", systemImage: "arrow.left.to.line")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(isEnabled ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(VeyoTheme.controlSurface, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!isEnabled || duration <= 0.25)
+
+                Spacer()
+
+                Text("拖动两侧手柄修剪")
+                    .font(.caption2)
+                    .foregroundStyle(VeyoTheme.textMuted)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 10)
+        .background(VeyoTheme.canvas.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(VeyoTheme.border, lineWidth: 1)
+        )
+        .onAppear {
+            onLoadFilmstrip()
+        }
+        .onChange(of: duration) { _, _ in
+            onLoadFilmstrip()
+        }
+    }
+
+    @ViewBuilder
+    private func filmstripTrack(width: CGFloat) -> some View {
+        if filmstrip.isEmpty {
+            HStack(spacing: 1) {
+                ForEach(0..<10, id: \.self) { _ in
+                    Rectangle()
+                        .fill(VeyoTheme.controlSurface.opacity(0.85))
+                }
+            }
+        } else {
+            let slotWidth = width / CGFloat(max(1, filmstrip.count))
+            HStack(spacing: 0) {
+                ForEach(Array(filmstrip.enumerated()), id: \.offset) { _, image in
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: slotWidth, height: stripHeight - 6)
+                        .clipped()
+                }
+            }
+        }
+    }
+
+    private func trimHandleView(isLeading: Bool) -> some View {
+        let shape = UnevenRoundedRectangle(
+            topLeadingRadius: isLeading ? 6 : 0,
+            bottomLeadingRadius: isLeading ? 6 : 0,
+            bottomTrailingRadius: isLeading ? 0 : 6,
+            topTrailingRadius: isLeading ? 0 : 6,
+            style: .continuous
+        )
+        return ZStack {
+            shape
+                .fill(activeFrameColor)
+                .frame(width: handleWidth, height: stripHeight)
+            Image(systemName: isLeading ? "chevron.left" : "chevron.right")
+                .font(.system(size: 11, weight: .heavy))
+                .foregroundStyle((isTrimmed || activeHandle != nil) ? VeyoTheme.onAccent : Color.black.opacity(0.85))
+        }
+    }
+
+    private func formatTrimTime(_ seconds: Double) -> String {
+        guard seconds.isFinite && seconds >= 0 else { return "00:00.0" }
+        let totalTenths = Int((seconds * 10.0).rounded())
+        let tenths = totalTenths % 10
+        let totalSecs = totalTenths / 10
+        let mins = totalSecs / 60
+        let secs = totalSecs % 60
+        return String(format: "%02d:%02d.%d", mins, secs, tenths)
     }
 }

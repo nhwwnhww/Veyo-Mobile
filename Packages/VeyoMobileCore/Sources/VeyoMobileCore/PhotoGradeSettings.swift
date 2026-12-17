@@ -2,33 +2,72 @@ import Foundation
 
 /// Single-handed basic grading parameters for Photo Develop in Veyo Mobile.
 public enum PhotoGradeParameter: String, CaseIterable, Identifiable, Codable, Sendable {
+    // 白平衡 (White Balance)
+    case temperature
+    case tint
+    // 色调 (Tone)
     case exposure
     case contrast
     case highlights
     case shadows
-    case temperature
+    case whites
+    case blacks
+    // 偏好 (Presence)
+    case texture
+    case clarity
+    case dehaze
+    case vibrance
     case saturation
 
     public var id: String { rawValue }
 
+    public var group: BasicGradeGroup {
+        switch self {
+        case .temperature, .tint:
+            return .whiteBalance
+        case .exposure, .contrast, .highlights, .shadows, .whites, .blacks:
+            return .tone
+        case .texture, .clarity, .dehaze, .vibrance, .saturation:
+            return .presence
+        }
+    }
+
+    public static func parameters(in group: BasicGradeGroup) -> [PhotoGradeParameter] {
+        allCases.filter { $0.group == group }
+    }
+
     public var title: String {
         switch self {
-        case .exposure: return "曝光"
+        case .temperature: return "色温"
+        case .tint: return "色调"
+        case .exposure: return "曝光度"
         case .contrast: return "对比度"
         case .highlights: return "高光"
         case .shadows: return "阴影"
-        case .temperature: return "色温"
+        case .whites: return "白色色阶"
+        case .blacks: return "黑色色阶"
+        case .texture: return "纹理"
+        case .clarity: return "清晰度"
+        case .dehaze: return "去朦胧"
+        case .vibrance: return "鲜艳度"
         case .saturation: return "饱和度"
         }
     }
 
     public var systemImage: String {
         switch self {
+        case .temperature: return "thermometer.medium"
+        case .tint: return "eyedropper.halffull"
         case .exposure: return "sun.max"
         case .contrast: return "circle.lefthalf.filled"
         case .highlights: return "sparkles"
         case .shadows: return "moon.stars"
-        case .temperature: return "thermometer.medium"
+        case .whites: return "circle.fill"
+        case .blacks: return "circle"
+        case .texture: return "square.grid.3x3"
+        case .clarity: return "rhombus.fill"
+        case .dehaze: return "aqi.medium"
+        case .vibrance: return "sparkle"
         case .saturation: return "drop.halffull"
         }
     }
@@ -36,7 +75,8 @@ public enum PhotoGradeParameter: String, CaseIterable, Identifiable, Codable, Se
     public var range: ClosedRange<Double> {
         switch self {
         case .exposure: return -4.0...4.0
-        case .contrast, .highlights, .shadows, .temperature, .saturation:
+        case .temperature, .tint, .contrast, .highlights, .shadows, .whites, .blacks,
+             .texture, .clarity, .dehaze, .vibrance, .saturation:
             return -100.0...100.0
         }
     }
@@ -44,7 +84,8 @@ public enum PhotoGradeParameter: String, CaseIterable, Identifiable, Codable, Se
     public var step: Double {
         switch self {
         case .exposure: return 0.05
-        case .contrast, .highlights, .shadows, .temperature, .saturation:
+        case .temperature, .tint, .contrast, .highlights, .shadows, .whites, .blacks,
+             .texture, .clarity, .dehaze, .vibrance, .saturation:
             return 1.0
         }
     }
@@ -55,7 +96,8 @@ public enum PhotoGradeParameter: String, CaseIterable, Identifiable, Codable, Se
         switch self {
         case .exposure:
             return String(format: "%+.2f EV", value)
-        case .contrast, .highlights, .shadows, .temperature, .saturation:
+        case .temperature, .tint, .contrast, .highlights, .shadows, .whites, .blacks,
+             .texture, .clarity, .dehaze, .vibrance, .saturation:
             let rounded = Int(value.rounded())
             return rounded > 0 ? "+\(rounded)" : "\(rounded)"
         }
@@ -236,10 +278,11 @@ public enum MaskBrushMode: String, CaseIterable, Identifiable, Codable, Sendable
     }
 }
 
-/// Dual-mode mask brush behavior: pure soft manual vs. color-aware edge-stopping smart brush.
+/// Mask brush behavior: precision soft manual, color-aware smart brush, or 1-finger smart box contour select.
 public enum MaskBrushStyle: String, CaseIterable, Identifiable, Codable, Sendable {
     case precision
     case smart
+    case smartBox
 
     public var id: String { rawValue }
 
@@ -247,6 +290,7 @@ public enum MaskBrushStyle: String, CaseIterable, Identifiable, Codable, Sendabl
         switch self {
         case .precision: return "精细抠"
         case .smart: return "智能抠"
+        case .smartBox: return "框选"
         }
     }
 }
@@ -312,7 +356,14 @@ public struct PhotoMaskAdjustments: Codable, Equatable, Hashable, Sendable {
     public var contrast: Double
     public var highlights: Double
     public var shadows: Double
+    public var whites: Double
+    public var blacks: Double
     public var temperature: Double
+    public var tint: Double
+    public var texture: Double
+    public var clarity: Double
+    public var dehaze: Double
+    public var vibrance: Double
     public var saturation: Double
     public var toneCurve: ToneCurveSettings
     public var colorMixer: PhotoColorMixerSettings
@@ -325,7 +376,14 @@ public struct PhotoMaskAdjustments: Codable, Equatable, Hashable, Sendable {
         contrast: Double = 0,
         highlights: Double = 0,
         shadows: Double = 0,
+        whites: Double = 0,
+        blacks: Double = 0,
         temperature: Double = 0,
+        tint: Double = 0,
+        texture: Double = 0,
+        clarity: Double = 0,
+        dehaze: Double = 0,
+        vibrance: Double = 0,
         saturation: Double = 0,
         toneCurve: ToneCurveSettings = .default,
         colorMixer: PhotoColorMixerSettings = .default,
@@ -335,7 +393,14 @@ public struct PhotoMaskAdjustments: Codable, Equatable, Hashable, Sendable {
         self.contrast = contrast
         self.highlights = highlights
         self.shadows = shadows
+        self.whites = whites
+        self.blacks = blacks
         self.temperature = temperature
+        self.tint = tint
+        self.texture = texture
+        self.clarity = clarity
+        self.dehaze = dehaze
+        self.vibrance = vibrance
         self.saturation = saturation
         self.toneCurve = toneCurve
         self.colorMixer = colorMixer
@@ -343,7 +408,8 @@ public struct PhotoMaskAdjustments: Codable, Equatable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case exposure, contrast, highlights, shadows, temperature, saturation
+        case exposure, contrast, highlights, shadows, whites, blacks
+        case temperature, tint, texture, clarity, dehaze, vibrance, saturation
         case toneCurve, colorMixer, pointColor
     }
 
@@ -353,7 +419,14 @@ public struct PhotoMaskAdjustments: Codable, Equatable, Hashable, Sendable {
         self.contrast = try container.decodeIfPresent(Double.self, forKey: .contrast) ?? 0
         self.highlights = try container.decodeIfPresent(Double.self, forKey: .highlights) ?? 0
         self.shadows = try container.decodeIfPresent(Double.self, forKey: .shadows) ?? 0
+        self.whites = try container.decodeIfPresent(Double.self, forKey: .whites) ?? 0
+        self.blacks = try container.decodeIfPresent(Double.self, forKey: .blacks) ?? 0
         self.temperature = try container.decodeIfPresent(Double.self, forKey: .temperature) ?? 0
+        self.tint = try container.decodeIfPresent(Double.self, forKey: .tint) ?? 0
+        self.texture = try container.decodeIfPresent(Double.self, forKey: .texture) ?? 0
+        self.clarity = try container.decodeIfPresent(Double.self, forKey: .clarity) ?? 0
+        self.dehaze = try container.decodeIfPresent(Double.self, forKey: .dehaze) ?? 0
+        self.vibrance = try container.decodeIfPresent(Double.self, forKey: .vibrance) ?? 0
         self.saturation = try container.decodeIfPresent(Double.self, forKey: .saturation) ?? 0
         self.toneCurve = try container.decodeIfPresent(ToneCurveSettings.self, forKey: .toneCurve) ?? .default
         self.colorMixer = try container.decodeIfPresent(PhotoColorMixerSettings.self, forKey: .colorMixer) ?? .default
@@ -365,7 +438,14 @@ public struct PhotoMaskAdjustments: Codable, Equatable, Hashable, Sendable {
         abs(contrast) > 0.001 ||
         abs(highlights) > 0.001 ||
         abs(shadows) > 0.001 ||
+        abs(whites) > 0.001 ||
+        abs(blacks) > 0.001 ||
         abs(temperature) > 0.001 ||
+        abs(tint) > 0.001 ||
+        abs(texture) > 0.001 ||
+        abs(clarity) > 0.001 ||
+        abs(dehaze) > 0.001 ||
+        abs(vibrance) > 0.001 ||
         abs(saturation) > 0.001
     }
 
@@ -394,7 +474,14 @@ public struct PhotoMaskAdjustments: Codable, Equatable, Hashable, Sendable {
         case .contrast: return contrast
         case .highlights: return highlights
         case .shadows: return shadows
+        case .whites: return whites
+        case .blacks: return blacks
         case .temperature: return temperature
+        case .tint: return tint
+        case .texture: return texture
+        case .clarity: return clarity
+        case .dehaze: return dehaze
+        case .vibrance: return vibrance
         case .saturation: return saturation
         }
     }
@@ -407,7 +494,14 @@ public struct PhotoMaskAdjustments: Codable, Equatable, Hashable, Sendable {
         case .contrast: contrast = clamped
         case .highlights: highlights = clamped
         case .shadows: shadows = clamped
+        case .whites: whites = clamped
+        case .blacks: blacks = clamped
         case .temperature: temperature = clamped
+        case .tint: tint = clamped
+        case .texture: texture = clamped
+        case .clarity: clarity = clamped
+        case .dehaze: dehaze = clamped
+        case .vibrance: vibrance = clamped
         case .saturation: saturation = clamped
         }
     }
@@ -463,7 +557,14 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
     public var contrast: Double
     public var highlights: Double
     public var shadows: Double
+    public var whites: Double
+    public var blacks: Double
     public var temperature: Double
+    public var tint: Double
+    public var texture: Double
+    public var clarity: Double
+    public var dehaze: Double
+    public var vibrance: Double
     public var saturation: Double
     public var crop: NormalizedCropRect
     public var cropAspect: PhotoCropAspectRatio
@@ -486,7 +587,14 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         contrast: Double = 0,
         highlights: Double = 0,
         shadows: Double = 0,
+        whites: Double = 0,
+        blacks: Double = 0,
         temperature: Double = 0,
+        tint: Double = 0,
+        texture: Double = 0,
+        clarity: Double = 0,
+        dehaze: Double = 0,
+        vibrance: Double = 0,
         saturation: Double = 0,
         crop: NormalizedCropRect = .full,
         cropAspect: PhotoCropAspectRatio = .free,
@@ -505,7 +613,14 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         self.contrast = contrast
         self.highlights = highlights
         self.shadows = shadows
+        self.whites = whites
+        self.blacks = blacks
         self.temperature = temperature
+        self.tint = tint
+        self.texture = texture
+        self.clarity = clarity
+        self.dehaze = dehaze
+        self.vibrance = vibrance
         self.saturation = saturation
         self.crop = crop
         self.cropAspect = cropAspect
@@ -526,7 +641,14 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         case contrast
         case highlights
         case shadows
+        case whites
+        case blacks
         case temperature
+        case tint
+        case texture
+        case clarity
+        case dehaze
+        case vibrance
         case saturation
         case crop
         case cropAspect
@@ -548,7 +670,14 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         self.contrast = try container.decodeIfPresent(Double.self, forKey: .contrast) ?? 0
         self.highlights = try container.decodeIfPresent(Double.self, forKey: .highlights) ?? 0
         self.shadows = try container.decodeIfPresent(Double.self, forKey: .shadows) ?? 0
+        self.whites = try container.decodeIfPresent(Double.self, forKey: .whites) ?? 0
+        self.blacks = try container.decodeIfPresent(Double.self, forKey: .blacks) ?? 0
         self.temperature = try container.decodeIfPresent(Double.self, forKey: .temperature) ?? 0
+        self.tint = try container.decodeIfPresent(Double.self, forKey: .tint) ?? 0
+        self.texture = try container.decodeIfPresent(Double.self, forKey: .texture) ?? 0
+        self.clarity = try container.decodeIfPresent(Double.self, forKey: .clarity) ?? 0
+        self.dehaze = try container.decodeIfPresent(Double.self, forKey: .dehaze) ?? 0
+        self.vibrance = try container.decodeIfPresent(Double.self, forKey: .vibrance) ?? 0
         self.saturation = try container.decodeIfPresent(Double.self, forKey: .saturation) ?? 0
         self.crop = try container.decodeIfPresent(NormalizedCropRect.self, forKey: .crop) ?? .full
         self.cropAspect = try container.decodeIfPresent(PhotoCropAspectRatio.self, forKey: .cropAspect) ?? .free
@@ -573,7 +702,14 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         abs(contrast) > 0.001 ||
         abs(highlights) > 0.001 ||
         abs(shadows) > 0.001 ||
+        abs(whites) > 0.001 ||
+        abs(blacks) > 0.001 ||
         abs(temperature) > 0.001 ||
+        abs(tint) > 0.001 ||
+        abs(texture) > 0.001 ||
+        abs(clarity) > 0.001 ||
+        abs(dehaze) > 0.001 ||
+        abs(vibrance) > 0.001 ||
         abs(saturation) > 0.001
     }
 
@@ -621,7 +757,14 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         case .contrast: return contrast
         case .highlights: return highlights
         case .shadows: return shadows
+        case .whites: return whites
+        case .blacks: return blacks
         case .temperature: return temperature
+        case .tint: return tint
+        case .texture: return texture
+        case .clarity: return clarity
+        case .dehaze: return dehaze
+        case .vibrance: return vibrance
         case .saturation: return saturation
         }
     }
@@ -634,7 +777,14 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         case .contrast: contrast = clamped
         case .highlights: highlights = clamped
         case .shadows: shadows = clamped
+        case .whites: whites = clamped
+        case .blacks: blacks = clamped
         case .temperature: temperature = clamped
+        case .tint: tint = clamped
+        case .texture: texture = clamped
+        case .clarity: clarity = clamped
+        case .dehaze: dehaze = clamped
+        case .vibrance: vibrance = clamped
         case .saturation: saturation = clamped
         }
     }
@@ -644,7 +794,14 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         contrast = 0
         highlights = 0
         shadows = 0
+        whites = 0
+        blacks = 0
         temperature = 0
+        tint = 0
+        texture = 0
+        clarity = 0
+        dehaze = 0
+        vibrance = 0
         saturation = 0
     }
 

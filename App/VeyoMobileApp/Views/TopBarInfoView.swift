@@ -4,6 +4,7 @@ import VeyoMobileCore
 struct TopBarInfoView: View {
     let projectName: String
     @Binding var activeTab: WorkspaceTab
+    let availableTabs: [WorkspaceTab]
     let itemCount: Int
     let canExport: Bool
     let onBackToProjects: () -> Void
@@ -58,7 +59,7 @@ struct TopBarInfoView: View {
                     .background(VeyoTheme.controlSurface, in: Capsule())
                 }
 
-                if activeTab == .develop {
+                if activeTab == .develop || activeTab == .workspace {
                     Button(action: onExport) {
                         HStack(spacing: 4) {
                             Image(systemName: "square.and.arrow.up")
@@ -77,45 +78,49 @@ struct TopBarInfoView: View {
                 }
             }
 
-            // Row 2: Media Bin | Develop | Export Switcher + Clip Count
-            HStack(spacing: 8) {
-                HStack(spacing: 2) {
-                    ForEach(WorkspaceTab.allCases) { tab in
-                        let isSelected = activeTab == tab
-                        Button {
-                            withAnimation(.developPanelSpring) {
-                                activeTab = tab
-                            }
-                        } label: {
-                            Text(tab.displayName)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(isSelected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 5)
-                                .background {
-                                    if isSelected {
-                                        Capsule()
-                                            .fill(VeyoTheme.activePill)
-                                            .matchedGeometryEffect(id: "workspaceTabPill", in: workspaceTabNamespace)
-                                    }
+            // Row 2: Media Bin | Develop | Workspace | Export Switcher + Clip Count
+            HStack(spacing: 6) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 2) {
+                        ForEach(availableTabs) { tab in
+                            let isSelected = activeTab == tab
+                            Button {
+                                withAnimation(.developPanelSpring) {
+                                    activeTab = tab
                                 }
+                            } label: {
+                                Text(tab.displayName)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(isSelected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background {
+                                        if isSelected {
+                                            Capsule()
+                                                .fill(VeyoTheme.activePill)
+                                                .matchedGeometryEffect(id: "workspaceTabPill", in: workspaceTabNamespace)
+                                        }
+                                    }
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
+                    .padding(3)
+                    .background(VeyoTheme.surface, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(VeyoTheme.border, lineWidth: 1)
+                    )
                 }
-                .padding(3)
-                .background(VeyoTheme.surface, in: Capsule())
-                .overlay(
-                    Capsule()
-                        .stroke(VeyoTheme.border, lineWidth: 1)
-                )
 
-                Spacer()
+                Spacer(minLength: 2)
 
-                Text("\(itemCount) 个素材")
+                Text("\(itemCount) 项")
                     .font(.caption2.monospacedDigit().weight(.medium))
                     .foregroundStyle(VeyoTheme.textSecondary)
-                    .padding(.horizontal, 9)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(VeyoTheme.surface, in: Capsule())
                     .overlay(

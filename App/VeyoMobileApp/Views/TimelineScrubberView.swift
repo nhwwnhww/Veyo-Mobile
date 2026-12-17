@@ -1,5 +1,6 @@
 import SwiftUI
 import VeyoMobileCore
+import VeyoVideoEngine
 
 struct TimelineScrubberView: View {
     let isPlaying: Bool
@@ -74,5 +75,1510 @@ struct TimelineScrubberView: View {
             }
         }
         .padding(.vertical, 4)
+    }
+}
+
+// MARK: - Portrait Multi-Clip Timeline Editor (Workspace)
+
+struct WorkspaceTimelineView: View {
+    @Bindable var viewModel: DarkroomViewModel
+
+    @State private var pixelsPerSecond: CGFloat = 68
+    @State private var basePixelsPerSecond: CGFloat = 68
+    @State private var activeInlineTool: WorkspaceInlineTool? = nil
+    @State private var trimAnchorStart: Double? = nil
+    @State private var trimAnchorEnd: Double? = nil
+    @State private var hasCommittedTrimUndo: Bool = false
+    @State private var scrollPosition = ScrollPosition(x: 0)
+    @State private var isUserScrollingTimeline: Bool = false
+    @State private var isProgrammaticScroll: Bool = false
+    @State private var lastCrossedClipID: UUID? = nil
+
+    private enum WorkspaceInlineTool: Equatable {
+        case speed
+        case volume
+        case duration
+    }
+
+    private let trackHeight: CGFloat = 56
+    private let rulerHeight: CGFloat = 24
+
+    var body: some View {
+        VStack(spacing: 0) {
+            monitorSection
+                .frame(maxWidth: .infinity)
+                .frame(maxHeight: .infinity)
+
+            transportBar
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+
+            timelineCanvas
+                .frame(height: 118)
+
+            if let tool = activeInlineTool, let clip = viewModel.selectedWorkspaceClip {
+                inlineToolBar(tool: tool, clip: clip)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            bottomActionToolbar
+                .padding(.top, 8)
+                .padding(.bottom, 10)
+                .background(VeyoTheme.surface.opacity(0.95))
+        }
+        .background(VeyoTheme.canvas)
+        .onAppear {
+            viewModel.prepareWorkspaceOnEnter()
+        }
+        .onDisappear {
+            viewModel.pauseWorkspacePlayback()
+        }
+    }
+
+    // MARK: - Top Preview Monitor
+
+    private var monitorSection: some View {
+        ZStack {
+            Color.black
+
+            if viewModel.workspaceTimeline.clips.isEmpty {
+                VStack(spacing: 14) {
+                    Image(systemName: "film.stack")
+                        .font(.system(size: 36, weight: .light))
+                        .foregroundStyle(VeyoTheme.accent)
+                    Text("多片段时间线工作区")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                    Text("将项目中的视频或图片添加到时间线，自由剪辑、调整时长、变速与拼接导出")
+                        .font(.system(size: 12))
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 32)
+                    Button {
+                        viewModel.isReplacingWorkspaceClip = false
+                        viewModel.isShowingWorkspaceAddSheet = true
+                    } label: {
+                        Label("添加素材", systemImage: "plus")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(VeyoTheme.onAccent)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .background(VeyoTheme.accent, in: Capsule())
+                    }
+                }
+            } else {
+                ZStack {
+                    if let renderer = viewModel.renderer {
+                        MetalPreviewView(renderer: renderer)
+                            .opacity(viewModel.workspaceActivePhotoImage == nil ? 1 : 0)
+                    }
+                    if let photoImg = viewModel.workspaceActivePhotoImage {
+                        Image(uiImage: photoImg)
+                            .resizable()
+                            .scaledToFit()
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    viewModel.toggleWorkspacePlayback()
+                }
+            }
+
+            // Subtle active clip badge
+            if let hit = viewModel.workspaceTimeline.hitTest(timelineSeconds: viewModel.workspacePlayheadSeconds),
+               let item = viewModel.workspaceMediaItem(for: hit.clip) {
+                VStack {
+                    HStack {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(viewModel.isWorkspaceItemEdited(item) ? VeyoTheme.accent : VeyoTheme.textMuted)
+                                .frame(width: 6, height: 6)
+                            Text(item.filename)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(VeyoTheme.textPrimary)
+                                .lineLimit(1)
+                            if item.assetType == .photo {
+                                Text("照片")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(VeyoTheme.accent)
+                            } else if abs(hit.clip.speed - 1.0) > 0.01 {
+                                Text(String(format: "%.2gx", hit.clip.speed))
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(VeyoTheme.accent)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(.black.opacity(0.55), in: Capsule())
+                        Spacer()
+                    }
+                    .padding(12)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(VeyoTheme.border.opacity(0.6), lineWidth: 1)
+        )
+        .padding(.horizontal, 12)
+        .padding(.top, 6)
+    }
+
+    // MARK: - Middle Transport Bar
+
+    private var transportBar: some View {
+        HStack {
+            HStack(spacing: 14) {
+                Button {
+                    viewModel.undoWorkspaceEdit()
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(viewModel.canUndoWorkspace ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                        .frame(width: 32, height: 32)
+                }
+                .disabled(!viewModel.canUndoWorkspace)
+
+                Button {
+                    viewModel.redoWorkspaceEdit()
+                } label: {
+                    Image(systemName: "arrow.uturn.forward")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(viewModel.canRedoWorkspace ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                        .frame(width: 32, height: 32)
+                }
+                .disabled(!viewModel.canRedoWorkspace)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                viewModel.toggleWorkspacePlayback()
+            } label: {
+                Image(systemName: viewModel.isWorkspacePlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(viewModel.workspaceTimeline.clips.isEmpty ? VeyoTheme.textMuted : VeyoTheme.textPrimary)
+                    .frame(width: 44, height: 36)
+            }
+            .disabled(viewModel.workspaceTimeline.clips.isEmpty)
+
+            Text("\(formatMMSS(viewModel.workspacePlayheadSeconds)) / \(formatMMSS(viewModel.workspaceTotalDuration))")
+                .font(.system(size: 13, weight: .medium, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(VeyoTheme.textPrimary)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+    }
+
+    // MARK: - Timeline Canvas (Fixed-Center Playhead + Filmstrip Track)
+
+    private var timelineCanvas: some View {
+        GeometryReader { geo in
+            let viewportWidth = max(1, geo.size.width)
+            let halfWidth = viewportWidth / 2
+
+            ZStack(alignment: .leading) {
+                // Native Apple 120Hz inertial ScrollView with leading/trailing halfWidth padding
+                ScrollView(.horizontal, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        timeRulerView
+                            .frame(height: rulerHeight)
+
+                        clipTrackRow
+                            .frame(height: trackHeight)
+                    }
+                    .padding(.horizontal, halfWidth)
+                }
+                .scrollPosition($scrollPosition)
+                .onScrollPhaseChange { _, newPhase in
+                    switch newPhase {
+                    case .interacting, .decelerating:
+                        isUserScrollingTimeline = true
+                        if viewModel.isWorkspacePlaying {
+                            viewModel.pauseWorkspacePlayback()
+                        }
+                    case .idle:
+                        if isUserScrollingTimeline {
+                            isUserScrollingTimeline = false
+                            viewModel.seekWorkspace(to: viewModel.workspacePlayheadSeconds, accurate: true)
+                        }
+                    default:
+                        break
+                    }
+                }
+                .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                    geometry.contentOffset.x + geometry.contentInsets.leading
+                } action: { _, newOffsetX in
+                    guard !isProgrammaticScroll else { return }
+                    guard isUserScrollingTimeline else { return }
+                    let targetSeconds = max(0, min(viewModel.workspaceTotalDuration, Double(newOffsetX / pixelsPerSecond)))
+                    if let hit = viewModel.workspaceTimeline.hitTest(timelineSeconds: targetSeconds),
+                       hit.clip.id != lastCrossedClipID {
+                        if lastCrossedClipID != nil {
+                            UISelectionFeedbackGenerator().selectionChanged()
+                        }
+                        lastCrossedClipID = hit.clip.id
+                    }
+                    viewModel.seekWorkspace(to: targetSeconds, accurate: false)
+                }
+                .onChange(of: viewModel.workspacePlayheadSeconds) { _, newSec in
+                    guard !isUserScrollingTimeline else { return }
+                    let targetX = max(0, CGFloat(newSec) * pixelsPerSecond)
+                    isProgrammaticScroll = true
+                    scrollPosition.scrollTo(x: targetX)
+                    DispatchQueue.main.async {
+                        isProgrammaticScroll = false
+                    }
+                }
+                .simultaneousGesture(
+                    MagnificationGesture()
+                        .onChanged { scale in
+                            pixelsPerSecond = min(max(basePixelsPerSecond * scale, 28), 140)
+                            let targetX = max(0, CGFloat(viewModel.workspacePlayheadSeconds) * pixelsPerSecond)
+                            isProgrammaticScroll = true
+                            scrollPosition.scrollTo(x: targetX)
+                        }
+                        .onEnded { _ in
+                            basePixelsPerSecond = pixelsPerSecond
+                            isProgrammaticScroll = false
+                        }
+                )
+
+                // Fixed-center white vertical playhead line + floating time label
+                VStack(spacing: 0) {
+                    Rectangle()
+                        .fill(Color.white)
+                        .frame(width: 2, height: 92)
+                        .shadow(color: .black.opacity(0.6), radius: 2)
+                }
+                .position(x: halfWidth, y: 64)
+                .allowsHitTesting(false)
+
+                Text(formatMMSS(viewModel.workspacePlayheadSeconds))
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .position(x: halfWidth, y: 92)
+                    .allowsHitTesting(false)
+
+                // Floating right '+' button to add clips
+                HStack {
+                    Spacer()
+                    Button {
+                        viewModel.isReplacingWorkspaceClip = false
+                        viewModel.isShowingWorkspaceAddSheet = true
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundStyle(VeyoTheme.onAccent)
+                            .frame(width: 34, height: 34)
+                            .background(VeyoTheme.accent, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .shadow(color: .black.opacity(0.45), radius: 4, y: 2)
+                    }
+                    .padding(.trailing, 14)
+                }
+                .offset(y: 16)
+            }
+            .frame(width: viewportWidth, height: geo.size.height)
+            .clipped()
+        }
+    }
+
+    private var timeRulerView: some View {
+        let totalSec = max(4, Int(ceil(viewModel.workspaceTotalDuration)) + 2)
+        let stepSec = pixelsPerSecond < 42 ? 2 : 1
+        return ZStack(alignment: .leading) {
+            ForEach(Array(stride(from: 0, through: totalSec, by: stepSec)), id: \.self) { sec in
+                VStack(spacing: 3) {
+                    Text(formatMMSS(Double(sec)))
+                        .font(.system(size: 10, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(VeyoTheme.textSecondary.opacity(0.75))
+                    Circle()
+                        .fill(VeyoTheme.textSecondary.opacity(0.5))
+                        .frame(width: 3, height: 3)
+                }
+                .offset(x: CGFloat(sec) * pixelsPerSecond - 14)
+            }
+        }
+        .frame(width: max(120, CGFloat(totalSec) * pixelsPerSecond), alignment: .leading)
+    }
+
+    private var clipTrackRow: some View {
+        let clips = viewModel.workspaceTimeline.clips
+        return HStack(spacing: 0) {
+            ForEach(Array(clips.enumerated()), id: \.element.id) { index, clip in
+                let clipWidth = max(36, CGFloat(clip.timelineDurationSeconds) * pixelsPerSecond)
+                let isSelected = viewModel.selectedWorkspaceClipID == clip.id
+
+                ZStack(alignment: .trailing) {
+                    clipBlockView(clip: clip, width: clipWidth, isSelected: isSelected)
+
+                    if index < clips.count - 1 {
+                        transitionBadge(for: clip)
+                            .offset(x: 11)
+                            .zIndex(5)
+                    }
+                }
+                .zIndex(isSelected ? 4 : 1)
+            }
+        }
+    }
+
+    private func clipBlockView(clip: WorkspaceTimelineClip, width: CGFloat, isSelected: Bool) -> some View {
+        let frames = viewModel.workspaceFilmstrips[clip.mediaItemID] ?? []
+        let thumb = viewModel.thumbnails[clip.mediaItemID]
+        let tileCount = max(1, Int(ceil(width / 46)))
+
+        return ZStack {
+            // Filmstrip tiles
+            HStack(spacing: 0) {
+                ForEach(0..<tileCount, id: \.self) { idx in
+                    let img: UIImage? = {
+                        if !frames.isEmpty {
+                            let mapped = min(frames.count - 1, (idx * frames.count) / tileCount)
+                            return frames[mapped]
+                        }
+                        return thumb
+                    }()
+                    if let img {
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: width / CGFloat(tileCount), height: trackHeight)
+                            .clipped()
+                    } else {
+                        Rectangle()
+                            .fill(VeyoTheme.controlSurface)
+                            .frame(width: width / CGFloat(tileCount), height: trackHeight)
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+            // Duration / photo pill inside clip (offset past trim handle when selected)
+            VStack {
+                HStack(spacing: 3) {
+                    if viewModel.isWorkspaceClipPhoto(clip) {
+                        Image(systemName: "photo")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(VeyoTheme.accent)
+                    }
+                    Text(String(format: "%.1fs", clip.timelineDurationSeconds))
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1.5)
+                .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 3))
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 4)
+            .padding(.leading, isSelected ? 15 : 4)
+            .allowsHitTesting(false)
+
+            // Selected border + draggable trim handles
+            if isSelected {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(VeyoTheme.accent, lineWidth: 2.5)
+
+                HStack {
+                    trimHandleView(isLeading: true, clip: clip)
+                    Spacer()
+                    trimHandleView(isLeading: false, clip: clip)
+                }
+            } else {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(Color.black.opacity(0.55), lineWidth: 1)
+            }
+        }
+        .frame(width: width, height: trackHeight)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            viewModel.selectWorkspaceClip(clip.id)
+        }
+    }
+
+    private func trimHandleView(isLeading: Bool, clip: WorkspaceTimelineClip) -> some View {
+        RoundedRectangle(cornerRadius: 3, style: .continuous)
+            .fill(VeyoTheme.accent)
+            .frame(width: 12, height: trackHeight)
+            .overlay(
+                Capsule()
+                    .fill(VeyoTheme.onAccent)
+                    .frame(width: 2.5, height: 18)
+            )
+            .contentShape(Rectangle().inset(by: -6))
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { value in
+                        if viewModel.isWorkspacePlaying {
+                            viewModel.pauseWorkspacePlayback()
+                        }
+                        if trimAnchorStart == nil {
+                            trimAnchorStart = clip.sourceStartSeconds
+                            trimAnchorEnd = clip.sourceEndSeconds
+                            hasCommittedTrimUndo = false
+                        }
+                        let deltaTimeline = Double(value.translation.width / pixelsPerSecond)
+                        let deltaSource = deltaTimeline * clip.speed
+                        let shouldCommitUndo = !hasCommittedTrimUndo
+                        hasCommittedTrimUndo = true
+                        if isLeading {
+                            let newStart = (trimAnchorStart ?? clip.sourceStartSeconds) + deltaSource
+                            viewModel.trimWorkspaceClip(id: clip.id, sourceStart: newStart, sourceEnd: nil, commitUndo: shouldCommitUndo)
+                        } else {
+                            let newEnd = (trimAnchorEnd ?? clip.sourceEndSeconds) + deltaSource
+                            viewModel.trimWorkspaceClip(id: clip.id, sourceStart: nil, sourceEnd: newEnd, commitUndo: shouldCommitUndo)
+                        }
+                    }
+                    .onEnded { _ in
+                        trimAnchorStart = nil
+                        trimAnchorEnd = nil
+                        hasCommittedTrimUndo = false
+                        viewModel.seekWorkspace(to: viewModel.workspacePlayheadSeconds, accurate: true)
+                    }
+            )
+    }
+
+    private func transitionBadge(for clip: WorkspaceTimelineClip) -> some View {
+        Menu {
+            ForEach(WorkspaceTransitionStyle.allCases) { style in
+                Button {
+                    viewModel.updateWorkspaceClipTransition(id: clip.id, style: style)
+                } label: {
+                    Label(style.displayName, systemImage: style.systemImage)
+                }
+            }
+        } label: {
+            ZStack {
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(Color.white)
+                    .frame(width: 22, height: 22)
+                    .shadow(color: .black.opacity(0.45), radius: 2)
+                Image(systemName: clip.transitionToNext == .none ? "circle.fill" : clip.transitionToNext.systemImage)
+                    .font(.system(size: clip.transitionToNext == .none ? 6 : 11, weight: .bold))
+                    .foregroundStyle(clip.transitionToNext == .none ? Color.black : VeyoTheme.accent)
+            }
+        }
+    }
+
+    // MARK: - Inline Speed / Volume Control
+
+    private func inlineToolBar(tool: WorkspaceInlineTool, clip: WorkspaceTimelineClip) -> some View {
+        HStack(spacing: 10) {
+            switch tool {
+            case .speed:
+                Text("变速")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(VeyoTheme.textSecondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach([0.25, 0.5, 1.0, 1.5, 2.0, 4.0], id: \.self) { rate in
+                            let active = abs(clip.speed - rate) < 0.01
+                            Button {
+                                viewModel.updateSelectedWorkspaceClipSpeed(rate)
+                            } label: {
+                                Text(String(format: "%.2gx", rate))
+                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(active ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(active ? VeyoTheme.accent : VeyoTheme.controlSurface, in: Capsule())
+                            }
+                        }
+                    }
+                }
+            case .volume:
+                Button {
+                    viewModel.updateSelectedWorkspaceClipVolume(clip.volume > 0.01 ? 0.0 : 1.0)
+                } label: {
+                    Image(systemName: clip.volume > 0.01 ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                        .font(.system(size: 14))
+                        .foregroundStyle(VeyoTheme.accent)
+                }
+                Slider(
+                    value: Binding(
+                        get: { clip.volume },
+                        set: { viewModel.updateSelectedWorkspaceClipVolume($0) }
+                    ),
+                    in: 0...1
+                )
+                .tint(VeyoTheme.accent)
+                Text("\(Int(round(clip.volume * 100)))%")
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(VeyoTheme.textPrimary)
+                    .frame(width: 40, alignment: .trailing)
+            case .duration:
+                Text("时长")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(VeyoTheme.textSecondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach([1.0, 2.0, 3.0, 5.0, 8.0, 10.0], id: \.self) { sec in
+                            let active = abs(clip.timelineDurationSeconds - sec) < 0.05
+                            Button {
+                                viewModel.updateSelectedWorkspaceClipDuration(sec, commitUndo: true)
+                            } label: {
+                                Text("\(Int(sec))s")
+                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(active ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(active ? VeyoTheme.accent : VeyoTheme.controlSurface, in: Capsule())
+                            }
+                        }
+                    }
+                }
+                Slider(
+                    value: Binding(
+                        get: { clip.timelineDurationSeconds },
+                        set: { viewModel.updateSelectedWorkspaceClipDuration($0, commitUndo: false) }
+                    ),
+                    in: 0.5...15.0,
+                    step: 0.5
+                )
+                .tint(VeyoTheme.accent)
+                .frame(width: 82)
+                Text(String(format: "%.1fs", clip.timelineDurationSeconds))
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(VeyoTheme.textPrimary)
+                    .frame(width: 34, alignment: .trailing)
+            }
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    activeInlineTool = nil
+                }
+            } label: {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 18))
+                    .foregroundStyle(VeyoTheme.accent)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(VeyoTheme.surface)
+    }
+
+    // MARK: - Bottom Contextual Action Toolbar
+
+    private var bottomActionToolbar: some View {
+        let hasSelection = viewModel.selectedWorkspaceClip != nil
+        let hasClips = !viewModel.workspaceTimeline.clips.isEmpty
+        let isPhotoSelected = viewModel.selectedWorkspaceClip.map { viewModel.isWorkspaceClipPhoto($0) } ?? false
+
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 22) {
+                workspaceToolButton(icon: "scissors", title: "分割", enabled: hasClips) {
+                    viewModel.splitSelectedWorkspaceClipAtPlayhead()
+                }
+                workspaceToolButton(icon: "plus.square.on.square", title: "复制", enabled: hasSelection) {
+                    viewModel.duplicateSelectedWorkspaceClip()
+                }
+                workspaceToolButton(icon: "trash", title: "删除", enabled: hasSelection, isDestructive: true) {
+                    activeInlineTool = nil
+                    viewModel.deleteSelectedWorkspaceClip()
+                }
+                if isPhotoSelected {
+                    workspaceToolButton(icon: "clock", title: "时长", enabled: hasSelection, isActive: activeInlineTool == .duration) {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            activeInlineTool = activeInlineTool == .duration ? nil : .duration
+                        }
+                    }
+                } else {
+                    workspaceToolButton(icon: "speedometer", title: "变速", enabled: hasSelection, isActive: activeInlineTool == .speed) {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            activeInlineTool = activeInlineTool == .speed ? nil : .speed
+                        }
+                    }
+                    workspaceToolButton(icon: "speaker.wave.2", title: "音量", enabled: hasSelection, isActive: activeInlineTool == .volume) {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            activeInlineTool = activeInlineTool == .volume ? nil : .volume
+                        }
+                    }
+                }
+                workspaceToolButton(icon: "slider.horizontal.3", title: "去调色", enabled: hasClips) {
+                    viewModel.openSelectedWorkspaceClipInDevelop()
+                }
+                workspaceToolButton(icon: "arrow.left.to.line", title: "左移", enabled: hasSelection) {
+                    viewModel.moveSelectedWorkspaceClip(offset: -1)
+                }
+                workspaceToolButton(icon: "arrow.right.to.line", title: "右移", enabled: hasSelection) {
+                    viewModel.moveSelectedWorkspaceClip(offset: 1)
+                }
+                workspaceToolButton(icon: "arrow.left.arrow.right", title: "替换", enabled: hasSelection) {
+                    viewModel.isReplacingWorkspaceClip = true
+                    viewModel.isShowingWorkspaceAddSheet = true
+                }
+            }
+            .padding(.horizontal, 18)
+        }
+    }
+
+    private func workspaceToolButton(
+        icon: String,
+        title: String,
+        enabled: Bool,
+        isActive: Bool = false,
+        isDestructive: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(
+                        !enabled ? VeyoTheme.textMuted :
+                        isActive ? VeyoTheme.accent :
+                        isDestructive ? VeyoTheme.destructive : VeyoTheme.textPrimary
+                    )
+                    .frame(height: 22)
+                Text(title)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(
+                        !enabled ? VeyoTheme.textMuted :
+                        isActive ? VeyoTheme.accent : VeyoTheme.textSecondary
+                    )
+            }
+            .frame(minWidth: 38)
+        }
+        .disabled(!enabled)
+    }
+
+    private func formatMMSS(_ seconds: Double) -> String {
+        let clamped = max(0, Int(seconds.rounded(.down)))
+        let m = clamped / 60
+        let s = clamped % 60
+        return String(format: "%02d:%02d", m, s)
+    }
+}
+
+// MARK: - Add / Replace Clips Sheet
+
+struct WorkspaceAddClipsSheet: View {
+    @Bindable var viewModel: DarkroomViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedIDs: [UUID] = []
+    @State private var mediaFilter: MediaTypeFilter = .all
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 10),
+        GridItem(.flexible(), spacing: 10),
+        GridItem(.flexible(), spacing: 10)
+    ]
+
+    private var filteredCandidates: [MediaBinItem] {
+        viewModel.workspaceMediaCandidates.filter { item in
+            switch mediaFilter {
+            case .all: return true
+            case .video: return item.assetType == .video
+            case .photo: return item.assetType == .photo
+            }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Picker("素材类型", selection: $mediaFilter) {
+                    Text("全部").tag(MediaTypeFilter.all)
+                    Text("视频").tag(MediaTypeFilter.video)
+                    Text("照片").tag(MediaTypeFilter.photo)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 14)
+                .padding(.top, 10)
+                .padding(.bottom, 6)
+
+                if filteredCandidates.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.system(size: 32))
+                            .foregroundStyle(VeyoTheme.textMuted)
+                        Text("项目中暂无可用素材")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                        Text("请先在 Media Bin 导入视频或图片素材，原片与已调色素材均可直接加入时间线。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 28)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: columns, spacing: 10) {
+                            ForEach(filteredCandidates) { item in
+                                let orderIndex = selectedIDs.firstIndex(of: item.id)
+                                let isEdited = viewModel.isWorkspaceItemEdited(item)
+
+                                Button {
+                                    if viewModel.isReplacingWorkspaceClip {
+                                        viewModel.replaceSelectedWorkspaceClip(with: item.id)
+                                        dismiss()
+                                    } else if let idx = orderIndex {
+                                        selectedIDs.remove(at: idx)
+                                    } else {
+                                        selectedIDs.append(item.id)
+                                    }
+                                } label: {
+                                    ZStack(alignment: .topTrailing) {
+                                        Group {
+                                            if let img = viewModel.thumbnails[item.id] {
+                                                Image(uiImage: img)
+                                                    .resizable()
+                                                    .scaledToFill()
+                                            } else {
+                                                Rectangle().fill(VeyoTheme.controlSurface)
+                                            }
+                                        }
+                                        .frame(height: 92)
+                                        .frame(maxWidth: .infinity)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                                        HStack(spacing: 4) {
+                                            if item.assetType == .photo {
+                                                Text("照片")
+                                                    .font(.system(size: 9, weight: .bold))
+                                                    .foregroundStyle(.white)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.black.opacity(0.65), in: Capsule())
+                                            }
+                                            if isEdited {
+                                                Text("已调色")
+                                                    .font(.system(size: 9, weight: .bold))
+                                                    .foregroundStyle(VeyoTheme.onAccent)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 2)
+                                                    .background(VeyoTheme.accent, in: Capsule())
+                                            }
+                                            Spacer()
+                                        }
+                                        .padding(5)
+
+                                        if let orderIndex {
+                                            Text("\(orderIndex + 1)")
+                                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                                .foregroundStyle(VeyoTheme.onAccent)
+                                                .frame(width: 22, height: 22)
+                                                .background(VeyoTheme.accent, in: Circle())
+                                                .padding(5)
+                                        }
+
+                                        VStack {
+                                            Spacer()
+                                            HStack {
+                                                Text(item.filename)
+                                                    .font(.system(size: 9, weight: .medium))
+                                                    .foregroundStyle(.white)
+                                                    .lineLimit(1)
+                                                Spacer()
+                                                if item.assetType == .photo {
+                                                    Text("3.0s")
+                                                        .font(.system(size: 9, design: .monospaced))
+                                                        .foregroundStyle(.white.opacity(0.9))
+                                                } else if let dur = item.metadata?.durationSeconds {
+                                                    Text(VideoClipMetadata.formatDuration(dur))
+                                                        .font(.system(size: 9, design: .monospaced))
+                                                        .foregroundStyle(.white.opacity(0.9))
+                                                }
+                                            }
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 4)
+                                            .background(Color.black.opacity(0.55))
+                                        }
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    }
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .stroke(orderIndex != nil ? VeyoTheme.accent : Color.clear, lineWidth: 2)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(14)
+                    }
+                }
+            }
+            .background(VeyoTheme.canvas)
+            .navigationTitle(viewModel.isReplacingWorkspaceClip ? "替换当前片段" : "添加素材")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                if !viewModel.isReplacingWorkspaceClip {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("添加(\(selectedIDs.count))") {
+                            viewModel.appendMediaItemsToWorkspace(selectedIDs)
+                            dismiss()
+                        }
+                        .disabled(selectedIDs.isEmpty)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Workspace Multi-Clip Export Sheet
+
+struct WorkspaceExportSheetView: View {
+    @Bindable var viewModel: DarkroomViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var isShowingShareSheet = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                // Summary Card
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("时间线拼接导出")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                        Text("共 \(viewModel.workspaceTimeline.clips.count) 个片段 · 总时长 \(VideoClipMetadata.formatDuration(viewModel.workspaceTotalDuration))")
+                            .font(.system(size: 12))
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                    }
+                    Spacer()
+                    Text(viewModel.exportConfig.videoSummaryText)
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(VeyoTheme.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(VeyoTheme.controlSurface, in: Capsule())
+                }
+                .padding(14)
+                .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                // Preset Picker
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(ExportPresetKind.builtInPresets) { kind in
+                            let active = viewModel.exportConfig.presetKind == kind
+                            Button {
+                                viewModel.selectExportPresetKind(kind)
+                            } label: {
+                                Text(kind.videoShortTitle)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(active ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(active ? VeyoTheme.accent : VeyoTheme.controlSurface, in: Capsule())
+                            }
+                        }
+                    }
+                }
+
+                if viewModel.isExportingWorkspace, let progress = viewModel.workspaceExportProgress {
+                    VStack(spacing: 8) {
+                        ProgressView(value: progress.fraction)
+                            .tint(VeyoTheme.accent)
+                        HStack {
+                            Text("正在逐帧套用调色并合成成片...")
+                                .font(.system(size: 12))
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                            Spacer()
+                            Text("\(Int(round(progress.fraction * 100)))%")
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(VeyoTheme.accent)
+                        }
+                    }
+                    .padding(14)
+                    .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                if let error = viewModel.workspaceExportErrorMessage {
+                    Text(error)
+                        .font(.system(size: 12))
+                        .foregroundStyle(VeyoTheme.destructive)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                Spacer()
+
+                if let url = viewModel.workspaceExportedURL {
+                    HStack(spacing: 12) {
+                        Button {
+                            viewModel.saveExportedWorkspaceVideoToPhotos()
+                        } label: {
+                            Label(viewModel.workspaceSavedToPhotosSuccess ? "已保存到相册" : "保存到相册", systemImage: viewModel.workspaceSavedToPhotosSuccess ? "checkmark.circle.fill" : "square.and.arrow.down")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(VeyoTheme.onAccent)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(VeyoTheme.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .disabled(viewModel.workspaceSavedToPhotosSuccess)
+
+                        Button {
+                            isShowingShareSheet = true
+                        } label: {
+                            Label("分享", systemImage: "square.and.arrow.up")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(VeyoTheme.textPrimary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                    }
+                    .sheet(isPresented: $isShowingShareSheet) {
+                        ShareSheetView(items: [url])
+                    }
+                } else if viewModel.isExportingWorkspace {
+                    Button(role: .destructive) {
+                        viewModel.cancelWorkspaceExport()
+                    } label: {
+                        Text("取消导出")
+                            .font(.system(size: 14, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                    }
+                    .buttonStyle(.bordered)
+                } else {
+                    Button {
+                        viewModel.startWorkspaceExport()
+                    } label: {
+                        Label("开始导出时间线成片", systemImage: "film")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(VeyoTheme.onAccent)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .background(VeyoTheme.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+            }
+            .padding(16)
+            .background(VeyoTheme.canvas)
+            .navigationTitle("导出时间线")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") {
+                        if viewModel.isExportingWorkspace {
+                            viewModel.cancelWorkspaceExport()
+                        }
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Video Workflow Final Deliver / Export Page
+
+struct VideoWorkflowExportView: View {
+    @Bindable var viewModel: DarkroomViewModel
+    @State private var isShowingShareSheet = false
+    @State private var isScrubbingPreview = false
+    @State private var localScrubSeconds: Double = 0
+
+    var body: some View {
+        VStack(spacing: 0) {
+            finalPreviewMonitor
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
+
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 12) {
+                    presetsSection
+                    videoParametersCard
+                    filenameCard
+
+                    if let error = viewModel.workspaceExportErrorMessage {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(VeyoTheme.destructive)
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(VeyoTheme.destructive)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                        .background(VeyoTheme.destructive.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 12)
+                .padding(.bottom, 18)
+            }
+
+            stickyDeliveryFooter
+        }
+        .background(VeyoTheme.canvas)
+        .onAppear {
+            viewModel.prepareWorkspaceOnEnter()
+        }
+        .onDisappear {
+            viewModel.pauseWorkspacePlayback()
+        }
+    }
+
+    // MARK: - Top Final Preview Monitor
+
+    private var finalPreviewMonitor: some View {
+        ZStack {
+            Color.black
+
+            if viewModel.workspaceTimeline.clips.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "film.stack")
+                        .font(.system(size: 30, weight: .light))
+                        .foregroundStyle(VeyoTheme.textMuted)
+                    Text("时间线暂无片段")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                    Text("请先在 Workspace 中添加并编排视频或图片，完成后即可在此预览并导出 Final 成片。")
+                        .font(.caption)
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 28)
+                    Button {
+                        viewModel.switchTab(to: .workspace)
+                    } label: {
+                        Label("前往 Workspace 编排", systemImage: "slider.horizontal.below.rectangle")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(VeyoTheme.onAccent)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+                            .background(VeyoTheme.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            } else {
+                ZStack {
+                    if let renderer = viewModel.renderer {
+                        MetalPreviewView(renderer: renderer)
+                            .opacity(viewModel.workspaceActivePhotoImage == nil ? 1 : 0)
+                    }
+                    if let photoImg = viewModel.workspaceActivePhotoImage {
+                        Image(uiImage: photoImg)
+                            .resizable()
+                            .scaledToFit()
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    viewModel.toggleWorkspacePlayback()
+                }
+
+                // Top floating status & live spec pills
+                VStack {
+                    HStack {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(VeyoTheme.accent)
+                                .frame(width: 6, height: 6)
+                            Text("Final 预览 · \(viewModel.workspaceTimeline.clips.count) 片段")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(.black.opacity(0.6), in: Capsule())
+
+                        Spacer()
+
+                        Text("\(viewModel.exportConfig.videoResolution.shortName) · \(viewModel.exportConfig.videoFrameRate.shortName) · \(viewModel.exportConfig.videoCodec.shortName)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(VeyoTheme.accent)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(.black.opacity(0.6), in: Capsule())
+                    }
+                    .padding(10)
+
+                    Spacer()
+
+                    // Compact playback bar at bottom of monitor
+                    HStack(spacing: 10) {
+                        Button {
+                            viewModel.toggleWorkspacePlayback()
+                        } label: {
+                            Image(systemName: viewModel.isWorkspacePlaying ? "pause.fill" : "play.fill")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 30, height: 30)
+                                .background(.black.opacity(0.55), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Slider(
+                            value: Binding(
+                                get: {
+                                    isScrubbingPreview
+                                        ? localScrubSeconds
+                                        : min(viewModel.workspacePlayheadSeconds, max(0.1, viewModel.workspaceTotalDuration))
+                                },
+                                set: { newVal in
+                                    localScrubSeconds = newVal
+                                    viewModel.seekWorkspace(to: newVal, accurate: false)
+                                }
+                            ),
+                            in: 0...max(0.1, viewModel.workspaceTotalDuration),
+                            onEditingChanged: { editing in
+                                isScrubbingPreview = editing
+                                if editing {
+                                    if viewModel.isWorkspacePlaying {
+                                        viewModel.pauseWorkspacePlayback()
+                                    }
+                                    localScrubSeconds = viewModel.workspacePlayheadSeconds
+                                } else {
+                                    viewModel.seekWorkspace(to: localScrubSeconds, accurate: true)
+                                }
+                            }
+                        )
+                        .tint(VeyoTheme.accent)
+
+                        Text("\(formatMMSS(isScrubbingPreview ? localScrubSeconds : viewModel.workspacePlayheadSeconds)) / \(formatMMSS(viewModel.workspaceTotalDuration))")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+                            .frame(minWidth: 78, alignment: .trailing)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        LinearGradient(
+                            colors: [.clear, .black.opacity(0.78)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                }
+            }
+        }
+        .frame(height: 248)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(VeyoTheme.border.opacity(0.75), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Quick Delivery Presets
+
+    private var presetsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("交付预设")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.textSecondary)
+                Spacer()
+                if viewModel.exportConfig.presetKind == .custom {
+                    Text("自定义参数")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.accent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(VeyoTheme.accent.opacity(0.14), in: Capsule())
+                }
+            }
+
+            HStack(spacing: 8) {
+                ForEach(ExportPresetKind.builtInPresets) { kind in
+                    let active = viewModel.exportConfig.presetKind == kind
+                    Button {
+                        viewModel.selectExportPresetKind(kind)
+                        viewModel.resetWorkspaceExportResult()
+                    } label: {
+                        Text(kind.videoShortTitle)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(active ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(
+                                active ? VeyoTheme.accent : VeyoTheme.surface,
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(active ? VeyoTheme.accent : VeyoTheme.border, lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    // MARK: - Core Video Parameters Card
+
+    private var videoParametersCard: some View {
+        VStack(spacing: 12) {
+            parameterRow(title: "分辨率") {
+                HStack(spacing: 6) {
+                    ForEach(ExportResolution.allCases) { res in
+                        optionPill(
+                            title: res.shortName,
+                            selected: viewModel.exportConfig.videoResolution == res
+                        ) {
+                            viewModel.updateExportConfig { $0.videoResolution = res }
+                            viewModel.resetWorkspaceExportResult()
+                        }
+                    }
+                }
+            }
+
+            Divider().overlay(VeyoTheme.border.opacity(0.5))
+
+            parameterRow(title: "帧率") {
+                HStack(spacing: 6) {
+                    ForEach(ExportVideoFrameRate.allCases) { fps in
+                        optionPill(
+                            title: fps.shortName,
+                            selected: viewModel.exportConfig.videoFrameRate == fps
+                        ) {
+                            viewModel.updateExportConfig { $0.videoFrameRate = fps }
+                            viewModel.resetWorkspaceExportResult()
+                        }
+                    }
+                }
+            }
+
+            Divider().overlay(VeyoTheme.border.opacity(0.5))
+
+            parameterRow(title: "编码格式") {
+                HStack(spacing: 6) {
+                    ForEach(ExportVideoCodec.allCases) { codec in
+                        optionPill(
+                            title: codec.shortName,
+                            selected: viewModel.exportConfig.videoCodec == codec
+                        ) {
+                            viewModel.updateExportConfig { $0.videoCodec = codec }
+                            viewModel.resetWorkspaceExportResult()
+                        }
+                    }
+                }
+            }
+
+            Divider().overlay(VeyoTheme.border.opacity(0.5))
+
+            parameterRow(title: "画质档位") {
+                HStack(spacing: 6) {
+                    ForEach(ExportVideoQuality.allCases) { quality in
+                        optionPill(
+                            title: quality.displayName,
+                            selected: viewModel.exportConfig.videoQuality == quality
+                        ) {
+                            viewModel.updateExportConfig { $0.videoQuality = quality }
+                            viewModel.resetWorkspaceExportResult()
+                        }
+                    }
+                }
+            }
+
+            Divider().overlay(VeyoTheme.border.opacity(0.5))
+
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("包含音频 (AAC)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                    Text("保留时间线各片段的音量与变速混音")
+                        .font(.caption2)
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                }
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { viewModel.exportConfig.videoIncludeAudio },
+                    set: { newVal in
+                        viewModel.updateExportConfig { $0.videoIncludeAudio = newVal }
+                        viewModel.resetWorkspaceExportResult()
+                    }
+                ))
+                .labelsHidden()
+                .tint(VeyoTheme.accent)
+            }
+        }
+        .padding(14)
+        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(VeyoTheme.border, lineWidth: 1)
+        )
+    }
+
+    private func parameterRow<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 10) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(VeyoTheme.textSecondary)
+                .frame(width: 56, alignment: .leading)
+            Spacer(minLength: 4)
+            content()
+        }
+    }
+
+    private func optionPill(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(selected ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(selected ? VeyoTheme.accent : VeyoTheme.controlSurface, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Output Filename Card
+
+    private var filenameCard: some View {
+        HStack(spacing: 10) {
+            Text("成片名称")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(VeyoTheme.textSecondary)
+                .frame(width: 56, alignment: .leading)
+
+            TextField("输入导出文件名", text: $viewModel.workspaceExportFilename)
+                .font(.subheadline)
+                .foregroundStyle(VeyoTheme.textPrimary)
+                .textFieldStyle(.plain)
+                .submitLabel(.done)
+
+            Text(".mp4")
+                .font(.caption.monospaced())
+                .foregroundStyle(VeyoTheme.textMuted)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(VeyoTheme.border, lineWidth: 1)
+        )
+    }
+
+    // MARK: - Bottom Sticky Delivery Footer
+
+    private var stickyDeliveryFooter: some View {
+        VStack(spacing: 10) {
+            if viewModel.isExportingWorkspace, let progress = viewModel.workspaceExportProgress {
+                VStack(spacing: 6) {
+                    ProgressView(value: progress.fraction)
+                        .tint(VeyoTheme.accent)
+                    HStack {
+                        Text("正在逐帧渲染并封装成片 · \(progress.framesCompleted) 帧")
+                            .font(.caption2)
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                        Spacer()
+                        Text("\(Int(round(progress.fraction * 100)))%")
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(VeyoTheme.accent)
+                    }
+                }
+
+                Button(role: .destructive) {
+                    viewModel.cancelWorkspaceExport()
+                } label: {
+                    Text("取消导出")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                }
+                .buttonStyle(.bordered)
+            } else if let url = viewModel.workspaceExportedURL {
+                HStack(spacing: 10) {
+                    Button {
+                        viewModel.saveExportedWorkspaceVideoToPhotos()
+                    } label: {
+                        Label(
+                            viewModel.workspaceSavedToPhotosSuccess ? "已保存到相册" : "保存到相册",
+                            systemImage: viewModel.workspaceSavedToPhotosSuccess ? "checkmark.circle.fill" : "square.and.arrow.down"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.onAccent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(VeyoTheme.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(viewModel.workspaceSavedToPhotosSuccess)
+
+                    Button {
+                        isShowingShareSheet = true
+                    } label: {
+                        Label("分享", systemImage: "square.and.arrow.up")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 12)
+                            .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        viewModel.resetWorkspaceExportResult()
+                    } label: {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                            .frame(width: 44, height: 44)
+                            .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .sheet(isPresented: $isShowingShareSheet) {
+                    ShareSheetView(items: [url])
+                }
+            } else {
+                HStack {
+                    Text("MP4 · \(viewModel.exportConfig.videoSummaryText)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Text("预估 \(viewModel.workspaceEstimatedFileSizeText)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(VeyoTheme.accent)
+                }
+
+                Button {
+                    viewModel.startWorkspaceExport()
+                } label: {
+                    Label("导出 Final 成片", systemImage: "film")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(viewModel.workspaceTimeline.clips.isEmpty ? VeyoTheme.textMuted : VeyoTheme.onAccent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .background(
+                            viewModel.workspaceTimeline.clips.isEmpty ? VeyoTheme.controlSurface : VeyoTheme.accent,
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(viewModel.workspaceTimeline.clips.isEmpty)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
+        .padding(.bottom, 12)
+        .background(VeyoTheme.surface.opacity(0.98))
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(VeyoTheme.border)
+                .frame(height: 0.5)
+        }
+    }
+
+    private func formatMMSS(_ seconds: Double) -> String {
+        let clamped = max(0, Int(seconds.rounded(.down)))
+        let m = clamped / 60
+        let s = clamped % 60
+        return String(format: "%02d:%02d", m, s)
     }
 }

@@ -64,10 +64,10 @@ public enum ProjectStore {
         return loaded.sorted { $0.updatedAt > $1.updatedAt }
     }
 
-    public static func createProject(name: String) -> VeyoProject? {
+    public static func createProject(name: String, workflowMode: ProjectWorkflowMode = .video) -> VeyoProject? {
         guard let validName = VeyoProject.validatedName(name) else { return nil }
         let now = Date()
-        let project = VeyoProject(name: validName, createdAt: now, updatedAt: now)
+        let project = VeyoProject(name: validName, workflowMode: workflowMode, createdAt: now, updatedAt: now)
         saveProject(project)
         return project
     }
@@ -100,6 +100,15 @@ public enum ProjectStore {
         var projects = loadProjects()
         guard let idx = projects.firstIndex(where: { $0.id == id }) else { return nil }
         projects[idx].name = validName
+        projects[idx].updatedAt = Date()
+        saveProject(projects[idx])
+        return projects[idx]
+    }
+
+    public static func updateProjectWorkflowMode(id: UUID, mode: ProjectWorkflowMode) -> VeyoProject? {
+        var projects = loadProjects()
+        guard let idx = projects.firstIndex(where: { $0.id == id }) else { return nil }
+        projects[idx].workflowMode = mode
         projects[idx].updatedAt = Date()
         saveProject(projects[idx])
         return projects[idx]

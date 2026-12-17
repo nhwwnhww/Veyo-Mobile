@@ -157,6 +157,16 @@ struct DarkroomRootView: View {
                 .presentationDetents([.medium])
                 .presentationDragIndicator(.visible)
         }
+        .sheet(isPresented: $viewModel.isShowingWorkspaceExportSheet) {
+            WorkspaceExportSheetView(viewModel: viewModel)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $viewModel.isShowingWorkspaceAddSheet) {
+            WorkspaceAddClipsSheet(viewModel: viewModel)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
         .alert("提示", isPresented: Binding(
             get: { viewModel.importErrorMessage != nil || viewModel.engineStartupError != nil },
             set: { if !$0 { viewModel.importErrorMessage = nil; viewModel.engineStartupError = nil } }
@@ -175,6 +185,7 @@ struct DarkroomRootView: View {
                     get: { viewModel.activeTab },
                     set: { viewModel.switchTab(to: $0) }
                 ),
+                availableTabs: viewModel.availableWorkspaceTabs,
                 itemCount: viewModel.mediaItems.count,
                 canExport: viewModel.canExport,
                 onBackToProjects: {
@@ -225,17 +236,25 @@ struct DarkroomRootView: View {
                     developWorkspace
                         .transition(.opacity)
                 }
+            case .workspace:
+                WorkspaceTimelineView(viewModel: viewModel)
+                    .transition(.opacity)
             case .export:
-                ExportHubView(
-                    viewModel: viewModel,
-                    onRelinkFolder: {
-                        isPickingCompanionProxy = false
-                        isRelinkingFolder = true
-                        isImportingCubeLUT = false
-                        isShowingFileImporter = true
-                    }
-                )
-                .transition(.opacity)
+                if viewModel.activeProjectWorkflowMode == .video {
+                    VideoWorkflowExportView(viewModel: viewModel)
+                        .transition(.opacity)
+                } else {
+                    ExportHubView(
+                        viewModel: viewModel,
+                        onRelinkFolder: {
+                            isPickingCompanionProxy = false
+                            isRelinkingFolder = true
+                            isImportingCubeLUT = false
+                            isShowingFileImporter = true
+                        }
+                    )
+                    .transition(.opacity)
+                }
             }
         }
     }
@@ -274,6 +293,11 @@ struct DarkroomRootView: View {
                 selectedPointColorID: $viewModel.selectedVideoPointColorID,
                 importedLUTs: viewModel.importedVideoLUTs,
                 rating: viewModel.activeItemRating,
+                durationSeconds: viewModel.durationSeconds,
+                currentTimeSeconds: viewModel.currentTimeSeconds,
+                fps: viewModel.metadata?.nominalFrameRate ?? 24.0,
+                isPlaying: viewModel.isPlaying,
+                trimFilmstrip: viewModel.videoTrimFilmstrip,
                 isDrawerExpanded: viewModel.isDevelopDrawerExpanded,
                 isEnabled: viewModel.hasPlayableVideo,
                 hasSelectedItem: viewModel.selectedClipID != nil,
@@ -308,7 +332,21 @@ struct DarkroomRootView: View {
                 onSelectPointColorSwatch: { viewModel.selectVideoPointColorSwatch(id: $0) },
                 onDeletePointColorSwatch: { viewModel.deleteVideoPointColorSwatch(id: $0) },
                 onResetPointColor: { viewModel.resetAllVideoPointColor() },
-                onCommitColorTools: { viewModel.commitVideoColorTools() }
+                onCommitColorTools: { viewModel.commitVideoColorTools() },
+                onLoadTrimFilmstrip: { viewModel.ensureVideoTrimFilmstripLoaded() },
+                onTogglePlay: { viewModel.togglePlayPause() },
+                onUpdateTrimRange: { start, end, preview in
+                    viewModel.updateVideoTrimRange(start: start, end: end, previewTime: preview)
+                },
+                onCommitTrimRange: { preview in
+                    viewModel.commitVideoTrimRange(previewTime: preview)
+                },
+                onScrubStart: { viewModel.beginScrubbing() },
+                onScrubChange: { viewModel.scrub(to: $0) },
+                onScrubEnd: { viewModel.endScrubbing(at: $0) },
+                onSetTrimStartToCurrent: { viewModel.setVideoTrimStartToCurrentTime() },
+                onSetTrimEndToCurrent: { viewModel.setVideoTrimEndToCurrentTime() },
+                onResetTrimRange: { viewModel.resetVideoTrimRange() }
             )
             .padding(.horizontal, 12)
             .padding(.bottom, 6)

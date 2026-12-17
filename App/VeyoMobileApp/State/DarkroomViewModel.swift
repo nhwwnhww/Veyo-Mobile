@@ -169,6 +169,8 @@ public final class DarkroomViewModel {
     public var durationSeconds: Double = 0
     public var currentTimeSeconds: Double = 0
     public var isScrubbing: Bool = false
+    public var videoTrimFilmstrip: [UIImage] = []
+    public var videoTrimFilmstripClipID: UUID?
 
     public var isImporting: Bool = false
     public var importErrorMessage: String?
@@ -202,6 +204,35 @@ public final class DarkroomViewModel {
     private var batchExportTask: Task<Void, Never>?
     private var batchExportTempDirectory: URL?
 
+    // MARK: - Workspace Multi-Clip Timeline State
+    public var workspaceTimeline: WorkspaceTimelineSequence = .empty
+    public var selectedWorkspaceClipID: UUID?
+    public var workspacePlayheadSeconds: Double = 0
+    public var isWorkspacePlaying: Bool = false
+    public var workspaceFilmstrips: [UUID: [UIImage]] = [:]
+    public var workspaceActivePhotoImage: UIImage? = nil
+    public var workspaceUndoStack: [WorkspaceTimelineSequence] = []
+    public var workspaceRedoStack: [WorkspaceTimelineSequence] = []
+    public var isShowingWorkspaceAddSheet: Bool = false
+    public var isReplacingWorkspaceClip: Bool = false
+    public var isShowingWorkspaceExportSheet: Bool = false
+    public var isExportingWorkspace: Bool = false
+    public var workspaceExportProgress: ExportProgress?
+    public var workspaceExportedURL: URL?
+    public var workspaceExportErrorMessage: String?
+    public var workspaceSavedToPhotosSuccess: Bool = false
+    public var workspaceExportFilename: String = ""
+
+    private var workspaceDecoder: (any VideoFrameDecoder)?
+    private var workspaceDecoderMediaID: UUID?
+    private var workspacePlaybackTask: Task<Void, Never>?
+    private var workspaceFilmstripTask: Task<Void, Never>?
+    private var workspaceExportTask: Task<Void, Never>?
+    private var workspaceRenderTask: Task<Void, Never>?
+    private var workspacePendingScrubTarget: (seconds: Double, accurate: Bool)?
+    private var isWorkspaceRenderLoopRunning: Bool = false
+    private var workspaceGradedPhotoCache: [UUID: UIImage] = [:]
+
     private var activeDecoder: (any VideoFrameDecoder)?
     private var activePhotoAsset: AVAsset?
     private var retainedResources: [UUID: SecurityScopedMediaResource] = [:]
@@ -222,6 +253,7 @@ public final class DarkroomViewModel {
     @ObservationIgnored private let photoRenderQueue = DispatchQueue(label: "com.veyo.mobile.photoRender", qos: .userInteractive)
     private var activePresetBaseRecipe: PhotoPresetRecipe?
     private var presetThumbTask: Task<Void, Never>?
+    private var trimFilmstripTask: Task<Void, Never>?
     private var presetThumbnailSignature: String?
     private var photoRenderGeneration: Int = 0
     private var savedResumeTimeByClipID: [UUID: Double] = [:]
@@ -254,6 +286,9 @@ public final class DarkroomViewModel {
     }
 
     public var canExport: Bool {
+        if activeTab == .workspace {
+            return !workspaceTimeline.clips.isEmpty && !isExportingWorkspace
+        }
         guard activeClipAvailability == .available && !isExporting else { return false }
         if activeAssetType == .photo {
             return activePhotoProxy != nil && (activeSourceURL != nil || activePhotoSourceData != nil)
@@ -378,10 +413,35 @@ public final class DarkroomViewModel {
         projectCoverThumbnails = covers
     }
 
-    public func createAndOpenProject(name: String) {
-        guard let created = ProjectStore.createProject(name: name) else { return }
+    public var activeProjectWorkflowMode: ProjectWorkflowMode {
+        activeProject?.workflowMode ?? .video
+    }
+
+    public var availableWorkspaceTabs: [WorkspaceTab] {
+        switch activeProjectWorkflowMode {
+        case .photo:
+            return [.mediaBin, .develop, .export]
+        case .video:
+            return WorkspaceTab.allCases
+        }
+    }
+
+    public func createAndOpenProject(name: String, workflowMode: ProjectWorkflowMode = .video) {
+        guard let created = ProjectStore.createProject(name: name, workflowMode: workflowMode) else { return }
         refreshProjectsList()
         openProject(created)
+    }
+
+    public func setProjectWorkflowMode(id: UUID, mode: ProjectWorkflowMode) {
+        guard let updated = ProjectStore.updateProjectWorkflowMode(id: id, mode: mode) else { return }
+        if activeProject?.id == id {
+            activeProject = updated
+            if mode == .photo && activeTab == .workspace {
+                switchTab(to: .mediaBin)
+            }
+        }
+        refreshProjectsList()
+        showToast("已切换为\(mode.displayName)")
     }
 
     public func renameProject(id: UUID, newName: String) {
@@ -492,6 +552,15 @@ public final class DarkroomViewModel {
 
         mediaItems = restoredItems
         thumbnails = restoredThumbs
+        workspaceTimeline = loadedProject.workspaceTimeline
+        selectedWorkspaceClipID = loadedProject.workspaceTimeline.clips.first?.id
+        workspacePlayheadSeconds = 0
+        workspaceUndoStack = []
+        workspaceRedoStack = []
+        workspaceFilmstrips = [:]
+        workspaceActivePhotoImage = nil
+        workspaceGradedPhotoCache = [:]
+        workspaceExportFilename = "\(loadedProject.name)_Final"
 
         Task {
             await checkMediaAvailability(attemptAutoReconnect: true)
@@ -521,6 +590,10 @@ public final class DarkroomViewModel {
         activeDevelopLoadTask = nil
         presetThumbTask?.cancel()
         presetThumbTask = nil
+        trimFilmstripTask?.cancel()
+        trimFilmstripTask = nil
+        videoTrimFilmstrip.removeAll()
+        videoTrimFilmstripClipID = nil
         exportTask?.cancel()
         exportTask = nil
         batchExportTask?.cancel()
@@ -529,6 +602,39 @@ public final class DarkroomViewModel {
         batchExportSummary = nil
         isShowingBatchShareSheet = false
         cleanupBatchExportTempFiles()
+
+        pauseWorkspacePlayback()
+        workspaceFilmstripTask?.cancel()
+        workspaceFilmstripTask = nil
+        workspaceRenderTask?.cancel()
+        workspaceRenderTask = nil
+        workspaceExportTask?.cancel()
+        workspaceExportTask = nil
+        workspaceDecoder?.close()
+        workspaceDecoder = nil
+        workspaceDecoderMediaID = nil
+        workspaceTimeline = .empty
+        selectedWorkspaceClipID = nil
+        workspacePlayheadSeconds = 0
+        workspaceUndoStack = []
+        workspaceRedoStack = []
+        workspaceFilmstrips = [:]
+        workspaceActivePhotoImage = nil
+        workspaceGradedPhotoCache = [:]
+        workspacePendingScrubTarget = nil
+        isWorkspaceRenderLoopRunning = false
+        isShowingWorkspaceAddSheet = false
+        isReplacingWorkspaceClip = false
+        isShowingWorkspaceExportSheet = false
+        isExportingWorkspace = false
+        workspaceExportProgress = nil
+        workspaceExportErrorMessage = nil
+        workspaceSavedToPhotosSuccess = false
+        workspaceExportFilename = ""
+        if let oldWorkspaceExport = workspaceExportedURL {
+            try? FileManager.default.removeItem(at: oldWorkspaceExport)
+            workspaceExportedURL = nil
+        }
 
         activeDecoder?.close()
         activeDecoder = nil
@@ -693,13 +799,26 @@ public final class DarkroomViewModel {
         if project.coverEntryID == nil || !entries.contains(where: { $0.id == project.coverEntryID }) {
             project.coverEntryID = entries.first?.id
         }
+        project.workspaceTimeline = workspaceTimeline
         project.updatedAt = Date()
         activeProject = project
         return project
     }
 
     public func switchTab(to tab: WorkspaceTab) {
+        if tab == .workspace && activeProjectWorkflowMode == .photo {
+            return
+        }
         guard activeTab != tab else { return }
+        let wasTimelinePreviewTab = (activeTab == .workspace) || (activeTab == .export && activeProjectWorkflowMode == .video)
+        if wasTimelinePreviewTab && tab != activeTab {
+            pauseWorkspacePlayback()
+            workspaceRenderTask?.cancel()
+            workspaceRenderTask = nil
+            isWorkspaceRenderLoopRunning = false
+            workspacePendingScrubTarget = nil
+            flushPendingPersist()
+        }
         if tab != .develop {
             if isFullscreenPreviewPresented {
                 exitFullscreenPreview()
@@ -718,6 +837,9 @@ public final class DarkroomViewModel {
                 videoSamplingPreviewImage = nil
                 renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
             }
+            if let id = selectedClipID, activeAssetType == .video {
+                gradesByClipID[id] = grade
+            }
             neighborPreloadTask?.cancel()
             neighborPreloadTask = nil
             activeDevelopLoadTask?.cancel()
@@ -729,7 +851,15 @@ public final class DarkroomViewModel {
             flushPendingPersist()
         }
         activeTab = tab
-        if tab == .develop {
+        if tab == .workspace || (tab == .export && activeProjectWorkflowMode == .video) {
+            prepareWorkspaceOnEnter()
+        } else if tab == .develop {
+            if activeAssetType == .video, selectedClipID != nil, let decoder = activeDecoder, decoder.canPlayFrames {
+                renderer?.updateOrientation(decoder.orientation)
+                renderer?.updateGrade(grade)
+                renderer?.updateBypassGrading(false)
+                pullFrameNow()
+            }
             preloadAdjacentDevelopPreviews()
             Task {
                 await checkMediaAvailability(attemptAutoReconnect: true)
@@ -946,6 +1076,11 @@ public final class DarkroomViewModel {
                 savedResumeTimeByClipID.removeValue(forKey: id)
             }
             mediaItems.removeAll { removedIDs.contains($0.id) }
+            workspaceTimeline.clips.removeAll { removedIDs.contains($0.mediaItemID) }
+            if let sel = selectedWorkspaceClipID, !workspaceTimeline.clips.contains(where: { $0.id == sel }) {
+                selectedWorkspaceClipID = workspaceTimeline.clips.first?.id
+            }
+            workspacePlayheadSeconds = min(workspacePlayheadSeconds, workspaceTimeline.totalDurationSeconds)
             persistActiveProject()
             updatePollingState()
         }
@@ -1028,6 +1163,10 @@ public final class DarkroomViewModel {
         isPlaying = false
         currentTimeSeconds = 0
         durationSeconds = 0
+        trimFilmstripTask?.cancel()
+        trimFilmstripTask = nil
+        videoTrimFilmstrip.removeAll()
+        videoTrimFilmstripClipID = nil
         activeClipAvailability = .available
         activeOfflineReason = nil
         grade = .default
@@ -1342,6 +1481,10 @@ public final class DarkroomViewModel {
         presetThumbTask = nil
         presetThumbnails.removeAll()
         presetThumbnailsClipID = nil
+        trimFilmstripTask?.cancel()
+        trimFilmstripTask = nil
+        videoTrimFilmstrip.removeAll()
+        videoTrimFilmstripClipID = nil
         cachedAutoEnhanceRecipe = nil
         activePresetBaseRecipe = nil
         presetThumbnailSignature = nil
@@ -2153,6 +2296,155 @@ public final class DarkroomViewModel {
         updatePollingState()
     }
 
+    // MARK: - Video Trim (Apple Photos-Style Non-Destructive In/Out)
+
+    public var resolvedVideoTrimBounds: (start: Double, end: Double) {
+        grade.trimRange.resolved(forDuration: durationSeconds)
+    }
+
+    public var isVideoTrimmed: Bool {
+        grade.trimRange.isTrimmed(forDuration: durationSeconds)
+    }
+
+    public var effectiveTrimmedDurationSeconds: Double {
+        let bounds = resolvedVideoTrimBounds
+        return max(0, bounds.end - bounds.start)
+    }
+
+    public func ensureVideoTrimFilmstripLoaded() {
+        guard activeAssetType == .video,
+              hasPlayableVideo,
+              let clipID = selectedClipID,
+              durationSeconds > 0 else { return }
+        if videoTrimFilmstripClipID == clipID && !videoTrimFilmstrip.isEmpty {
+            return
+        }
+
+        let asset: AVAsset?
+        if let photoAsset = activePhotoAsset {
+            asset = photoAsset
+        } else if let url = activeSourceURL {
+            asset = AVURLAsset(url: url)
+        } else {
+            asset = nil
+        }
+        guard let asset else { return }
+
+        trimFilmstripTask?.cancel()
+        videoTrimFilmstripClipID = clipID
+        videoTrimFilmstrip = []
+
+        let assetBox = SendableAVAssetBox(asset: asset)
+        let totalDuration = durationSeconds
+        let slotCount = 10
+
+        trimFilmstripTask = Task.detached(priority: .utility) { [weak self] in
+            guard let sourceAsset = assetBox.asset else { return }
+            let generator = AVAssetImageGenerator(asset: sourceAsset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 160, height: 120)
+            generator.requestedTimeToleranceBefore = CMTime(seconds: 0.25, preferredTimescale: 600)
+            generator.requestedTimeToleranceAfter = CMTime(seconds: 0.25, preferredTimescale: 600)
+
+            var images: [UIImage] = []
+            images.reserveCapacity(slotCount)
+
+            for i in 0..<slotCount {
+                if Task.isCancelled { return }
+                let sampleSec = totalDuration * (Double(i) + 0.5) / Double(slotCount)
+                let cmTime = CMTime(seconds: min(max(0, sampleSec), max(0, totalDuration - 0.02)), preferredTimescale: 600)
+                if let result = try? await generator.image(at: cmTime) {
+                    images.append(UIImage(cgImage: result.image))
+                }
+                if i == 2 || i == slotCount - 1 {
+                    let snapshot = images
+                    await MainActor.run { [weak self] in
+                        guard let self,
+                              !Task.isCancelled,
+                              self.selectedClipID == clipID,
+                              self.videoTrimFilmstripClipID == clipID else { return }
+                        self.videoTrimFilmstrip = snapshot
+                    }
+                }
+            }
+        }
+    }
+
+    public func updateVideoTrimRange(start: Double, end: Double, previewTime: Double?) {
+        guard durationSeconds > 0 else { return }
+        if isPlaying {
+            pause()
+        }
+        let minDur = min(0.2, durationSeconds)
+        let clampedStart = min(max(0, start), max(0, durationSeconds - minDur))
+        let clampedEnd = min(max(clampedStart + minDur, end), durationSeconds)
+
+        let normalizedStart = clampedStart < 0.02 ? 0.0 : clampedStart
+        let normalizedEnd: Double? = (durationSeconds - clampedEnd) < 0.02 ? nil : clampedEnd
+
+        grade.trimRange = VideoTrimRange(startSeconds: normalizedStart, endSeconds: normalizedEnd)
+        if let selectedClipID {
+            gradesByClipID[selectedClipID] = grade
+        }
+
+        if let previewTime {
+            let clampedPreview = min(max(0, previewTime), durationSeconds)
+            currentTimeSeconds = clampedPreview
+            if let decoder = activeDecoder, decoder.canPlayFrames {
+                Task {
+                    await decoder.seek(to: clampedPreview, accurate: false)
+                    pullFrameNow()
+                }
+            }
+        }
+    }
+
+    public func commitVideoTrimRange(previewTime: Double?) {
+        if let previewTime, durationSeconds > 0 {
+            let clampedPreview = min(max(0, previewTime), durationSeconds)
+            currentTimeSeconds = clampedPreview
+            if let selectedClipID {
+                savedResumeTimeByClipID[selectedClipID] = clampedPreview
+            }
+            if let decoder = activeDecoder, decoder.canPlayFrames {
+                Task {
+                    await decoder.seek(to: clampedPreview, accurate: true)
+                    pullFrameNow()
+                }
+            }
+        }
+        schedulePersistActiveProject()
+    }
+
+    public func setVideoTrimStartToCurrentTime() {
+        guard durationSeconds > 0 else { return }
+        let bounds = resolvedVideoTrimBounds
+        let minDur = min(0.2, durationSeconds)
+        let newStart = min(max(0, currentTimeSeconds), max(0, bounds.end - minDur))
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        updateVideoTrimRange(start: newStart, end: bounds.end, previewTime: newStart)
+        commitVideoTrimRange(previewTime: newStart)
+    }
+
+    public func setVideoTrimEndToCurrentTime() {
+        guard durationSeconds > 0 else { return }
+        let bounds = resolvedVideoTrimBounds
+        let minDur = min(0.2, durationSeconds)
+        let newEnd = max(min(durationSeconds, currentTimeSeconds), min(durationSeconds, bounds.start + minDur))
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        updateVideoTrimRange(start: bounds.start, end: newEnd, previewTime: newEnd)
+        commitVideoTrimRange(previewTime: newEnd)
+    }
+
+    public func resetVideoTrimRange() {
+        grade.trimRange = .full
+        if let selectedClipID {
+            gradesByClipID[selectedClipID] = grade
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        persistActiveProject()
+    }
+
     // MARK: - Playback & Scrubbing
 
     public func togglePlayPause() {
@@ -2166,10 +2458,32 @@ public final class DarkroomViewModel {
         if isPlaying {
             pause()
         } else {
-            decoder.play()
-            isPlaying = true
-            startPlaybackLoop()
-            ensureReachabilityPolling()
+            let bounds = resolvedVideoTrimBounds
+            let needsSeekToStart = isVideoTrimmed && (
+                currentTimeSeconds < bounds.start - 0.03 ||
+                currentTimeSeconds >= bounds.end - 0.05
+            )
+            if needsSeekToStart {
+                let targetClipID = selectedClipID
+                currentTimeSeconds = bounds.start
+                Task { [weak self] in
+                    await decoder.seek(to: bounds.start, accurate: true)
+                    guard let self,
+                          self.selectedClipID == targetClipID,
+                          let active = self.activeDecoder,
+                          active.canPlayFrames else { return }
+                    self.pullFrameNow()
+                    active.play()
+                    self.isPlaying = true
+                    self.startPlaybackLoop()
+                    self.ensureReachabilityPolling()
+                }
+            } else {
+                decoder.play()
+                isPlaying = true
+                startPlaybackLoop()
+                ensureReachabilityPolling()
+            }
         }
     }
 
@@ -2257,7 +2571,22 @@ public final class DarkroomViewModel {
             renderer?.submitPixelBuffer(frame.pixelBuffer, presentationTime: frame.presentationTime)
         }
         if !isScrubbing {
-            currentTimeSeconds = decoder.currentTimeSeconds
+            let liveTime = decoder.currentTimeSeconds
+            if isVideoTrimmed {
+                let bounds = resolvedVideoTrimBounds
+                if liveTime >= bounds.end - 0.02 {
+                    decoder.pause()
+                    isPlaying = false
+                    stopPlaybackLoop()
+                    currentTimeSeconds = bounds.end
+                    if let selectedClipID {
+                        savedResumeTimeByClipID[selectedClipID] = bounds.end
+                    }
+                    updatePollingState()
+                    return
+                }
+            }
+            currentTimeSeconds = liveTime
             if let selectedClipID {
                 savedResumeTimeByClipID[selectedClipID] = currentTimeSeconds
             }
@@ -2279,7 +2608,10 @@ public final class DarkroomViewModel {
         initialPresentationTime: CMTime?,
         clipID: UUID?
     ) async {
-        let clampedTarget = max(0, min(targetSeconds, max(0, decoder.durationSeconds)))
+        let initialTarget = (targetSeconds <= 0.05 && isVideoTrimmed)
+            ? resolvedVideoTrimBounds.start
+            : targetSeconds
+        let clampedTarget = max(0, min(initialTarget, max(0, decoder.durationSeconds)))
         if clampedTarget > 0.05 {
             currentTimeSeconds = clampedTarget
             await decoder.seek(to: clampedTarget, accurate: true)
@@ -3515,6 +3847,17 @@ public final class DarkroomViewModel {
         schedulePersistActiveProject()
     }
 
+    public func renamePhotoMask(id: UUID, newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let idx = photoGrade.masks.firstIndex(where: { $0.id == id }) else { return }
+        photoGrade.masks[idx].name = trimmed
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        schedulePersistActiveProject()
+    }
+
     public func deleteSelectedMask() {
         guard let id = selectedMaskID,
               let idx = photoGrade.masks.firstIndex(where: { $0.id == id }) else { return }
@@ -3751,6 +4094,37 @@ public final class DarkroomViewModel {
         schedulePersistActiveProject()
     }
 
+    public func addMaskSmartBoxStroke(from startPoint: MaskNormalizedPoint, to endPoint: MaskNormalizedPoint) {
+        guard let idx = photoGrade.masks.firstIndex(where: { $0.id == selectedMaskID }) else { return }
+        let minX = min(startPoint.x, endPoint.x)
+        let maxX = max(startPoint.x, endPoint.x)
+        let minY = min(startPoint.y, endPoint.y)
+        let maxY = max(startPoint.y, endPoint.y)
+        guard (maxX - minX) >= 0.015 || (maxY - minY) >= 0.015 else { return }
+
+        let stroke = PhotoMaskStroke(
+            mode: brushMode,
+            style: .smartBox,
+            points: [
+                MaskNormalizedPoint(x: minX, y: minY),
+                MaskNormalizedPoint(x: maxX, y: maxY)
+            ],
+            radius: brushRadius,
+            feather: brushFeather,
+            tolerance: brushTolerance,
+            seedColorRGB: nil
+        )
+        photoGrade.masks[idx].strokes.append(stroke)
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        isActivelyBrushingStroke = false
+        isMaskOverlayVisible = true
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
     public func undoLastMaskStroke() {
         guard let idx = photoGrade.masks.firstIndex(where: { $0.id == selectedMaskID }),
               !photoGrade.masks[idx].strokes.isEmpty else { return }
@@ -3909,6 +4283,11 @@ public final class DarkroomViewModel {
 
     public func prepareExportSheet() {
         guard canExport else { return }
+        if activeTab == .workspace {
+            pauseWorkspacePlayback()
+            switchTab(to: .export)
+            return
+        }
         exportProgress = nil
         exportErrorMessage = nil
         savedToPhotosSuccess = false
@@ -4413,6 +4792,775 @@ public final class DarkroomViewModel {
         if let dir = batchExportTempDirectory {
             try? FileManager.default.removeItem(at: dir)
             batchExportTempDirectory = nil
+        }
+    }
+
+    // MARK: - Workspace Multi-Clip Timeline
+
+    public var workspaceMediaCandidates: [MediaBinItem] {
+        mediaItems.filter { item in
+            guard item.availability == .available else { return false }
+            if item.assetType == .photo { return true }
+            return item.containerKind != .canonCRM
+        }
+    }
+
+    public var selectedWorkspaceClip: WorkspaceTimelineClip? {
+        guard let id = selectedWorkspaceClipID else { return nil }
+        return workspaceTimeline.clips.first(where: { $0.id == id })
+    }
+
+    public var canUndoWorkspace: Bool { !workspaceUndoStack.isEmpty }
+    public var canRedoWorkspace: Bool { !workspaceRedoStack.isEmpty }
+    public var workspaceTotalDuration: Double { workspaceTimeline.totalDurationSeconds }
+
+    public func workspaceMediaItem(for clip: WorkspaceTimelineClip) -> MediaBinItem? {
+        mediaItems.first(where: { $0.id == clip.mediaItemID })
+    }
+
+    public func isWorkspaceClipPhoto(_ clip: WorkspaceTimelineClip) -> Bool {
+        workspaceMediaItem(for: clip)?.assetType == .photo
+    }
+
+    public func isWorkspaceItemEdited(_ item: MediaBinItem) -> Bool {
+        switch item.assetType {
+        case .photo:
+            return (photoGradesByClipID[item.id] ?? .default).isEdited
+        case .video:
+            return effectiveVideoGrade(for: item.id).isEdited
+        }
+    }
+
+    public func workspaceSourceDuration(for mediaItemID: UUID) -> Double {
+        guard let item = mediaItems.first(where: { $0.id == mediaItemID }) else { return 10.0 }
+        if item.assetType == .photo {
+            return 30.0
+        }
+        if let dur = item.metadata?.durationSeconds, dur > 0.1 {
+            return dur
+        }
+        return 10.0
+    }
+
+    public func prepareWorkspaceOnEnter() {
+        let validIDs = Set(mediaItems.map(\.id))
+        workspaceTimeline.clips.removeAll { !validIDs.contains($0.mediaItemID) }
+        if selectedWorkspaceClipID == nil || !workspaceTimeline.clips.contains(where: { $0.id == selectedWorkspaceClipID }) {
+            selectedWorkspaceClipID = workspaceTimeline.clips.first?.id
+        }
+        workspacePlayheadSeconds = min(max(0, workspacePlayheadSeconds), workspaceTotalDuration)
+        workspaceGradedPhotoCache.removeAll()
+
+        renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
+        renderer?.updateBypassGrading(false)
+
+        generateWorkspaceFilmstripsIfNeeded()
+        if workspaceTimeline.clips.isEmpty {
+            workspaceActivePhotoImage = nil
+            renderer?.clearFrameAndFlushCache()
+        } else {
+            renderWorkspaceFrameAtPlayhead(accurate: true)
+        }
+    }
+
+    private func pushWorkspaceUndoSnapshot() {
+        workspaceUndoStack.append(workspaceTimeline)
+        if workspaceUndoStack.count > 30 {
+            workspaceUndoStack.removeFirst(workspaceUndoStack.count - 30)
+        }
+        workspaceRedoStack.removeAll()
+    }
+
+    public func undoWorkspaceEdit() {
+        guard let previous = workspaceUndoStack.popLast() else { return }
+        pauseWorkspacePlayback()
+        workspaceRedoStack.append(workspaceTimeline)
+        workspaceTimeline = previous
+        if let sel = selectedWorkspaceClipID, !workspaceTimeline.clips.contains(where: { $0.id == sel }) {
+            selectedWorkspaceClipID = workspaceTimeline.clips.first?.id
+        }
+        workspacePlayheadSeconds = min(max(0, workspacePlayheadSeconds), workspaceTotalDuration)
+        schedulePersistActiveProject()
+        generateWorkspaceFilmstripsIfNeeded()
+        renderWorkspaceFrameAtPlayhead(accurate: true)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    public func redoWorkspaceEdit() {
+        guard let next = workspaceRedoStack.popLast() else { return }
+        pauseWorkspacePlayback()
+        workspaceUndoStack.append(workspaceTimeline)
+        workspaceTimeline = next
+        if let sel = selectedWorkspaceClipID, !workspaceTimeline.clips.contains(where: { $0.id == sel }) {
+            selectedWorkspaceClipID = workspaceTimeline.clips.first?.id
+        }
+        workspacePlayheadSeconds = min(max(0, workspacePlayheadSeconds), workspaceTotalDuration)
+        schedulePersistActiveProject()
+        generateWorkspaceFilmstripsIfNeeded()
+        renderWorkspaceFrameAtPlayhead(accurate: true)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    public func selectWorkspaceClip(_ id: UUID?) {
+        selectedWorkspaceClipID = id
+    }
+
+    public func appendMediaItemsToWorkspace(_ ids: [UUID]) {
+        let itemsToAdd = ids.compactMap { id in
+            mediaItems.first(where: { $0.id == id && ($0.assetType == .photo || $0.containerKind != .canonCRM) })
+        }
+        guard !itemsToAdd.isEmpty else { return }
+        pauseWorkspacePlayback()
+        pushWorkspaceUndoSnapshot()
+
+        Task { [weak self] in
+            guard let self else { return }
+            var newClips: [WorkspaceTimelineClip] = []
+            for item in itemsToAdd {
+                if item.assetType == .photo {
+                    let clip = WorkspaceTimelineClip(
+                        mediaItemID: item.id,
+                        sourceStartSeconds: 0,
+                        sourceEndSeconds: 3.0,
+                        speed: 1.0,
+                        volume: 0.0
+                    )
+                    newClips.append(clip)
+                } else {
+                    var duration = item.metadata?.durationSeconds ?? 0
+                    if duration <= 0.1 {
+                        if let asset = await self.resolveAVAssetForWorkspace(item: item) {
+                            let loaded = try? await asset.load(.duration)
+                            if let loaded, loaded.isNumeric, loaded.seconds > 0.1 {
+                                duration = loaded.seconds
+                            }
+                        }
+                    }
+                    if duration <= 0.1 { duration = 3.0 }
+                    let clipGrade = self.effectiveVideoGrade(for: item.id)
+                    let bounds = clipGrade.trimRange.resolved(forDuration: duration, minimumDuration: 0.2)
+                    let clip = WorkspaceTimelineClip(
+                        mediaItemID: item.id,
+                        sourceStartSeconds: bounds.start,
+                        sourceEndSeconds: bounds.end
+                    )
+                    newClips.append(clip)
+                }
+            }
+            guard !newClips.isEmpty else { return }
+            let insertTime = self.workspaceTotalDuration
+            self.workspaceTimeline.clips.append(contentsOf: newClips)
+            self.selectedWorkspaceClipID = newClips.first?.id
+            if self.workspaceTimeline.clips.count == newClips.count {
+                self.workspacePlayheadSeconds = 0
+            } else {
+                self.workspacePlayheadSeconds = insertTime
+            }
+            self.schedulePersistActiveProject()
+            self.generateWorkspaceFilmstripsIfNeeded()
+            self.renderWorkspaceFrameAtPlayhead(accurate: true)
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        }
+    }
+
+    public func replaceSelectedWorkspaceClip(with mediaItemID: UUID) {
+        guard let selectedID = selectedWorkspaceClipID,
+              let index = workspaceTimeline.clips.firstIndex(where: { $0.id == selectedID }),
+              let item = mediaItems.first(where: { $0.id == mediaItemID && ($0.assetType == .photo || $0.containerKind != .canonCRM) }) else {
+            return
+        }
+        pauseWorkspacePlayback()
+        pushWorkspaceUndoSnapshot()
+
+        Task { [weak self] in
+            guard let self else { return }
+            let startSec: Double
+            let endSec: Double
+            if item.assetType == .photo {
+                startSec = 0
+                endSec = 3.0
+            } else {
+                var duration = item.metadata?.durationSeconds ?? 0
+                if duration <= 0.1, let asset = await self.resolveAVAssetForWorkspace(item: item) {
+                    let loaded = try? await asset.load(.duration)
+                    if let loaded, loaded.isNumeric, loaded.seconds > 0.1 {
+                        duration = loaded.seconds
+                    }
+                }
+                if duration <= 0.1 { duration = 3.0 }
+                let clipGrade = self.effectiveVideoGrade(for: item.id)
+                let bounds = clipGrade.trimRange.resolved(forDuration: duration, minimumDuration: 0.2)
+                startSec = bounds.start
+                endSec = bounds.end
+            }
+            guard index < self.workspaceTimeline.clips.count else { return }
+            var updated = self.workspaceTimeline.clips[index]
+            updated.mediaItemID = item.id
+            updated.sourceStartSeconds = startSec
+            updated.sourceEndSeconds = endSec
+            if item.assetType == .photo {
+                updated.speed = 1.0
+                updated.volume = 0.0
+            }
+            self.workspaceTimeline.clips[index] = updated
+            self.workspacePlayheadSeconds = min(self.workspacePlayheadSeconds, self.workspaceTotalDuration)
+            self.schedulePersistActiveProject()
+            self.generateWorkspaceFilmstripsIfNeeded()
+            self.renderWorkspaceFrameAtPlayhead(accurate: true)
+            self.showToast("已替换为 \(item.filename)")
+        }
+    }
+
+    public func updateSelectedWorkspaceClipDuration(_ seconds: Double, commitUndo: Bool = true) {
+        guard let selectedID = selectedWorkspaceClipID,
+              let index = workspaceTimeline.clips.firstIndex(where: { $0.id == selectedID }) else {
+            return
+        }
+        let clamped = min(max(0.3, seconds), 30.0)
+        if commitUndo {
+            pushWorkspaceUndoSnapshot()
+        }
+        var clip = workspaceTimeline.clips[index]
+        clip.sourceStartSeconds = 0
+        clip.sourceEndSeconds = clamped
+        clip.speed = 1.0
+        workspaceTimeline.clips[index] = clip
+        workspacePlayheadSeconds = min(max(0, workspacePlayheadSeconds), workspaceTotalDuration)
+        schedulePersistActiveProject()
+    }
+
+    public func splitSelectedWorkspaceClipAtPlayhead() {
+        guard let hit = workspaceTimeline.hitTest(timelineSeconds: workspacePlayheadSeconds) else {
+            showToast("请将播放头移至片段中间")
+            return
+        }
+        let clip = hit.clip
+        let minSegment = 0.2
+        let splitSource = hit.sourceTimeSeconds
+        guard splitSource - clip.sourceStartSeconds >= minSegment,
+              clip.sourceEndSeconds - splitSource >= minSegment else {
+            showToast("片段过短，无法在此处分割")
+            return
+        }
+        pauseWorkspacePlayback()
+        pushWorkspaceUndoSnapshot()
+
+        var left = clip
+        left.sourceEndSeconds = splitSource
+        left.transitionToNext = .none
+
+        let right = WorkspaceTimelineClip(
+            mediaItemID: clip.mediaItemID,
+            sourceStartSeconds: splitSource,
+            sourceEndSeconds: clip.sourceEndSeconds,
+            speed: clip.speed,
+            volume: clip.volume,
+            transitionToNext: clip.transitionToNext,
+            transitionDurationSeconds: clip.transitionDurationSeconds
+        )
+        workspaceTimeline.clips[hit.index] = left
+        workspaceTimeline.clips.insert(right, at: hit.index + 1)
+        selectedWorkspaceClipID = right.id
+        schedulePersistActiveProject()
+        renderWorkspaceFrameAtPlayhead(accurate: true)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    public func duplicateSelectedWorkspaceClip() {
+        guard let selectedID = selectedWorkspaceClipID,
+              let index = workspaceTimeline.clips.firstIndex(where: { $0.id == selectedID }) else {
+            return
+        }
+        pauseWorkspacePlayback()
+        pushWorkspaceUndoSnapshot()
+        let original = workspaceTimeline.clips[index]
+        let copy = WorkspaceTimelineClip(
+            mediaItemID: original.mediaItemID,
+            sourceStartSeconds: original.sourceStartSeconds,
+            sourceEndSeconds: original.sourceEndSeconds,
+            speed: original.speed,
+            volume: original.volume,
+            transitionToNext: .none,
+            transitionDurationSeconds: original.transitionDurationSeconds
+        )
+        workspaceTimeline.clips.insert(copy, at: index + 1)
+        selectedWorkspaceClipID = copy.id
+        schedulePersistActiveProject()
+        renderWorkspaceFrameAtPlayhead(accurate: true)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    public func deleteSelectedWorkspaceClip() {
+        guard let selectedID = selectedWorkspaceClipID,
+              let index = workspaceTimeline.clips.firstIndex(where: { $0.id == selectedID }) else {
+            return
+        }
+        pauseWorkspacePlayback()
+        pushWorkspaceUndoSnapshot()
+        workspaceTimeline.clips.remove(at: index)
+        if workspaceTimeline.clips.isEmpty {
+            selectedWorkspaceClipID = nil
+            workspacePlayheadSeconds = 0
+            renderer?.clearFrameAndFlushCache()
+        } else {
+            let nextIndex = min(index, workspaceTimeline.clips.count - 1)
+            selectedWorkspaceClipID = workspaceTimeline.clips[nextIndex].id
+            workspacePlayheadSeconds = min(workspacePlayheadSeconds, workspaceTotalDuration)
+            renderWorkspaceFrameAtPlayhead(accurate: true)
+        }
+        schedulePersistActiveProject()
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    public func moveSelectedWorkspaceClip(offset: Int) {
+        guard offset != 0,
+              let selectedID = selectedWorkspaceClipID,
+              let index = workspaceTimeline.clips.firstIndex(where: { $0.id == selectedID }) else {
+            return
+        }
+        let target = index + offset
+        guard target >= 0 && target < workspaceTimeline.clips.count else { return }
+        pauseWorkspacePlayback()
+        pushWorkspaceUndoSnapshot()
+        let clip = workspaceTimeline.clips.remove(at: index)
+        workspaceTimeline.clips.insert(clip, at: target)
+        if let start = workspaceTimeline.startTime(for: clip.id) {
+            workspacePlayheadSeconds = start
+        }
+        schedulePersistActiveProject()
+        renderWorkspaceFrameAtPlayhead(accurate: true)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    public func trimWorkspaceClip(id: UUID, sourceStart: Double?, sourceEnd: Double?, commitUndo: Bool) {
+        guard let index = workspaceTimeline.clips.firstIndex(where: { $0.id == id }) else { return }
+        if commitUndo {
+            pushWorkspaceUndoSnapshot()
+        }
+        let maxDuration = max(workspaceTimeline.clips[index].sourceEndSeconds, workspaceSourceDuration(for: workspaceTimeline.clips[index].mediaItemID))
+        var clip = workspaceTimeline.clips[index]
+        if let newStart = sourceStart {
+            clip.sourceStartSeconds = min(max(0, newStart), clip.sourceEndSeconds - 0.2)
+        }
+        if let newEnd = sourceEnd {
+            clip.sourceEndSeconds = max(clip.sourceStartSeconds + 0.2, min(maxDuration, newEnd))
+        }
+        workspaceTimeline.clips[index] = clip
+        workspacePlayheadSeconds = min(max(0, workspacePlayheadSeconds), workspaceTotalDuration)
+        schedulePersistActiveProject()
+        renderWorkspaceFrameAtPlayhead(accurate: false)
+    }
+
+    public func updateSelectedWorkspaceClipSpeed(_ speed: Double) {
+        guard let selectedID = selectedWorkspaceClipID,
+              let index = workspaceTimeline.clips.firstIndex(where: { $0.id == selectedID }) else {
+            return
+        }
+        pauseWorkspacePlayback()
+        pushWorkspaceUndoSnapshot()
+        workspaceTimeline.clips[index].speed = min(max(speed, 0.25), 4.0)
+        workspacePlayheadSeconds = min(workspacePlayheadSeconds, workspaceTotalDuration)
+        schedulePersistActiveProject()
+        renderWorkspaceFrameAtPlayhead(accurate: true)
+    }
+
+    public func updateSelectedWorkspaceClipVolume(_ volume: Double) {
+        guard let selectedID = selectedWorkspaceClipID,
+              let index = workspaceTimeline.clips.firstIndex(where: { $0.id == selectedID }) else {
+            return
+        }
+        workspaceTimeline.clips[index].volume = min(max(volume, 0.0), 1.0)
+        schedulePersistActiveProject()
+    }
+
+    public func updateWorkspaceClipTransition(id: UUID, style: WorkspaceTransitionStyle) {
+        guard let index = workspaceTimeline.clips.firstIndex(where: { $0.id == id }) else { return }
+        pushWorkspaceUndoSnapshot()
+        workspaceTimeline.clips[index].transitionToNext = style
+        schedulePersistActiveProject()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    public func openSelectedWorkspaceClipInDevelop() {
+        let targetClip = selectedWorkspaceClip ?? workspaceTimeline.hitTest(timelineSeconds: workspacePlayheadSeconds)?.clip
+        guard let clip = targetClip,
+              let item = mediaItems.first(where: { $0.id == clip.mediaItemID }) else {
+            return
+        }
+        pauseWorkspacePlayback()
+        Task { [weak self] in
+            guard let self else { return }
+            await self.selectAndDevelop(item: item)
+        }
+    }
+
+    public func seekWorkspace(to seconds: Double, accurate: Bool) {
+        let clamped = min(max(0, seconds), workspaceTotalDuration)
+        workspacePlayheadSeconds = clamped
+        if let hit = workspaceTimeline.hitTest(timelineSeconds: clamped) {
+            if selectedWorkspaceClipID == nil {
+                selectedWorkspaceClipID = hit.clip.id
+            }
+        }
+        renderWorkspaceFrameAtPlayhead(accurate: accurate)
+    }
+
+    public func toggleWorkspacePlayback() {
+        if isWorkspacePlaying {
+            pauseWorkspacePlayback()
+        } else {
+            startWorkspacePlayback()
+        }
+    }
+
+    public func pauseWorkspacePlayback() {
+        isWorkspacePlaying = false
+        workspacePlaybackTask?.cancel()
+        workspacePlaybackTask = nil
+    }
+
+    private func startWorkspacePlayback() {
+        guard !workspaceTimeline.clips.isEmpty, workspaceTotalDuration > 0.05 else { return }
+        if workspacePlayheadSeconds >= workspaceTotalDuration - 0.04 {
+            workspacePlayheadSeconds = 0
+        }
+        isWorkspacePlaying = true
+        workspacePlaybackTask?.cancel()
+        workspacePlaybackTask = Task { [weak self] in
+            guard let self else { return }
+            var lastTick = CACurrentMediaTime()
+            while !Task.isCancelled && self.isWorkspacePlaying {
+                let now = CACurrentMediaTime()
+                let dt = min(max(0, now - lastTick), 0.1)
+                lastTick = now
+                let nextTime = self.workspacePlayheadSeconds + dt
+                if nextTime >= self.workspaceTotalDuration {
+                    self.workspacePlayheadSeconds = self.workspaceTotalDuration
+                    await self.renderWorkspaceFrameNow(at: self.workspacePlayheadSeconds, accurate: true)
+                    self.pauseWorkspacePlayback()
+                    break
+                } else {
+                    self.workspacePlayheadSeconds = nextTime
+                    await self.renderWorkspaceFrameNow(at: nextTime, accurate: false)
+                }
+                try? await Task.sleep(nanoseconds: 33_000_000)
+            }
+        }
+    }
+
+    private func renderWorkspaceFrameAtPlayhead(accurate: Bool) {
+        workspacePendingScrubTarget = (workspacePlayheadSeconds, accurate)
+        guard !isWorkspaceRenderLoopRunning else { return }
+        isWorkspaceRenderLoopRunning = true
+        workspaceRenderTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.isWorkspaceRenderLoopRunning = false }
+            while !Task.isCancelled, let next = self.workspacePendingScrubTarget {
+                self.workspacePendingScrubTarget = nil
+                await self.renderWorkspaceFrameNow(at: next.seconds, accurate: next.accurate)
+            }
+        }
+    }
+
+    private func renderWorkspaceFrameNow(at timelineSeconds: Double, accurate: Bool) async {
+        guard let hit = workspaceTimeline.hitTest(timelineSeconds: timelineSeconds) else {
+            workspaceActivePhotoImage = nil
+            renderer?.clearFrameAndFlushCache()
+            return
+        }
+        guard let item = mediaItems.first(where: { $0.id == hit.clip.mediaItemID }) else { return }
+
+        if item.assetType == .photo {
+            if let cached = workspaceGradedPhotoCache[item.id] {
+                workspaceActivePhotoImage = cached
+                return
+            }
+            if let img = await resolveWorkspacePhotoImage(for: item, maxPixelSize: 1920) {
+                workspaceGradedPhotoCache[item.id] = img
+                workspaceActivePhotoImage = img
+            } else {
+                workspaceActivePhotoImage = thumbnails[item.id]
+            }
+            return
+        }
+
+        workspaceActivePhotoImage = nil
+        guard let decoder = await ensureWorkspaceDecoder(for: item) else { return }
+        guard !Task.isCancelled else { return }
+
+        let clipGrade = effectiveVideoGrade(for: item.id)
+        renderer?.updateOrientation(decoder.orientation)
+        renderer?.updateGrade(clipGrade)
+        renderer?.updateBypassGrading(false)
+
+        let clampedSource = min(max(0, hit.sourceTimeSeconds), max(0, decoder.durationSeconds - 0.02))
+        await decoder.seek(to: clampedSource, accurate: accurate)
+        if let frame = decoder.pullFrameAtCurrentTime() {
+            renderer?.submitPixelBuffer(frame.pixelBuffer, presentationTime: frame.presentationTime)
+            renderer?.forceRedraw()
+        } else if let asset = await resolveAVAssetForWorkspace(item: item) {
+            let fallbackTime = CMTime(seconds: clampedSource, preferredTimescale: 600)
+            if let fallback = await generateFallbackPixelBuffer(asset: asset, at: fallbackTime) {
+                renderer?.submitPixelBuffer(fallback, presentationTime: fallbackTime)
+                renderer?.forceRedraw()
+            }
+        }
+    }
+
+    private func resolveWorkspacePhotoImage(for item: MediaBinItem, maxPixelSize: Int) async -> UIImage? {
+        let engine = photoEngine
+        let pGrade = photoGradesByClipID[item.id] ?? .default
+        var baseCG: CGImage? = nil
+
+        if let localID = item.photoLocalIdentifier {
+            if let previewUI = await fetchPhotoPreviewImage(localIdentifier: localID, maxPixelSize: CGFloat(maxPixelSize)) {
+                baseCG = previewUI.cgImage
+            }
+        } else if FileManager.default.fileExists(atPath: item.url.path) {
+            let url = item.url
+            let box = await Task.detached(priority: .userInitiated) {
+                SendableCGImageBox(image: engine.generateThumbnail(from: url, maxPixelSize: maxPixelSize))
+            }.value
+            baseCG = box.image
+        }
+
+        guard let rawCG = baseCG else {
+            return thumbnails[item.id]
+        }
+        guard pGrade.isEdited else {
+            return UIImage(cgImage: rawCG)
+        }
+        let gradedBox = await Task.detached(priority: .userInitiated) {
+            let ci = CIImage(cgImage: rawCG)
+            return SendableCGImageBox(image: engine.renderPresetThumbnailCGImage(baseCI: ci, grade: pGrade))
+        }.value
+        return UIImage(cgImage: gradedBox.image ?? rawCG)
+    }
+
+    private func ensureWorkspaceDecoder(for item: MediaBinItem) async -> (any VideoFrameDecoder)? {
+        if workspaceDecoderMediaID == item.id, let existing = workspaceDecoder, existing.canPlayFrames {
+            return existing
+        }
+        workspaceDecoder?.close()
+        workspaceDecoder = nil
+        workspaceDecoderMediaID = nil
+
+        guard let asset = await resolveAVAssetForWorkspace(item: item) else { return nil }
+        do {
+            let opened = try await AVFoundationFrameDecoder.open(
+                asset: asset,
+                filename: item.filename,
+                fileSizeBytes: item.fileSizeBytes,
+                sourceURL: item.photoLocalIdentifier == nil ? item.url : nil
+            )
+            workspaceDecoder = opened.decoder
+            workspaceDecoderMediaID = item.id
+            return opened.decoder
+        } catch {
+            return nil
+        }
+    }
+
+    private func resolveAVAssetForWorkspace(item: MediaBinItem) async -> AVAsset? {
+        if let localID = item.photoLocalIdentifier {
+            return await fetchPhotoAVAsset(localIdentifier: localID)
+        }
+        guard FileManager.default.fileExists(atPath: item.url.path) else { return nil }
+        return AVURLAsset(url: item.url)
+    }
+
+    public func generateWorkspaceFilmstripsIfNeeded() {
+        let missingIDs = Set(workspaceTimeline.clips.map(\.mediaItemID)).filter { workspaceFilmstrips[$0] == nil }
+        guard !missingIDs.isEmpty else { return }
+        workspaceFilmstripTask?.cancel()
+        workspaceFilmstripTask = Task { [weak self] in
+            guard let self else { return }
+            for mediaID in missingIDs {
+                if Task.isCancelled { break }
+                guard let item = self.mediaItems.first(where: { $0.id == mediaID }) else { continue }
+                if item.assetType == .photo {
+                    if let photoImg = await self.resolveWorkspacePhotoImage(for: item, maxPixelSize: 320) {
+                        self.workspaceFilmstrips[mediaID] = [photoImg]
+                    }
+                    continue
+                }
+                guard let asset = await self.resolveAVAssetForWorkspace(item: item) else {
+                    continue
+                }
+                let box = SendableAVAssetBox(asset: asset)
+                let cgImages: [CGImage] = await Task.detached(priority: .utility) {
+                    guard let asset = box.asset else { return [] }
+                    let duration = (try? await asset.load(.duration).seconds) ?? 3.0
+                    let safeDur = max(0.2, duration.isFinite ? duration : 3.0)
+                    let generator = AVAssetImageGenerator(asset: asset)
+                    generator.appliesPreferredTrackTransform = true
+                    generator.maximumSize = CGSize(width: 160, height: 160)
+                    generator.requestedTimeToleranceBefore = CMTime(seconds: 0.25, preferredTimescale: 600)
+                    generator.requestedTimeToleranceAfter = CMTime(seconds: 0.25, preferredTimescale: 600)
+                    let count = 8
+                    var results: [CGImage] = []
+                    for idx in 0..<count {
+                        let fraction = (Double(idx) + 0.5) / Double(count)
+                        let time = CMTime(seconds: safeDur * fraction, preferredTimescale: 600)
+                        if let cg = try? await generator.image(at: time).image {
+                            results.append(cg)
+                        }
+                    }
+                    return results
+                }.value
+                if !cgImages.isEmpty {
+                    self.workspaceFilmstrips[mediaID] = cgImages.map { UIImage(cgImage: $0) }
+                }
+            }
+        }
+    }
+
+    public var workspaceEstimatedFileSizeText: String {
+        let duration = workspaceTotalDuration
+        guard duration > 0.05 else { return "0 MB" }
+        let baseMbps: Double
+        switch exportConfig.videoResolution {
+        case .uhd4K, .original:
+            baseMbps = exportConfig.videoCodec == .hevc8Bit ? 38.0 : 52.0
+        case .hd1080p:
+            baseMbps = exportConfig.videoCodec == .hevc8Bit ? 12.0 : 18.0
+        }
+        let videoMbps = baseMbps * exportConfig.videoQuality.bitrateFactor
+        let audioMbps = exportConfig.videoIncludeAudio ? 0.256 : 0.0
+        let totalMB = ((videoMbps + audioMbps) / 8.0) * duration
+        if totalMB >= 1024 {
+            return String(format: "≈ %.2f GB", totalMB / 1024.0)
+        } else if totalMB >= 10 {
+            return String(format: "≈ %.0f MB", totalMB)
+        } else {
+            return String(format: "≈ %.1f MB", max(0.2, totalMB))
+        }
+    }
+
+    public func resetWorkspaceExportResult() {
+        workspaceExportProgress = nil
+        workspaceExportErrorMessage = nil
+        workspaceSavedToPhotosSuccess = false
+        if let old = workspaceExportedURL {
+            try? FileManager.default.removeItem(at: old)
+            workspaceExportedURL = nil
+        }
+    }
+
+    public func startWorkspaceExport() {
+        guard !isExportingWorkspace, !workspaceTimeline.clips.isEmpty else { return }
+        pauseWorkspacePlayback()
+        isExportingWorkspace = true
+        workspaceExportProgress = ExportProgress(fraction: 0, framesCompleted: 0, estimatedFrames: 0, elapsedSeconds: 0)
+        workspaceExportErrorMessage = nil
+        workspaceSavedToPhotosSuccess = false
+        if let old = workspaceExportedURL {
+            try? FileManager.default.removeItem(at: old)
+            workspaceExportedURL = nil
+        }
+
+        let clipsSnapshot = workspaceTimeline.clips
+        let preset = exportConfig.videoExportPreset
+        let projectName = activeProject?.name ?? "VeyoWorkspace"
+        let trimmedCustom = workspaceExportFilename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawBase = trimmedCustom.isEmpty ? "\(projectName)_Final" : trimmedCustom
+
+        workspaceExportTask?.cancel()
+        workspaceExportTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                var segments: [MobileVideoExporter.WorkspaceExportSegment] = []
+                for clip in clipsSnapshot {
+                    guard let item = self.mediaItems.first(where: { $0.id == clip.mediaItemID }) else {
+                        continue
+                    }
+                    if item.assetType == .photo {
+                        if let photoUI = await self.resolveWorkspacePhotoImage(for: item, maxPixelSize: 3840),
+                           let cg = photoUI.cgImage {
+                            segments.append(MobileVideoExporter.WorkspaceExportSegment(
+                                stillImage: cg,
+                                durationSeconds: clip.timelineDurationSeconds
+                            ))
+                        }
+                    } else if let asset = await self.resolveAVAssetForWorkspace(item: item) {
+                        let grade = self.effectiveVideoGrade(for: item.id)
+                        segments.append(MobileVideoExporter.WorkspaceExportSegment(
+                            asset: asset,
+                            grade: grade,
+                            sourceStartSeconds: clip.sourceStartSeconds,
+                            sourceEndSeconds: clip.sourceEndSeconds,
+                            speed: clip.speed,
+                            volume: clip.volume,
+                            metadata: item.metadata
+                        ))
+                    }
+                }
+                guard !segments.isEmpty else {
+                    self.isExportingWorkspace = false
+                    self.workspaceExportErrorMessage = "时间线中没有可导出的有效素材片段。"
+                    return
+                }
+
+                guard let activeRenderer = self.renderer else {
+                    self.isExportingWorkspace = false
+                    self.workspaceExportErrorMessage = "渲染引擎未就绪，无法导出。"
+                    return
+                }
+
+                let safeBase = rawBase
+                    .replacingOccurrences(of: "/", with: "-")
+                    .replacingOccurrences(of: ":", with: "-")
+                let outURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("\(safeBase).mp4")
+
+                let exporter = MobileVideoExporter(renderer: activeRenderer)
+                let finalURL = try await exporter.exportTimeline(
+                    segments: segments,
+                    outputURL: outURL,
+                    preset: preset
+                ) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        self?.workspaceExportProgress = progress
+                    }
+                }
+                self.workspaceExportedURL = finalURL
+                self.isExportingWorkspace = false
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+            } catch is CancellationError {
+                self.isExportingWorkspace = false
+                self.workspaceExportProgress = nil
+            } catch {
+                self.isExportingWorkspace = false
+                self.workspaceExportErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func cancelWorkspaceExport() {
+        workspaceExportTask?.cancel()
+        workspaceExportTask = nil
+        isExportingWorkspace = false
+    }
+
+    public func saveExportedWorkspaceVideoToPhotos() {
+        guard let url = workspaceExportedURL else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            guard status == .authorized || status == .limited else {
+                self.workspaceExportErrorMessage = "请在系统设置中允许微影保存视频到相册。"
+                return
+            }
+            do {
+                try await PHPhotoLibrary.shared().performChanges {
+                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+                }
+                self.workspaceSavedToPhotosSuccess = true
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                self.showToast("已保存成片到相册")
+            } catch {
+                self.workspaceExportErrorMessage = error.localizedDescription
+            }
         }
     }
 }

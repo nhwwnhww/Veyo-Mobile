@@ -31,7 +31,9 @@ public enum MobileGradingShaderSource {
         float4 ycbcrParams0;        // (codeScale, lumaOffset, lumaRange, chromaOffset)
         float4 ycbcrParams1;        // (chromaRange, legalToCodeScale, legalToCodeOffset, unused)
         float4 primaryBasic0;       // (exposureEV, contrastNorm, highlightsNorm, shadowsNorm)
-        float4 primaryBasic1;       // (tempNorm, tintNorm, saturationScale, unused)
+        float4 primaryBasic1;       // (tempNorm, tintNorm, saturationScale, vibranceNorm)
+        float4 primaryBasic2;       // (whitesNorm, blacksNorm, dehazeNorm, textureNorm)
+        float4 primaryBasic3;       // (clarityNorm, 0, 0, 0)
         float4 lutDomainMin;        // (minR, minG, minB, lutIntensity)
         float4 lutDomainMax;        // (maxR, maxG, maxB, unused)
         uint flags;
@@ -249,8 +251,10 @@ public enum MobileGradingShaderSource {
     inline float3 applyBasicGrade(float3 c, constant MobileGradingUniforms& u) {
         const float3 lumaW = float3(0.2126f, 0.7152f, 0.0722f);
 
+        // 1. Exposure
         c *= exp2(u.primaryBasic0.x);
 
+        // 2. White Balance (Temperature & Tint)
         float temp = u.primaryBasic1.x;
         float tint = u.primaryBasic1.y;
         float3 wb = float3(
@@ -261,21 +265,87 @@ public enum MobileGradingShaderSource {
         wb /= max(dot(wb, lumaW), 1e-4f);
         c *= wb;
 
+        // 3. Contrast
         float contrast = u.primaryBasic0.y;
         if (abs(contrast) > 1e-5f) {
             float p = exp2(contrast * 0.9f);
             c = 0.18f * pow(max(c, float3(0.0f)) / 0.18f, float3(p));
         }
 
+        // 4. Highlights & Shadows
         float luma = max(dot(max(c, float3(0.0f)), lumaW), 0.0f);
         float shadowW = exp(-luma / 0.18f);
         float highW = smoothstep(0.18f, 1.0f, luma);
         c *= exp2(u.primaryBasic0.w * 1.15f * shadowW + u.primaryBasic0.z * 1.15f * highW);
 
+        // 5. Whites & Blacks
+        float whites = u.primaryBasic2.x;
+        float blacks = u.primaryBasic2.y;
+        if (abs(whites) > 1e-5f || abs(blacks) > 1e-5f) {
+            float wbLuma = max(dot(max(c, float3(0.0f)), lumaW), 0.0f);
+            float whiteW = smoothstep(0.42f, 1.0f, wbLuma);
+            float blackW = 1.0f - smoothstep(0.0f, 0.24f, wbLuma);
+            c += c * (whites * 0.45f * whiteW) + float3(whites * 0.035f * whiteW * whiteW);
+            c = max(c + float3(blacks * 0.055f * blackW), float3(0.0f));
+        }
+
+        // 6. Dehaze (atmospheric transmission + midtone contrast + chroma restore)
+        float dehaze = u.primaryBasic2.z;
+        if (abs(dehaze) > 1e-5f) {
+            if (dehaze > 0.0f) {
+                float minCh = min(c.r, min(c.g, c.b));
+                float veil = minCh * dehaze * 0.26f;
+                float denom = max(1.0f - dehaze * 0.24f, 0.55f);
+                c = max((c - float3(veil)) / denom, float3(0.0f));
+                float p = exp2(dehaze * 0.26f);
+                c = 0.18f * pow(max(c, float3(0.0f)) / 0.18f, float3(p));
+                float dhLuma = dot(c, lumaW);
+                c = mix(float3(dhLuma), c, 1.0f + dehaze * 0.18f);
+            } else {
+                float mist = -dehaze;
+                float dhLuma = max(dot(max(c, float3(0.0f)), lumaW), 0.0f);
+                float mistW = mist * 0.18f * (1.0f - smoothstep(0.20f, 1.0f, dhLuma) * 0.45f);
+                c = mix(c, float3(0.45f), mistW);
+            }
+        }
+
+        // 7. Vibrance (chroma-weighted saturation with gentle skin-tone protection)
+        float vibrance = u.primaryBasic1.w;
+        if (abs(vibrance) > 1e-5f) {
+            float maxC = max(c.r, max(c.g, c.b));
+            float minC = min(c.r, min(c.g, c.b));
+            float satProxy = (maxC > 1e-4f) ? clamp((maxC - minC) / maxC, 0.0f, 1.0f) : 0.0f;
+            float skinMask = (c.r > c.g && c.g > c.b) ? smoothstep(0.02f, 0.25f, c.r - c.b) : 0.0f;
+            float vibW = (1.0f - satProxy * 0.85f) * (1.0f - (vibrance > 0.0f ? 0.35f * skinMask : 0.0f));
+            float vibScale = max(0.0f, 1.0f + vibrance * 0.85f * vibW);
+            float vLuma = dot(c, lumaW);
+            c = mix(float3(vLuma), c, vibScale);
+        }
+
+        // 8. Saturation
         float sat = max(u.primaryBasic1.z, 0.0f);
         float outLuma = dot(c, lumaW);
         c = mix(float3(outLuma), c, sat);
         return max(c, float3(0.0f));
+    }
+
+    inline float sampleSourceLuma(
+        texture2d<float, access::read> lumaTex,
+        int2 coord,
+        int2 maxCoord,
+        constant MobileGradingUniforms& u
+    ) {
+        uint2 c = uint2(clamp(coord, int2(0), maxCoord));
+        if ((u.flags & FLAG_INPUT_IS_RGBA) != 0u) {
+            float3 p = lumaTex.read(c).rgb;
+            return dot(p, float3(0.2126f, 0.7152f, 0.0722f));
+        } else {
+            float sY = lumaTex.read(c).r;
+            float codeScale = u.ycbcrParams0.x;
+            float lumaOffset = u.ycbcrParams0.y;
+            float lumaRange = max(u.ycbcrParams0.z, 1e-6f);
+            return clamp((sY * codeScale - lumaOffset) / lumaRange, 0.0f, 1.0f);
+        }
     }
 
     inline float3 rgbToHSL(float3 rgb) {
@@ -593,6 +663,42 @@ public enum MobileGradingShaderSource {
                     linearOutput = softRollOff(linearOutput);
                 }
                 rgb = rec709OETF(linearOutput);
+            }
+
+            // Texture (fine local detail) & Clarity (broad midtone local contrast) in single pass
+            float textureAmt = u.primaryBasic2.w;
+            float clarityAmt = u.primaryBasic3.x;
+            if ((u.flags & FLAG_HAS_BASIC_GRADE) != 0u && (abs(textureAmt) > 1e-4f || abs(clarityAmt) > 1e-4f)) {
+                int2 sc = int2(srcCoord);
+                int2 maxSC = int2(max(int(srcW) - 1, 0), max(int(srcH) - 1, 0));
+                float centerY = sampleSourceLuma(lumaTex, sc, maxSC, u);
+                float curLuma = clamp(dot(rgb, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f, 1.0f);
+                float detailDelta = 0.0f;
+
+                if (abs(textureAmt) > 1e-4f) {
+                    float yL = sampleSourceLuma(lumaTex, sc + int2(-2, 0), maxSC, u);
+                    float yR = sampleSourceLuma(lumaTex, sc + int2( 2, 0), maxSC, u);
+                    float yU = sampleSourceLuma(lumaTex, sc + int2(0, -2), maxSC, u);
+                    float yD = sampleSourceLuma(lumaTex, sc + int2(0,  2), maxSC, u);
+                    float fineAvg = 0.25f * (yL + yR + yU + yD);
+                    float fineWeight = smoothstep(0.02f, 0.14f, curLuma) * (1.0f - smoothstep(0.86f, 0.99f, curLuma));
+                    detailDelta += (centerY - fineAvg) * textureAmt * 1.15f * fineWeight;
+                }
+
+                if (abs(clarityAmt) > 1e-4f) {
+                    int r = max(4, int(max(srcW, srcH) / 220u));
+                    float yL = sampleSourceLuma(lumaTex, sc + int2(-r, 0), maxSC, u);
+                    float yR = sampleSourceLuma(lumaTex, sc + int2( r, 0), maxSC, u);
+                    float yU = sampleSourceLuma(lumaTex, sc + int2(0, -r), maxSC, u);
+                    float yD = sampleSourceLuma(lumaTex, sc + int2(0,  r), maxSC, u);
+                    float yUL = sampleSourceLuma(lumaTex, sc + int2(-r, -r), maxSC, u);
+                    float yDR = sampleSourceLuma(lumaTex, sc + int2( r,  r), maxSC, u);
+                    float broadAvg = (yL + yR + yU + yD + yUL + yDR) / 6.0f;
+                    float midWeight = smoothstep(0.05f, 0.26f, curLuma) * (1.0f - smoothstep(0.74f, 0.97f, curLuma));
+                    detailDelta += (centerY - broadAvg) * clarityAmt * 0.85f * midWeight;
+                }
+
+                rgb = clamp(rgb + float3(detailDelta), 0.0f, 1.0f);
             }
 
             if ((u.flags & FLAG_HAS_TONE_CURVE) != 0u) {

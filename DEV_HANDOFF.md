@@ -1,6 +1,6 @@
 # Veyo Mobile 开发交接备忘（DEV_HANDOFF）
 
-> **当前版本状态：`v1.1.0` 稳定版（已发布 GitHub Release）**
+> **当前版本状态：`v1.2.0`（准备发布 GitHub Release）**
 
 > **永久目标装置红线（强约束）**
 > - **唯一目标装置**：真机 **`Wei's 16 Pro Max`**（UDID `00008140-000E418C3A98801C`，iOS 18+ `arm64`）。

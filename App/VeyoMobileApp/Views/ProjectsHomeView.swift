@@ -1,11 +1,29 @@
 import SwiftUI
 import VeyoMobileCore
 
+private enum ProjectHomeFilter: String, CaseIterable, Identifiable {
+    case all
+    case photo
+    case video
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .all: "全部"
+        case .photo: "照片暗房"
+        case .video: "视频工作流"
+        }
+    }
+}
+
 struct ProjectsHomeView: View {
     @Bindable var viewModel: DarkroomViewModel
+    @State private var activeFilter: ProjectHomeFilter = .all
     @State private var isShowingCreateSheet = false
     @State private var renamingProject: VeyoProject?
     @State private var deletingProject: VeyoProject?
+    @Namespace private var filterPillNamespace
 
     private static let dateFormatter: RelativeDateTimeFormatter = {
         let f = RelativeDateTimeFormatter()
@@ -13,19 +31,39 @@ struct ProjectsHomeView: View {
         return f
     }()
 
+    private var filteredProjects: [VeyoProject] {
+        viewModel.projects.filter { project in
+            switch activeFilter {
+            case .all: return true
+            case .photo: return project.workflowMode == .photo
+            case .video: return project.workflowMode == .video
+            }
+        }
+    }
+
+    private var defaultCreateMode: ProjectWorkflowMode {
+        activeFilter == .photo ? .photo : .video
+    }
+
     var body: some View {
         VStack(spacing: 12) {
             headerBar
                 .padding(.horizontal, 16)
                 .padding(.top, 6)
 
+            modeFilterBar
+                .padding(.horizontal, 16)
+
             if viewModel.projects.isEmpty {
                 emptyProjectsPrompt
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if filteredProjects.isEmpty {
+                emptyFilteredPrompt
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 10) {
-                        ForEach(viewModel.projects) { project in
+                        ForEach(filteredProjects) { project in
                             projectCard(project)
                         }
                     }
@@ -35,14 +73,10 @@ struct ProjectsHomeView: View {
             }
         }
         .sheet(isPresented: $isShowingCreateSheet) {
-            ProjectNameSheet(
-                title: "新建项目",
-                confirmLabel: "建立项目",
-                initialName: ""
-            ) { validName in
-                viewModel.createAndOpenProject(name: validName)
+            CreateProjectSheet(initialMode: defaultCreateMode) { validName, selectedMode in
+                viewModel.createAndOpenProject(name: validName, workflowMode: selectedMode)
             }
-            .presentationDetents([.height(230)])
+            .presentationDetents([.height(370)])
             .presentationDragIndicator(.visible)
         }
         .sheet(item: $renamingProject) { project in
@@ -102,6 +136,39 @@ struct ProjectsHomeView: View {
         .frame(minHeight: 40)
     }
 
+    private var modeFilterBar: some View {
+        HStack(spacing: 3) {
+            ForEach(ProjectHomeFilter.allCases) { filter in
+                let isSelected = activeFilter == filter
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        activeFilter = filter
+                    }
+                } label: {
+                    Text(filter.displayName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isSelected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(VeyoTheme.activePill)
+                                    .matchedGeometryEffect(id: "projectHomeFilterPill", in: filterPillNamespace)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(VeyoTheme.surface, in: Capsule())
+        .overlay(
+            Capsule()
+                .stroke(VeyoTheme.border, lineWidth: 1)
+        )
+    }
+
     private var emptyProjectsPrompt: some View {
         VStack(spacing: 18) {
             Image("VeyoLogo")
@@ -114,7 +181,7 @@ struct ProjectsHomeView: View {
                 Text("请先新建项目再导入素材")
                     .font(.headline)
                     .foregroundStyle(VeyoTheme.textPrimary)
-                Text("Veyo Mobile 采用零拷贝纯索引架构，不复制原始视频到手机沙盒，不占用额外存储空间。")
+                Text("支持「照片暗房」与「视频工作流」双模式，零拷贝纯索引架构，不复制原片到手机。")
                     .font(.caption)
                     .foregroundStyle(VeyoTheme.textSecondary)
                     .multilineTextAlignment(.center)
@@ -135,8 +202,32 @@ struct ProjectsHomeView: View {
         .padding(28)
     }
 
+    private var emptyFilteredPrompt: some View {
+        VStack(spacing: 12) {
+            Image(systemName: activeFilter == .photo ? "camera.aperture" : "film.stack")
+                .font(.system(size: 32, weight: .light))
+                .foregroundStyle(VeyoTheme.textMuted)
+            Text("暂无\(activeFilter.displayName)项目")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(VeyoTheme.textPrimary)
+            Button {
+                isShowingCreateSheet = true
+            } label: {
+                Label("新建\(activeFilter.displayName)", systemImage: "plus")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.onAccent)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(VeyoTheme.accent, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(28)
+    }
+
     private func projectCard(_ project: VeyoProject) -> some View {
-        HStack(spacing: 12) {
+        let mode = project.workflowMode
+        return HStack(spacing: 0) {
             Button {
                 viewModel.openProject(project)
             } label: {
@@ -149,7 +240,7 @@ struct ProjectsHomeView: View {
                                 .resizable()
                                 .scaledToFill()
                         } else {
-                            Image(systemName: "film.stack")
+                            Image(systemName: mode.systemImage)
                                 .font(.title3)
                                 .foregroundStyle(VeyoTheme.textMuted)
                         }
@@ -157,11 +248,25 @@ struct ProjectsHomeView: View {
                     .frame(width: 88, height: 54)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(project.name)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(VeyoTheme.textPrimary)
-                            .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            Text(project.name)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(VeyoTheme.textPrimary)
+                                .lineLimit(1)
+
+                            HStack(spacing: 3) {
+                                Image(systemName: mode.systemImage)
+                                    .font(.system(size: 8, weight: .semibold))
+                                Text(mode.shortBadge)
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .foregroundStyle(mode == .video ? VeyoTheme.accent : VeyoTheme.textSecondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(VeyoTheme.controlSurface, in: Capsule())
+                        }
+
                         HStack(spacing: 8) {
                             Text("\(project.entries.count) 个素材")
                             Text("·")
@@ -170,12 +275,24 @@ struct ProjectsHomeView: View {
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(VeyoTheme.textSecondary)
                     }
-                    Spacer()
+                    Spacer(minLength: 0)
                 }
+                .padding(.vertical, 10)
+                .padding(.leading, 10)
+                .padding(.trailing, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
             Menu {
+                let targetMode: ProjectWorkflowMode = mode == .photo ? .video : .photo
+                Button {
+                    viewModel.setProjectWorkflowMode(id: project.id, mode: targetMode)
+                } label: {
+                    Label("切换为\(targetMode.displayName)", systemImage: targetMode.systemImage)
+                }
+
                 Button {
                     renamingProject = project
                 } label: {
@@ -192,14 +309,122 @@ struct ProjectsHomeView: View {
                     .font(.title3)
                     .foregroundStyle(VeyoTheme.textSecondary)
                     .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
             }
+            .padding(.trailing, 10)
         }
-        .padding(10)
         .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .stroke(VeyoTheme.border, lineWidth: 1)
         )
+    }
+}
+
+private struct CreateProjectSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let onConfirm: (String, ProjectWorkflowMode) -> Void
+
+    @State private var draftName: String = ""
+    @State private var selectedMode: ProjectWorkflowMode
+    @FocusState private var isFieldFocused: Bool
+
+    init(initialMode: ProjectWorkflowMode, onConfirm: @escaping (String, ProjectWorkflowMode) -> Void) {
+        self._selectedMode = State(initialValue: initialMode)
+        self.onConfirm = onConfirm
+    }
+
+    private var validatedName: String? {
+        VeyoProject.validatedName(draftName)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    ForEach(ProjectWorkflowMode.allCases) { mode in
+                        let isSelected = selectedMode == mode
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                selectedMode = mode
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Image(systemName: mode.systemImage)
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(isSelected ? VeyoTheme.accent : VeyoTheme.textSecondary)
+                                    Spacer()
+                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 15))
+                                        .foregroundStyle(isSelected ? VeyoTheme.accent : VeyoTheme.textMuted)
+                                }
+                                Text(mode.displayName)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(VeyoTheme.textPrimary)
+                                Text(mode.subtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(VeyoTheme.textSecondary)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                isSelected ? VeyoTheme.accent.opacity(0.12) : VeyoTheme.surface,
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(isSelected ? VeyoTheme.accent : VeyoTheme.border, lineWidth: isSelected ? 1.5 : 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                TextField("请输入项目名称（必填）", text: $draftName)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($isFieldFocused)
+                    .submitLabel(.done)
+                    .onSubmit {
+                        submitIfValid()
+                    }
+
+                Button {
+                    submitIfValid()
+                } label: {
+                    Text("建立\(selectedMode.displayName)项目")
+                        .font(.headline)
+                        .foregroundStyle(validatedName == nil ? VeyoTheme.textMuted : VeyoTheme.onAccent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(VeyoTheme.accent)
+                .disabled(validatedName == nil)
+
+                Spacer(minLength: 0)
+            }
+            .padding(20)
+            .background(VeyoTheme.canvas.ignoresSafeArea())
+            .navigationTitle("新建项目")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+            .onAppear {
+                isFieldFocused = true
+            }
+        }
+    }
+
+    private func submitIfValid() {
+        guard let valid = validatedName else { return }
+        onConfirm(valid, selectedMode)
+        dismiss()
     }
 }
 

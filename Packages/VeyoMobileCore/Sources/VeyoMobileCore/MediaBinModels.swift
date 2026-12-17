@@ -1,9 +1,10 @@
 import Foundation
 
-/// Top-level workspace tab (`Media Bin` | `Develop` | `Export`).
+/// Top-level workspace tab (`Media Bin` | `Develop` | `Workspace` | `Export`).
 public enum WorkspaceTab: String, CaseIterable, Identifiable, Sendable {
     case mediaBin
     case develop
+    case workspace
     case export
 
     public var id: String { rawValue }
@@ -12,6 +13,7 @@ public enum WorkspaceTab: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .mediaBin: "Media Bin"
         case .develop: "Develop"
+        case .workspace: "Workspace"
         case .export: "Export"
         }
     }

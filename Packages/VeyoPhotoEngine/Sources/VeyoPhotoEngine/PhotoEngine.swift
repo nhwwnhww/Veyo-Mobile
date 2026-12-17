@@ -748,12 +748,7 @@ public final class PhotoEngine: @unchecked Sendable {
         // 1. Global basic adjustments + Tone Curve + HSL Color Mixer + Point Color
         if applyColorAdjustments {
             image = applyColorPipeline(
-                exposure: grade.exposure,
-                contrast: grade.contrast,
-                highlights: grade.highlights,
-                shadows: grade.shadows,
-                temperature: grade.temperature,
-                saturation: grade.saturation,
+                basic: BasicAdjustments(grade: grade),
                 toneCurve: grade.toneCurve,
                 colorMixer: grade.colorMixer,
                 pointColor: grade.pointColor,
@@ -809,12 +804,7 @@ public final class PhotoEngine: @unchecked Sendable {
 
                 let adj = layer.adjustments
                 let local = applyColorPipeline(
-                    exposure: adj.exposure,
-                    contrast: adj.contrast,
-                    highlights: adj.highlights,
-                    shadows: adj.shadows,
-                    temperature: adj.temperature,
-                    saturation: adj.saturation,
+                    basic: BasicAdjustments(mask: adj),
                     toneCurve: adj.toneCurve,
                     colorMixer: adj.colorMixer,
                     pointColor: adj.pointColor,
@@ -923,13 +913,56 @@ public final class PhotoEngine: @unchecked Sendable {
         return image
     }
 
+    private struct BasicAdjustments {
+        let exposure: Double
+        let contrast: Double
+        let highlights: Double
+        let shadows: Double
+        let whites: Double
+        let blacks: Double
+        let temperature: Double
+        let tint: Double
+        let texture: Double
+        let clarity: Double
+        let dehaze: Double
+        let vibrance: Double
+        let saturation: Double
+
+        init(grade: PhotoGradeSettings) {
+            self.exposure = grade.exposure
+            self.contrast = grade.contrast
+            self.highlights = grade.highlights
+            self.shadows = grade.shadows
+            self.whites = grade.whites
+            self.blacks = grade.blacks
+            self.temperature = grade.temperature
+            self.tint = grade.tint
+            self.texture = grade.texture
+            self.clarity = grade.clarity
+            self.dehaze = grade.dehaze
+            self.vibrance = grade.vibrance
+            self.saturation = grade.saturation
+        }
+
+        init(mask: PhotoMaskAdjustments) {
+            self.exposure = mask.exposure
+            self.contrast = mask.contrast
+            self.highlights = mask.highlights
+            self.shadows = mask.shadows
+            self.whites = mask.whites
+            self.blacks = mask.blacks
+            self.temperature = mask.temperature
+            self.tint = mask.tint
+            self.texture = mask.texture
+            self.clarity = mask.clarity
+            self.dehaze = mask.dehaze
+            self.vibrance = mask.vibrance
+            self.saturation = mask.saturation
+        }
+    }
+
     private func applyColorPipeline(
-        exposure: Double,
-        contrast: Double,
-        highlights: Double,
-        shadows: Double,
-        temperature: Double,
-        saturation: Double,
+        basic: BasicAdjustments,
         toneCurve: ToneCurveSettings,
         colorMixer: PhotoColorMixerSettings,
         pointColor: PhotoPointColorSettings,
@@ -939,12 +972,7 @@ public final class PhotoEngine: @unchecked Sendable {
         isPreview: Bool
     ) -> CIImage {
         var image = applyBasicAdjustments(
-            exposure: exposure,
-            contrast: contrast,
-            highlights: highlights,
-            shadows: shadows,
-            temperature: temperature,
-            saturation: saturation,
+            basic,
             to: inputImage,
             extent: extent
         )
@@ -1092,45 +1120,46 @@ public final class PhotoEngine: @unchecked Sendable {
     }
 
     private func applyBasicAdjustments(
-        exposure: Double,
-        contrast: Double,
-        highlights: Double,
-        shadows: Double,
-        temperature: Double,
-        saturation: Double,
+        _ basic: BasicAdjustments,
         to inputImage: CIImage,
         extent: CGRect
     ) -> CIImage {
         var image = inputImage
+        let longEdge = max(extent.width, extent.height)
 
-        if abs(exposure) > 0.001 {
+        // 1. Exposure (曝光度)
+        if abs(basic.exposure) > 0.001 {
             let exposureFilter = CIFilter.exposureAdjust()
             exposureFilter.inputImage = image
-            exposureFilter.ev = Float(exposure)
+            exposureFilter.ev = Float(basic.exposure)
             if let out = exposureFilter.outputImage {
                 image = out
             }
         }
 
-        if abs(temperature) > 0.001 {
+        // 2. White Balance: Temperature & Tint (色温 / 色调)
+        if abs(basic.temperature) > 0.001 || abs(basic.tint) > 0.001 {
             let tempFilter = CIFilter.temperatureAndTint()
             tempFilter.inputImage = image
             // Raising inputNeutral Kelvin tells CoreImage the source was cooler, shifting output warmer (+).
-            let sourceKelvin = CGFloat(6500.0 + temperature * 28.0)
-            tempFilter.neutral = CIVector(x: max(2200, min(12000, sourceKelvin)), y: 0)
+            // Negative inputNeutral tint tells CoreImage the source was greener, shifting output magenta (+tint).
+            let sourceKelvin = CGFloat(6500.0 + basic.temperature * 28.0)
+            let sourceTint = CGFloat(-basic.tint * 0.9)
+            tempFilter.neutral = CIVector(x: max(2200, min(12000, sourceKelvin)), y: sourceTint)
             tempFilter.targetNeutral = CIVector(x: 6500, y: 0)
             if let out = tempFilter.outputImage {
                 image = out
             }
         }
 
-        if highlights < -0.001 || abs(shadows) > 0.001 {
+        // 3. Highlights & Shadows (高光 / 阴影)
+        if basic.highlights < -0.001 || abs(basic.shadows) > 0.001 {
             let hsFilter = CIFilter.highlightShadowAdjust()
             hsFilter.inputImage = image
-            let highlightAmount: Float = highlights < 0
-                ? Float(max(0.15, 1.0 + (highlights / 100.0) * 0.85))
+            let highlightAmount: Float = basic.highlights < 0
+                ? Float(max(0.15, 1.0 + (basic.highlights / 100.0) * 0.85))
                 : 1.0
-            let shadowAmount: Float = Float(shadows / 100.0)
+            let shadowAmount: Float = Float(basic.shadows / 100.0)
             hsFilter.highlightAmount = highlightAmount
             hsFilter.shadowAmount = shadowAmount
             if let out = hsFilter.outputImage {
@@ -1138,10 +1167,10 @@ public final class PhotoEngine: @unchecked Sendable {
             }
         }
 
-        if highlights > 0.001 {
+        if basic.highlights > 0.001 {
             let toneFilter = CIFilter.toneCurve()
             toneFilter.inputImage = image
-            let boost = CGFloat(highlights / 100.0) * 0.14
+            let boost = CGFloat(basic.highlights / 100.0) * 0.14
             toneFilter.point0 = CGPoint(x: 0.0, y: 0.0)
             toneFilter.point1 = CGPoint(x: 0.25, y: 0.25)
             toneFilter.point2 = CGPoint(x: 0.50, y: 0.50 + boost * 0.25)
@@ -1152,11 +1181,141 @@ public final class PhotoEngine: @unchecked Sendable {
             }
         }
 
-        if abs(contrast) > 0.001 || abs(saturation) > 0.001 {
+        // 4. Whites & Blacks (白色色阶 / 黑色色阶)
+        if abs(basic.whites) > 0.001 || abs(basic.blacks) > 0.001 {
+            let w = CGFloat(basic.whites / 100.0)
+            let b = CGFloat(basic.blacks / 100.0)
+            let p0X = b < 0 ? min(0.08, -b * 0.07) : 0.0
+            let p0Y = b > 0 ? min(0.09, b * 0.085) : 0.0
+            let p1Y = min(0.42, max(0.06, 0.25 + b * 0.075))
+            let p3Y = min(0.95, max(0.58, 0.75 + w * 0.095))
+            let p4X = w > 0 ? max(0.90, 1.0 - w * 0.085) : 1.0
+            let p4Y = w < 0 ? max(0.86, 1.0 + w * 0.12) : 1.0
+
+            let wbCurve = CIFilter.toneCurve()
+            wbCurve.inputImage = image
+            wbCurve.point0 = CGPoint(x: p0X, y: p0Y)
+            wbCurve.point1 = CGPoint(x: 0.25, y: p1Y)
+            wbCurve.point2 = CGPoint(x: 0.50, y: 0.50)
+            wbCurve.point3 = CGPoint(x: 0.75, y: p3Y)
+            wbCurve.point4 = CGPoint(x: p4X, y: p4Y)
+            if let out = wbCurve.outputImage {
+                image = out
+            }
+        }
+
+        // 5. Dehaze (去朦胧)
+        if abs(basic.dehaze) > 0.001 {
+            let d = CGFloat(basic.dehaze / 100.0)
+            if d > 0 {
+                let hazeCurve = CIFilter.toneCurve()
+                hazeCurve.inputImage = image
+                hazeCurve.point0 = CGPoint(x: min(0.09, d * 0.075), y: 0.0)
+                hazeCurve.point1 = CGPoint(x: 0.25, y: max(0.10, 0.25 - d * 0.07))
+                hazeCurve.point2 = CGPoint(x: 0.50, y: 0.50 - d * 0.02)
+                hazeCurve.point3 = CGPoint(x: 0.75, y: min(0.86, 0.75 + d * 0.045))
+                hazeCurve.point4 = CGPoint(x: 1.0, y: 1.0)
+                if let out = hazeCurve.outputImage {
+                    image = out
+                }
+                let localContrast = CIFilter.unsharpMask()
+                localContrast.inputImage = image.clampedToExtent()
+                localContrast.radius = Float(max(10.0, longEdge * 0.022))
+                localContrast.intensity = Float(d * 0.28)
+                if let out = localContrast.outputImage {
+                    image = out.cropped(to: extent)
+                }
+                let dehazeVib = CIFilter.vibrance()
+                dehazeVib.inputImage = image
+                dehazeVib.amount = Float(d * 0.30)
+                if let out = dehazeVib.outputImage {
+                    image = out
+                }
+            } else {
+                let mist = -d
+                let hazeCurve = CIFilter.toneCurve()
+                hazeCurve.inputImage = image
+                hazeCurve.point0 = CGPoint(x: 0.0, y: min(0.18, mist * 0.14))
+                hazeCurve.point1 = CGPoint(x: 0.25, y: min(0.38, 0.25 + mist * 0.09))
+                hazeCurve.point2 = CGPoint(x: 0.50, y: min(0.58, 0.50 + mist * 0.04))
+                hazeCurve.point3 = CGPoint(x: 0.75, y: max(0.68, 0.75 - mist * 0.03))
+                hazeCurve.point4 = CGPoint(x: 1.0, y: max(0.90, 1.0 - mist * 0.06))
+                if let out = hazeCurve.outputImage {
+                    image = out
+                }
+            }
+        }
+
+        // 6. Clarity (清晰度 — midtone local contrast)
+        if abs(basic.clarity) > 0.001 {
+            let c = basic.clarity / 100.0
+            if c > 0 {
+                let clarityFilter = CIFilter.unsharpMask()
+                clarityFilter.inputImage = image.clampedToExtent()
+                clarityFilter.radius = Float(max(6.0, longEdge * 0.012))
+                clarityFilter.intensity = Float(c * 0.65)
+                if let out = clarityFilter.outputImage {
+                    image = out.cropped(to: extent)
+                }
+            } else {
+                let blur = CIFilter.gaussianBlur()
+                blur.inputImage = image.clampedToExtent()
+                blur.radius = Float(max(4.0, longEdge * 0.008))
+                if let blurred = blur.outputImage?.cropped(to: extent) {
+                    let dissolve = CIFilter.dissolveTransition()
+                    dissolve.inputImage = image
+                    dissolve.targetImage = blurred
+                    dissolve.time = Float(min(0.42, -c * 0.38))
+                    if let out = dissolve.outputImage {
+                        image = out.cropped(to: extent)
+                    }
+                }
+            }
+        }
+
+        // 7. Texture (纹理 — fine high-frequency detail)
+        if abs(basic.texture) > 0.001 {
+            let t = basic.texture / 100.0
+            if t > 0 {
+                let sharpen = CIFilter.sharpenLuminance()
+                sharpen.inputImage = image.clampedToExtent()
+                sharpen.sharpness = Float(t * 0.85)
+                sharpen.radius = Float(max(1.2, longEdge * 0.0018))
+                if let out = sharpen.outputImage {
+                    image = out.cropped(to: extent)
+                }
+            } else {
+                let fineBlur = CIFilter.gaussianBlur()
+                fineBlur.inputImage = image.clampedToExtent()
+                fineBlur.radius = Float(max(1.0, longEdge * 0.0022))
+                if let blurred = fineBlur.outputImage?.cropped(to: extent) {
+                    let dissolve = CIFilter.dissolveTransition()
+                    dissolve.inputImage = image
+                    dissolve.targetImage = blurred
+                    dissolve.time = Float(min(0.45, -t * 0.42))
+                    if let out = dissolve.outputImage {
+                        image = out.cropped(to: extent)
+                    }
+                }
+            }
+        }
+
+        // 8. Vibrance (鲜艳度 — skin-tone-aware saturation)
+        if abs(basic.vibrance) > 0.001 {
+            let vibFilter = CIFilter.vibrance()
+            vibFilter.inputImage = image
+            vibFilter.amount = Float((basic.vibrance / 100.0) * 0.85)
+            if let out = vibFilter.outputImage {
+                image = out
+            }
+        }
+
+        // 9. Contrast & Saturation (对比度 / 饱和度)
+        if abs(basic.contrast) > 0.001 || abs(basic.saturation) > 0.001 {
             let colorFilter = CIFilter.colorControls()
             colorFilter.inputImage = image
-            colorFilter.contrast = Float(max(0.25, 1.0 + (contrast / 100.0) * 0.45))
-            colorFilter.saturation = Float(max(0.0, 1.0 + (saturation / 100.0) * 0.85))
+            colorFilter.contrast = Float(max(0.25, 1.0 + (basic.contrast / 100.0) * 0.45))
+            colorFilter.saturation = Float(max(0.0, 1.0 + (basic.saturation / 100.0) * 0.85))
             colorFilter.brightness = 0.0
             if let out = colorFilter.outputImage {
                 image = out

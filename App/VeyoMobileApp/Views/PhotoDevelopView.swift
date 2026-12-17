@@ -45,8 +45,13 @@ struct PhotoDevelopView: View {
     @State private var pagingOffset: CGFloat = 0
     @State private var isAnimatingPageCommit: Bool = false
     @State private var brushCursorPoint: CGPoint?
+    @State private var boxSelectStartPoint: CGPoint?
+    @State private var boxSelectCurrentPoint: CGPoint?
     @State private var isShowingSavePresetAlert: Bool = false
     @State private var newPresetName: String = ""
+    @State private var renamingMaskID: UUID?
+    @State private var renamingMaskText: String = ""
+    @FocusState private var isRenameMaskFieldFocused: Bool
 
     @Namespace private var deckModeNamespace
     @Namespace private var gradeSubTabNamespace
@@ -91,7 +96,14 @@ struct PhotoDevelopView: View {
         .onChange(of: viewModel.isPaintingMask) { _, painting in
             if !painting {
                 brushCursorPoint = nil
+                boxSelectStartPoint = nil
+                boxSelectCurrentPoint = nil
             }
+        }
+        .onChange(of: viewModel.brushStyle) { _, _ in
+            brushCursorPoint = nil
+            boxSelectStartPoint = nil
+            boxSelectCurrentPoint = nil
         }
         .task(id: presetThumbTaskKey) {
             guard activeDeckMode == .presets else { return }
@@ -268,30 +280,61 @@ struct PhotoDevelopView: View {
                                 lastPanOffset: $lastPanOffset,
                                 containerSize: proxy.size,
                                 onBrushBegan: { screenPt in
-                                    brushCursorPoint = screenPt
-                                    if let norm = normalizedSourcePoint(
-                                        screenPoint: screenPt,
-                                        containerSize: proxy.size,
-                                        imageRect: imageRect
-                                    ) {
-                                        viewModel.beginMaskBrushStroke(at: norm)
+                                    if viewModel.brushStyle == .smartBox {
+                                        boxSelectStartPoint = screenPt
+                                        boxSelectCurrentPoint = screenPt
+                                    } else {
+                                        brushCursorPoint = screenPt
+                                        if let norm = normalizedSourcePoint(
+                                            screenPoint: screenPt,
+                                            containerSize: proxy.size,
+                                            imageRect: imageRect
+                                        ) {
+                                            viewModel.beginMaskBrushStroke(at: norm)
+                                        }
                                     }
                                 },
                                 onBrushMoved: { screenPt in
-                                    brushCursorPoint = screenPt
-                                    if let norm = normalizedSourcePoint(
-                                        screenPoint: screenPt,
-                                        containerSize: proxy.size,
-                                        imageRect: imageRect
-                                    ) {
-                                        viewModel.appendMaskBrushPoint(norm)
+                                    if viewModel.brushStyle == .smartBox {
+                                        boxSelectCurrentPoint = screenPt
+                                    } else {
+                                        brushCursorPoint = screenPt
+                                        if let norm = normalizedSourcePoint(
+                                            screenPoint: screenPt,
+                                            containerSize: proxy.size,
+                                            imageRect: imageRect
+                                        ) {
+                                            viewModel.appendMaskBrushPoint(norm)
+                                        }
                                     }
                                 },
                                 onBrushEnded: {
-                                    brushCursorPoint = nil
-                                    viewModel.endMaskBrushStroke()
+                                    if viewModel.brushStyle == .smartBox {
+                                        let start = boxSelectStartPoint
+                                        let end = boxSelectCurrentPoint
+                                        boxSelectStartPoint = nil
+                                        boxSelectCurrentPoint = nil
+                                        if let start, let end,
+                                           hypot(end.x - start.x, end.y - start.y) >= 10,
+                                           let startNorm = normalizedSourcePoint(
+                                               screenPoint: start,
+                                               containerSize: proxy.size,
+                                               imageRect: imageRect
+                                           ),
+                                           let endNorm = normalizedSourcePoint(
+                                               screenPoint: end,
+                                               containerSize: proxy.size,
+                                               imageRect: imageRect
+                                           ) {
+                                            viewModel.addMaskSmartBoxStroke(from: startNorm, to: endNorm)
+                                        }
+                                    } else {
+                                        brushCursorPoint = nil
+                                        viewModel.endMaskBrushStroke()
+                                    }
                                 },
                                 onBrushTapped: { screenPt in
+                                    guard viewModel.brushStyle != .smartBox else { return }
                                     if let norm = normalizedSourcePoint(
                                         screenPoint: screenPt,
                                         containerSize: proxy.size,
@@ -317,6 +360,30 @@ struct PhotoDevelopView: View {
                                     .frame(width: diameter, height: diameter)
                                     .position(cursor)
                                     .allowsHitTesting(false)
+                            }
+
+                            if viewModel.brushStyle == .smartBox,
+                               let start = boxSelectStartPoint,
+                               let current = boxSelectCurrentPoint {
+                                let boxRect = CGRect(
+                                    x: min(start.x, current.x),
+                                    y: min(start.y, current.y),
+                                    width: abs(current.x - start.x),
+                                    height: abs(current.y - start.y)
+                                )
+                                let boxColor = viewModel.brushMode == .add ? VeyoTheme.accent : VeyoTheme.destructive
+                                ZStack {
+                                    Rectangle()
+                                        .fill(boxColor.opacity(0.14))
+                                    Rectangle()
+                                        .stroke(
+                                            boxColor,
+                                            style: StrokeStyle(lineWidth: 1.8, dash: [6, 4])
+                                        )
+                                }
+                                .frame(width: max(2, boxRect.width), height: max(2, boxRect.height))
+                                .position(x: boxRect.midX, y: boxRect.midY)
+                                .allowsHitTesting(false)
                             }
                         } else if !viewModel.isCroppingPhoto {
                             PhotoCanvasGestureView(
@@ -465,7 +532,7 @@ struct PhotoDevelopView: View {
                 .allowsHitTesting(false)
             } else if viewModel.isPaintingMask {
                 VStack {
-                    Text("单指涂抹 · 双指缩放/平移（\(viewModel.brushStyle.title)）")
+                    Text(maskBrushHintText)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(VeyoTheme.textPrimary)
                         .padding(.horizontal, 12)
@@ -1010,9 +1077,44 @@ struct PhotoDevelopView: View {
         isModified: @escaping (PhotoGradeParameter) -> Bool
     ) -> some View {
         let param = viewModel.selectedPhotoParameter
+        let activeGroup = param.group
         let currentValue = value.wrappedValue
 
         return VStack(spacing: 10) {
+            // 3-Module Switcher: 白平衡 | 色调 | 偏好
+            HStack(spacing: 6) {
+                ForEach(BasicGradeGroup.allCases) { group in
+                    let isSelected = activeGroup == group
+                    let groupModified = PhotoGradeParameter.parameters(in: group).contains(where: isModified)
+                    Button {
+                        if group != activeGroup, let first = PhotoGradeParameter.parameters(in: group).first {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            withAnimation(.developPanelSpring) {
+                                viewModel.selectedPhotoParameter = first
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(group.title)
+                                .font(.caption2.weight(isSelected ? .bold : .medium))
+                            if groupModified {
+                                Circle()
+                                    .fill(isSelected ? VeyoTheme.onActivePill : VeyoTheme.accent)
+                                    .frame(width: 4, height: 4)
+                            }
+                        }
+                        .foregroundStyle(isSelected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                        .background(
+                            isSelected ? VeyoTheme.activePill : VeyoTheme.controlSurface,
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
             HStack {
                 Label(param.title, systemImage: param.systemImage)
                     .font(.subheadline.weight(.semibold))
@@ -1051,14 +1153,17 @@ struct PhotoDevelopView: View {
                 }
             )
 
-            photoParameterStrip(isModified: isModified)
+            photoParameterStrip(group: activeGroup, isModified: isModified)
         }
     }
 
-    private func photoParameterStrip(isModified: @escaping (PhotoGradeParameter) -> Bool) -> some View {
+    private func photoParameterStrip(
+        group: BasicGradeGroup,
+        isModified: @escaping (PhotoGradeParameter) -> Bool
+    ) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
-                ForEach(PhotoGradeParameter.allCases) { item in
+            HStack(spacing: 8) {
+                ForEach(PhotoGradeParameter.parameters(in: group)) { item in
                     let isSelected = item == viewModel.selectedPhotoParameter
                     let modified = isModified(item)
                     Button {
@@ -1069,11 +1174,14 @@ struct PhotoDevelopView: View {
                                 .font(.system(size: 16, weight: .medium))
                             Text(item.title)
                                 .font(.caption2.weight(isSelected ? .semibold : .regular))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                             Circle()
                                 .fill(modified ? VeyoTheme.accent : Color.clear)
                                 .frame(width: 4, height: 4)
                         }
-                        .frame(width: 56, height: 54)
+                        .padding(.horizontal, 6)
+                        .frame(minWidth: 56, minHeight: 54, maxHeight: 54)
                         .foregroundStyle(isSelected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
                         .background(
                             isSelected ? VeyoTheme.activePill : VeyoTheme.controlSurface,
@@ -1095,32 +1203,53 @@ struct PhotoDevelopView: View {
                     HStack(spacing: 6) {
                         ForEach(viewModel.photoGrade.masks) { layer in
                             let selected = layer.id == viewModel.selectedMaskID
-                            Button {
-                                viewModel.selectPhotoMask(id: layer.id)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: layer.kind.systemImage)
-                                        .font(.system(size: 11, weight: .semibold))
-                                    Text(layer.name)
-                                        .font(.caption2.weight(.semibold))
-                                    if layer.isInverted {
-                                        Text("反")
-                                            .font(.system(size: 9, weight: .bold))
-                                            .padding(.horizontal, 4)
-                                            .padding(.vertical, 1)
-                                            .background(selected ? VeyoTheme.onActivePill.opacity(0.16) : VeyoTheme.canvas.opacity(0.55), in: Capsule())
-                                    }
+                            HStack(spacing: 4) {
+                                Image(systemName: layer.kind.systemImage)
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text(layer.name)
+                                    .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
+                                if layer.isInverted {
+                                    Text("反")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(selected ? VeyoTheme.onActivePill.opacity(0.16) : VeyoTheme.canvas.opacity(0.55), in: Capsule())
                                 }
-                                .foregroundStyle(selected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
-                                .opacity(layer.isEnabled ? 1.0 : 0.45)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(
-                                    selected ? VeyoTheme.activePill : VeyoTheme.controlSurface,
-                                    in: Capsule()
-                                )
                             }
-                            .buttonStyle(.plain)
+                            .foregroundStyle(selected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+                            .opacity(layer.isEnabled ? 1.0 : 0.45)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                selected ? VeyoTheme.activePill : VeyoTheme.controlSurface,
+                                in: Capsule()
+                            )
+                            .contentShape(Capsule())
+                            .onTapGesture {
+                                viewModel.selectPhotoMask(id: layer.id)
+                            }
+                            .onLongPressGesture(minimumDuration: 0.35) {
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                viewModel.selectPhotoMask(id: layer.id)
+                                renamingMaskText = layer.name
+                                renamingMaskID = layer.id
+                            }
+                            .popover(
+                                isPresented: Binding(
+                                    get: { renamingMaskID == layer.id },
+                                    set: { isPresented in
+                                        if !isPresented && renamingMaskID == layer.id {
+                                            renamingMaskID = nil
+                                            isRenameMaskFieldFocused = false
+                                        }
+                                    }
+                                ),
+                                arrowEdge: .bottom
+                            ) {
+                                maskRenamePopover(for: layer)
+                                    .presentationCompactAdaptation(.popover)
+                            }
                         }
                     }
                     .padding(.vertical, 1)
@@ -1288,9 +1417,88 @@ struct PhotoDevelopView: View {
         }
     }
 
+    private func maskRenamePopover(for layer: PhotoMaskLayer) -> some View {
+        let canSave = !renamingMaskText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: layer.kind.systemImage)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.accent)
+                Text("重命名遮罩")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.textPrimary)
+                Spacer()
+            }
+
+            TextField("输入遮罩名称", text: $renamingMaskText)
+                .font(.subheadline)
+                .foregroundStyle(VeyoTheme.textPrimary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(VeyoTheme.border, lineWidth: 1)
+                )
+                .focused($isRenameMaskFieldFocused)
+                .submitLabel(.done)
+                .onSubmit {
+                    commitMaskRename(for: layer.id)
+                }
+
+            HStack(spacing: 8) {
+                Button("取消") {
+                    isRenameMaskFieldFocused = false
+                    renamingMaskID = nil
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(VeyoTheme.textSecondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
+                .background(VeyoTheme.controlSurface, in: Capsule())
+                .buttonStyle(.plain)
+
+                Button("保存") {
+                    commitMaskRename(for: layer.id)
+                }
+                .font(.caption.weight(.bold))
+                .foregroundStyle(canSave ? VeyoTheme.onAccent : VeyoTheme.textMuted)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
+                .background(canSave ? VeyoTheme.accent : VeyoTheme.controlSurface, in: Capsule())
+                .buttonStyle(.plain)
+                .disabled(!canSave)
+            }
+        }
+        .padding(12)
+        .frame(width: 230)
+        .background(VeyoTheme.surface)
+        .onAppear {
+            isRenameMaskFieldFocused = true
+        }
+    }
+
+    private func commitMaskRename(for id: UUID) {
+        let trimmed = renamingMaskText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        viewModel.renamePhotoMask(id: id, newName: trimmed)
+        isRenameMaskFieldFocused = false
+        renamingMaskID = nil
+    }
+
+    private var maskBrushHintText: String {
+        if viewModel.brushStyle == .smartBox {
+            return viewModel.brushMode == .add
+                ? "单指框选物体智能抠取 · 双指缩放/平移"
+                : "单指框选修剪轮廓外毛边 · 双指缩放/平移"
+        }
+        return "单指涂抹 · 双指缩放/平移（\(viewModel.brushStyle.title)）"
+    }
+
     private func maskBrushToolbar(layer: PhotoMaskLayer) -> some View {
         VStack(spacing: 10) {
-            // Row 1: [+ 添加 | - 擦除] + [精细抠 | 智能抠] + 完成
+            // Row 1: [+ 添加 | - 擦除] + [精细抠 | 智能抠 | 框选] + 完成
             HStack(spacing: 6) {
                 HStack(spacing: 2) {
                     ForEach(MaskBrushMode.allCases) { mode in
@@ -1301,7 +1509,7 @@ struct PhotoDevelopView: View {
                             Text(mode.title)
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(selected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
-                                .padding(.horizontal, 8)
+                                .padding(.horizontal, 7)
                                 .padding(.vertical, 5)
                                 .background(
                                     selected ? VeyoTheme.activePill : Color.clear,
@@ -1323,7 +1531,7 @@ struct PhotoDevelopView: View {
                             Text(style.title)
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(selected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
-                                .padding(.horizontal, 8)
+                                .padding(.horizontal, 7)
                                 .padding(.vertical, 5)
                                 .background(selected ? VeyoTheme.activePill : Color.clear, in: Capsule())
                         }
@@ -1343,29 +1551,16 @@ struct PhotoDevelopView: View {
                     Text("完成")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(VeyoTheme.onAccent)
-                        .padding(.horizontal, 11)
+                        .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(VeyoTheme.accent, in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
 
-            // Row 2: Size + Feather / Tolerance
+            // Row 2: Size + Feather / Tolerance (or Smart Box Tolerance + tip)
             VStack(spacing: 6) {
-                HStack(spacing: 8) {
-                    Text("大小")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(VeyoTheme.textSecondary)
-                        .frame(width: 32, alignment: .leading)
-                    VeyoPrecisionSlider(value: $viewModel.brushRadius, range: 0.01...0.16, step: 0.002)
-                    Text("\(Int((viewModel.brushRadius * 1000).rounded()))")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(VeyoTheme.textSecondary)
-                        .frame(width: 30, alignment: .trailing)
-                }
-
-                if viewModel.brushStyle == .smart {
+                if viewModel.brushStyle == .smartBox {
                     HStack(spacing: 8) {
                         Text("容差")
                             .font(.caption2.weight(.medium))
@@ -1378,18 +1573,60 @@ struct PhotoDevelopView: View {
                             .foregroundStyle(VeyoTheme.textSecondary)
                             .frame(width: 34, alignment: .trailing)
                     }
+
+                    HStack(spacing: 6) {
+                        Image(systemName: viewModel.brushMode == .add ? "rectangle.dashed" : "wand.and.rays")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(viewModel.brushMode == .add ? VeyoTheme.accent : VeyoTheme.destructive)
+                        Text(viewModel.brushMode == .add
+                             ? "单指拖出方框圈住目标，自动沿物体轮廓智能抠取"
+                             : "框选边缘毛边，保护物体轮廓内遮罩并清除外部溢出")
+                            .font(.caption2)
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .padding(.vertical, 2)
                 } else {
                     HStack(spacing: 8) {
-                        Text("羽化")
+                        Text("大小")
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(VeyoTheme.textSecondary)
                             .frame(width: 32, alignment: .leading)
-                        VeyoPrecisionSlider(value: $viewModel.brushFeather, range: 0.0...1.0, step: 0.02)
-                        Text("\(Int((viewModel.brushFeather * 100).rounded()))%")
+                        VeyoPrecisionSlider(value: $viewModel.brushRadius, range: 0.01...0.16, step: 0.002)
+                        Text("\(Int((viewModel.brushRadius * 1000).rounded()))")
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .monospacedDigit()
                             .foregroundStyle(VeyoTheme.textSecondary)
-                            .frame(width: 34, alignment: .trailing)
+                            .frame(width: 30, alignment: .trailing)
+                    }
+
+                    if viewModel.brushStyle == .smart {
+                        HStack(spacing: 8) {
+                            Text("容差")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                                .frame(width: 32, alignment: .leading)
+                            VeyoPrecisionSlider(value: $viewModel.brushTolerance, range: 0.05...1.0, step: 0.01)
+                            Text("\(Int((viewModel.brushTolerance * 100).rounded()))%")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                                .frame(width: 34, alignment: .trailing)
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            Text("羽化")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                                .frame(width: 32, alignment: .leading)
+                            VeyoPrecisionSlider(value: $viewModel.brushFeather, range: 0.0...1.0, step: 0.02)
+                            Text("\(Int((viewModel.brushFeather * 100).rounded()))%")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                                .frame(width: 34, alignment: .trailing)
+                        }
                     }
                 }
             }

@@ -7,7 +7,14 @@ public struct PhotoPresetRecipe: Codable, Equatable, Hashable, Sendable {
     public var contrast: Double
     public var highlights: Double
     public var shadows: Double
+    public var whites: Double
+    public var blacks: Double
     public var temperature: Double
+    public var tint: Double
+    public var texture: Double
+    public var clarity: Double
+    public var dehaze: Double
+    public var vibrance: Double
     public var saturation: Double
     public var toneCurve: ToneCurveSettings
     public var colorMixer: PhotoColorMixerSettings
@@ -23,7 +30,14 @@ public struct PhotoPresetRecipe: Codable, Equatable, Hashable, Sendable {
         contrast: Double = 0,
         highlights: Double = 0,
         shadows: Double = 0,
+        whites: Double = 0,
+        blacks: Double = 0,
         temperature: Double = 0,
+        tint: Double = 0,
+        texture: Double = 0,
+        clarity: Double = 0,
+        dehaze: Double = 0,
+        vibrance: Double = 0,
         saturation: Double = 0,
         toneCurve: ToneCurveSettings = .default,
         colorMixer: PhotoColorMixerSettings = .default,
@@ -36,7 +50,14 @@ public struct PhotoPresetRecipe: Codable, Equatable, Hashable, Sendable {
         self.contrast = contrast
         self.highlights = highlights
         self.shadows = shadows
+        self.whites = whites
+        self.blacks = blacks
         self.temperature = temperature
+        self.tint = tint
+        self.texture = texture
+        self.clarity = clarity
+        self.dehaze = dehaze
+        self.vibrance = vibrance
         self.saturation = saturation
         self.toneCurve = toneCurve
         self.colorMixer = colorMixer
@@ -47,7 +68,8 @@ public struct PhotoPresetRecipe: Codable, Equatable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case exposure, contrast, highlights, shadows, temperature, saturation
+        case exposure, contrast, highlights, shadows, whites, blacks
+        case temperature, tint, texture, clarity, dehaze, vibrance, saturation
         case toneCurve, colorMixer, pointColor, bloom, grain, isMonochrome
     }
 
@@ -57,7 +79,14 @@ public struct PhotoPresetRecipe: Codable, Equatable, Hashable, Sendable {
         self.contrast = try container.decodeIfPresent(Double.self, forKey: .contrast) ?? 0
         self.highlights = try container.decodeIfPresent(Double.self, forKey: .highlights) ?? 0
         self.shadows = try container.decodeIfPresent(Double.self, forKey: .shadows) ?? 0
+        self.whites = try container.decodeIfPresent(Double.self, forKey: .whites) ?? 0
+        self.blacks = try container.decodeIfPresent(Double.self, forKey: .blacks) ?? 0
         self.temperature = try container.decodeIfPresent(Double.self, forKey: .temperature) ?? 0
+        self.tint = try container.decodeIfPresent(Double.self, forKey: .tint) ?? 0
+        self.texture = try container.decodeIfPresent(Double.self, forKey: .texture) ?? 0
+        self.clarity = try container.decodeIfPresent(Double.self, forKey: .clarity) ?? 0
+        self.dehaze = try container.decodeIfPresent(Double.self, forKey: .dehaze) ?? 0
+        self.vibrance = try container.decodeIfPresent(Double.self, forKey: .vibrance) ?? 0
         self.saturation = try container.decodeIfPresent(Double.self, forKey: .saturation) ?? 0
         self.toneCurve = try container.decodeIfPresent(ToneCurveSettings.self, forKey: .toneCurve) ?? .default
         self.colorMixer = try container.decodeIfPresent(PhotoColorMixerSettings.self, forKey: .colorMixer) ?? .default
@@ -73,7 +102,14 @@ public struct PhotoPresetRecipe: Codable, Equatable, Hashable, Sendable {
             contrast: grade.contrast,
             highlights: grade.highlights,
             shadows: grade.shadows,
+            whites: grade.whites,
+            blacks: grade.blacks,
             temperature: grade.temperature,
+            tint: grade.tint,
+            texture: grade.texture,
+            clarity: grade.clarity,
+            dehaze: grade.dehaze,
+            vibrance: grade.vibrance,
             saturation: grade.saturation,
             toneCurve: grade.toneCurve,
             colorMixer: grade.colorMixer,
@@ -142,7 +178,14 @@ public struct PhotoPresetRecipe: Codable, Equatable, Hashable, Sendable {
             contrast: contrast * t,
             highlights: highlights * t,
             shadows: shadows * t,
+            whites: whites * t,
+            blacks: blacks * t,
             temperature: temperature * t,
+            tint: tint * t,
+            texture: texture * t,
+            clarity: clarity * t,
+            dehaze: dehaze * t,
+            vibrance: vibrance * t,
             saturation: saturation * t,
             toneCurve: scaledCurve,
             colorMixer: scaledMixer,
@@ -163,7 +206,14 @@ extension PhotoGradeSettings {
         contrast = scaled.contrast
         highlights = scaled.highlights
         shadows = scaled.shadows
+        whites = scaled.whites
+        blacks = scaled.blacks
         temperature = scaled.temperature
+        tint = scaled.tint
+        texture = scaled.texture
+        clarity = scaled.clarity
+        dehaze = scaled.dehaze
+        vibrance = scaled.vibrance
         saturation = scaled.saturation
         toneCurve = scaled.toneCurve
         colorMixer = scaled.colorMixer

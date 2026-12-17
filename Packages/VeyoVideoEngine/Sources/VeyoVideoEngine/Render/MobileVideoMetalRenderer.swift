@@ -50,6 +50,8 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         var ycbcrParams1: SIMD4<Float>
         var primaryBasic0: SIMD4<Float>
         var primaryBasic1: SIMD4<Float>
+        var primaryBasic2: SIMD4<Float>
+        var primaryBasic3: SIMD4<Float>
         var lutDomainMin: SIMD4<Float>
         var lutDomainMax: SIMD4<Float>
         var flags: UInt32
@@ -87,8 +89,13 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
     }
 
     private final class ToneCurveTextureCache: @unchecked Sendable {
+        private struct CacheState: @unchecked Sendable {
+            var settings: ToneCurveSettings?
+            var texture: MTLTexture?
+        }
+
         private let device: MTLDevice
-        private let lock = OSAllocatedUnfairLock<(settings: ToneCurveSettings?, texture: MTLTexture?)>(initialState: (nil, nil))
+        private let lock = OSAllocatedUnfairLock<CacheState>(initialState: CacheState())
         let dummyTexture: MTLTexture
 
         init(device: MTLDevice) throws {
@@ -938,6 +945,18 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
             Float(p.temperature / 100.0),
             Float(p.tint / 100.0),
             Float(1.0 + p.saturation / 100.0),
+            Float(p.vibrance / 100.0)
+        )
+        let primaryBasic2 = SIMD4<Float>(
+            Float(p.whites / 100.0),
+            Float(p.blacks / 100.0),
+            Float(p.dehaze / 100.0),
+            Float(p.texture / 100.0)
+        )
+        let primaryBasic3 = SIMD4<Float>(
+            Float(p.clarity / 100.0),
+            0,
+            0,
             0
         )
 
@@ -1001,6 +1020,8 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
             ycbcrParams1: ycbcrParams1,
             primaryBasic0: primaryBasic0,
             primaryBasic1: primaryBasic1,
+            primaryBasic2: primaryBasic2,
+            primaryBasic3: primaryBasic3,
             lutDomainMin: SIMD4<Float>(domainMin.x, domainMin.y, domainMin.z, intensity),
             lutDomainMax: SIMD4<Float>(domainMax.x, domainMax.y, domainMax.z, 0),
             flags: flags.rawValue,

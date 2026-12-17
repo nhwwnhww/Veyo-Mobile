@@ -181,9 +181,9 @@ struct ExportSheetView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(VeyoTheme.accent)
                     Text(viewModel.exportConfig.estimatedVideoSizeText(
-                        durationSeconds: viewModel.durationSeconds,
-                        sourceWidth: viewModel.metadata?.width ?? 1920,
-                        sourceHeight: viewModel.metadata?.height ?? 1080,
+                        durationSeconds: viewModel.effectiveTrimmedDurationSeconds,
+                        sourceWidth: viewModel.metadata?.pixelWidth ?? 1920,
+                        sourceHeight: viewModel.metadata?.pixelHeight ?? 1080,
                         sourceFPS: viewModel.metadata?.nominalFrameRate ?? 30.0
                     ))
                     .font(.caption.monospacedDigit().weight(.semibold))

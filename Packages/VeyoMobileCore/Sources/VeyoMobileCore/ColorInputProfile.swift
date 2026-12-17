@@ -63,6 +63,49 @@ public enum MobileToneMapping: String, Codable, CaseIterable, Identifiable, Send
 
 public typealias VideoGradeSettings = MobileGradeConfiguration
 
+/// Non-destructive video in/out trim range in seconds.
+/// `endSeconds == nil` represents the full clip duration (untrimmed out-point).
+public struct VideoTrimRange: Codable, Equatable, Hashable, Sendable {
+    public var startSeconds: Double
+    public var endSeconds: Double?
+
+    public static let full = VideoTrimRange(startSeconds: 0, endSeconds: nil)
+
+    public init(startSeconds: Double = 0, endSeconds: Double? = nil) {
+        let clampedStart = (startSeconds.isFinite && startSeconds > 0) ? startSeconds : 0
+        self.startSeconds = clampedStart
+        if let end = endSeconds, end.isFinite, end > clampedStart {
+            self.endSeconds = end
+        } else {
+            self.endSeconds = nil
+        }
+    }
+
+    public var isDefault: Bool {
+        startSeconds <= 1e-3 && endSeconds == nil
+    }
+
+    /// Resolves clamped `(start, end)` bounds for a known clip duration, enforcing `minimumDuration`.
+    public func resolved(forDuration duration: Double, minimumDuration: Double = 0.2) -> (start: Double, end: Double) {
+        guard duration.isFinite, duration > 0 else { return (0, 0) }
+        let minDur = min(minimumDuration, duration)
+        let rawStart = min(max(0, startSeconds), max(0, duration - minDur))
+        let rawEnd: Double
+        if let endSeconds, endSeconds.isFinite {
+            rawEnd = min(max(endSeconds, rawStart + minDur), duration)
+        } else {
+            rawEnd = duration
+        }
+        return (rawStart, rawEnd)
+    }
+
+    public func isTrimmed(forDuration duration: Double) -> Bool {
+        guard duration.isFinite, duration > 0 else { return false }
+        let bounds = resolved(forDuration: duration)
+        return bounds.start > 0.02 || (duration - bounds.end) > 0.02
+    }
+}
+
 /// Complete grading state for a clip in Veyo Mobile Phase 1.
 public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
     public var inputProfile: ColorInputProfile
@@ -73,6 +116,7 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
     public var toneCurve: ToneCurveSettings
     public var colorMixer: PhotoColorMixerSettings
     public var pointColor: PhotoPointColorSettings
+    public var trimRange: VideoTrimRange
 
     public static let `default` = MobileGradeConfiguration()
 
@@ -88,6 +132,7 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
             && (!toneCurve.isEnabled || toneCurve.isDefault)
             && (!colorMixer.isEnabled || colorMixer.isDefault)
             && (!pointColor.isEnabled || pointColor.isDefault)
+            && trimRange.isDefault
     }
 
     public var isEdited: Bool {
@@ -102,7 +147,8 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
         lutIntensity: Double = 1.0,
         toneCurve: ToneCurveSettings = .default,
         colorMixer: PhotoColorMixerSettings = .default,
-        pointColor: PhotoPointColorSettings = .default
+        pointColor: PhotoPointColorSettings = .default,
+        trimRange: VideoTrimRange = .full
     ) {
         self.inputProfile = inputProfile
         self.toneMapping = toneMapping
@@ -112,6 +158,7 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
         self.toneCurve = toneCurve
         self.colorMixer = colorMixer
         self.pointColor = pointColor
+        self.trimRange = trimRange
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -123,6 +170,7 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
         case toneCurve
         case colorMixer
         case pointColor
+        case trimRange
     }
 
     public init(from decoder: Decoder) throws {
@@ -137,6 +185,7 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
         self.toneCurve = try container.decodeIfPresent(ToneCurveSettings.self, forKey: .toneCurve) ?? .default
         self.colorMixer = try container.decodeIfPresent(PhotoColorMixerSettings.self, forKey: .colorMixer) ?? .default
         self.pointColor = try container.decodeIfPresent(PhotoPointColorSettings.self, forKey: .pointColor) ?? .default
+        self.trimRange = try container.decodeIfPresent(VideoTrimRange.self, forKey: .trimRange) ?? .full
     }
 
     private static func clampIntensity(_ value: Double) -> Double {

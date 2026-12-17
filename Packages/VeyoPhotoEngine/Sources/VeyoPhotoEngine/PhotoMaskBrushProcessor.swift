@@ -3,6 +3,7 @@ import CoreImage
 import CoreImage.CIFilterBuiltins
 import Foundation
 import VeyoMobileCore
+import Vision
 
 /// GPU-backed dual-mode brush mask compositor (Precision soft brush & Smart Auto-Mask with Guided Filter).
 final class PhotoMaskBrushProcessor: @unchecked Sendable {
@@ -195,7 +196,7 @@ final class PhotoMaskBrushProcessor: @unchecked Sendable {
         let maxLongEdge: CGFloat = isPreview ? 1024.0 : 2048.0
         let workSize = workingSize(for: targetExtent.size, maxLongEdge: maxLongEdge)
         let workExtent = CGRect(origin: .zero, size: workSize)
-        let needsSmartBuffer = layer.strokes.contains { $0.style == .smart && !$0.points.isEmpty }
+        let needsSmartBuffer = layer.strokes.contains { ($0.style == .smart || $0.style == .smartBox) && !$0.points.isEmpty }
         let srgbBuffer = needsSmartBuffer
             ? srgbSourceBuffer(for: sourceCI, targetSize: targetExtent.size, maxLongEdge: maxLongEdge, ciContext: ciContext)
             : nil
@@ -212,24 +213,37 @@ final class PhotoMaskBrushProcessor: @unchecked Sendable {
 
         var hasSmartStroke = false
         for stroke in layer.strokes where !stroke.points.isEmpty {
-            guard let strokeAlpha = rasterizeStrokeAlpha(stroke: stroke, size: workSize) else { continue }
-
-            var effectiveStroke = strokeAlpha
-            if stroke.style == .smart, let srgbBuffer {
+            let effectiveStroke: CIImage
+            if stroke.style == .smartBox {
                 hasSmartStroke = true
-                let seed: [Float]
-                if let existingSeed = stroke.seedColorRGB, existingSeed.count >= 3 {
-                    seed = existingSeed
-                } else {
-                    seed = sampleSeedRGB(at: stroke.points[0], in: srgbBuffer)
-                }
-                effectiveStroke = applySmartColorMask(
-                    brushAlpha: strokeAlpha,
+                guard let boxMask = buildSmartBoxMask(
                     stroke: stroke,
-                    seedRGB: (seed[0], seed[1], seed[2]),
+                    fittedSource: fittedSource,
                     srgbBuffer: srgbBuffer,
-                    extent: workExtent
-                )
+                    workExtent: workExtent,
+                    ciContext: ciContext
+                ) else { continue }
+                effectiveStroke = boxMask
+            } else {
+                guard let strokeAlpha = rasterizeStrokeAlpha(stroke: stroke, size: workSize) else { continue }
+                if stroke.style == .smart, let srgbBuffer {
+                    hasSmartStroke = true
+                    let seed: [Float]
+                    if let existingSeed = stroke.seedColorRGB, existingSeed.count >= 3 {
+                        seed = existingSeed
+                    } else {
+                        seed = sampleSeedRGB(at: stroke.points[0], in: srgbBuffer)
+                    }
+                    effectiveStroke = applySmartColorMask(
+                        brushAlpha: strokeAlpha,
+                        stroke: stroke,
+                        seedRGB: (seed[0], seed[1], seed[2]),
+                        srgbBuffer: srgbBuffer,
+                        extent: workExtent
+                    )
+                } else {
+                    effectiveStroke = strokeAlpha
+                }
             }
 
             switch stroke.mode {
@@ -458,6 +472,256 @@ final class PhotoMaskBrushProcessor: @unchecked Sendable {
         mul.inputImage = simMask
         mul.backgroundImage = brushAlpha
         return mul.outputImage?.cropped(to: extent) ?? brushAlpha
+    }
+
+    // MARK: - Smart Box Contour Extraction & Fringe Trimming
+
+    private func buildSmartBoxMask(
+        stroke: PhotoMaskStroke,
+        fittedSource: CIImage,
+        srgbBuffer: SRGBSourceBuffer?,
+        workExtent: CGRect,
+        ciContext: CIContext
+    ) -> CIImage? {
+        guard stroke.points.count >= 2 else { return nil }
+        let p0 = stroke.points[0]
+        let p1 = stroke.points[1]
+        let minX = min(p0.x, p1.x)
+        let maxX = max(p0.x, p1.x)
+        let minY = min(p0.y, p1.y)
+        let maxY = max(p0.y, p1.y)
+        guard (maxX - minX) >= 0.008, (maxY - minY) >= 0.008 else { return nil }
+
+        let w = workExtent.width
+        let h = workExtent.height
+        let boxRect = CGRect(
+            x: floor(CGFloat(minX) * w),
+            y: floor(CGFloat(1.0 - maxY) * h),
+            width: max(4, ceil(CGFloat(maxX - minX) * w)),
+            height: max(4, ceil(CGFloat(maxY - minY) * h))
+        ).intersection(workExtent).integral
+        guard boxRect.width >= 4, boxRect.height >= 4 else { return nil }
+
+        let blackCanvas = CIImage(color: .black).cropped(to: workExtent)
+        let whiteBox = CIImage(color: .white)
+            .cropped(to: boxRect)
+            .composited(over: blackCanvas)
+            .cropped(to: workExtent)
+
+        // Expand ROI around box so Vision sees surrounding background context.
+        let padX = max(24.0, boxRect.width * 0.18)
+        let padY = max(24.0, boxRect.height * 0.18)
+        let paddedRect = boxRect.insetBy(dx: -padX, dy: -padY).intersection(workExtent).integral
+
+        var foregroundInBox: CIImage?
+        if paddedRect.width >= 8, paddedRect.height >= 8,
+           let roiCG = ciContext.createCGImage(
+               fittedSource.cropped(to: paddedRect),
+               from: paddedRect,
+               format: .RGBA8,
+               colorSpace: Self.srgbColorSpace
+           ) {
+            let handler = VNImageRequestHandler(cgImage: roiCG, orientation: .up, options: [:])
+            let request = VNGenerateForegroundInstanceMaskRequest()
+            if (try? handler.perform([request])) != nil,
+               let result = request.results?.first,
+               !result.allInstances.isEmpty,
+               let maskBuffer = try? result.generateScaledMaskForImage(forInstances: result.allInstances, from: handler) {
+                let rawMask = fit(
+                    CIImage(cvPixelBuffer: maskBuffer),
+                    to: CGRect(origin: .zero, size: paddedRect.size)
+                ).transformed(by: CGAffineTransform(translationX: paddedRect.minX, y: paddedRect.minY))
+                let croppedMask = rawMask.cropped(to: boxRect)
+                foregroundInBox = thresholdContourMask(croppedMask, tolerance: stroke.tolerance, rect: boxRect)
+            }
+        }
+
+        if let fgMask = foregroundInBox {
+            let coverage = averageMaskValue(in: boxRect, image: fgMask, ciContext: ciContext)
+            switch stroke.mode {
+            case .add:
+                if coverage > 0.02 {
+                    return fgMask.composited(over: blackCanvas).cropped(to: workExtent)
+                }
+            case .subtract:
+                // When a foreground object contour passes through the box, protect the object interior
+                // and erase only the stray spillover outside the contour.
+                if coverage > 0.03 && coverage < 0.96 {
+                    let inv = CIFilter.colorInvert()
+                    inv.inputImage = fgMask
+                    if let outsideContour = inv.outputImage?.cropped(to: boxRect) {
+                        return outsideContour.composited(over: blackCanvas).cropped(to: workExtent)
+                    }
+                }
+                return whiteBox
+            }
+        }
+
+        // Fallback when Vision finds no foreground instance inside the box:
+        // for .add, separate interior subject from box-border background by color contrast;
+        // for .subtract, cleanly erase the drawn box.
+        if stroke.mode == .add, let srgbBuffer,
+           let contrastMask = buildBorderContrastBoxMask(
+               minX: minX, maxX: maxX, minY: minY, maxY: maxY,
+               tolerance: stroke.tolerance,
+               srgbBuffer: srgbBuffer,
+               extent: workExtent
+           ) {
+            let coverage = averageMaskValue(in: boxRect, image: contrastMask, ciContext: ciContext)
+            if coverage > 0.03 {
+                return contrastMask
+            }
+        }
+
+        return whiteBox
+    }
+
+    private func thresholdContourMask(_ mask: CIImage, tolerance: Double, rect: CGRect) -> CIImage {
+        let tol = min(max(tolerance, 0.05), 1.0)
+        // Higher tolerance lowers the threshold so more of the soft contour is retained.
+        let threshold = 0.68 - tol * 0.48
+        let slope: CGFloat = 5.0
+        let bias = CGFloat(0.5 - threshold * Double(slope))
+
+        let matrix = CIFilter.colorMatrix()
+        matrix.inputImage = mask
+        matrix.rVector = CIVector(x: slope, y: 0, z: 0, w: 0)
+        matrix.gVector = CIVector(x: 0, y: slope, z: 0, w: 0)
+        matrix.bVector = CIVector(x: 0, y: 0, z: slope, w: 0)
+        matrix.aVector = CIVector(x: 0, y: 0, z: 0, w: 1)
+        matrix.biasVector = CIVector(x: bias, y: bias, z: bias, w: 0)
+
+        guard let adjusted = matrix.outputImage else { return mask.cropped(to: rect) }
+        let clamp = CIFilter.colorClamp()
+        clamp.inputImage = adjusted
+        clamp.minComponents = CIVector(x: 0, y: 0, z: 0, w: 0)
+        clamp.maxComponents = CIVector(x: 1, y: 1, z: 1, w: 1)
+        return clamp.outputImage?.cropped(to: rect) ?? mask.cropped(to: rect)
+    }
+
+    private func buildBorderContrastBoxMask(
+        minX: Double,
+        maxX: Double,
+        minY: Double,
+        maxY: Double,
+        tolerance: Double,
+        srgbBuffer: SRGBSourceBuffer,
+        extent: CGRect
+    ) -> CIImage? {
+        let w = srgbBuffer.width
+        let h = srgbBuffer.height
+        guard w >= 4, h >= 4 else { return nil }
+
+        let x0 = max(0, min(w - 1, Int(floor(minX * Double(w - 1)))))
+        let x1 = max(x0, min(w - 1, Int(ceil(maxX * Double(w - 1)))))
+        let y0 = max(0, min(h - 1, Int(floor(minY * Double(h - 1)))))
+        let y1 = max(y0, min(h - 1, Int(ceil(maxY * Double(h - 1)))))
+        guard (x1 - x0) >= 4, (y1 - y0) >= 4 else { return nil }
+
+        // Sample the 2px perimeter ring of the box as local background color.
+        var bgR: Double = 0
+        var bgG: Double = 0
+        var bgB: Double = 0
+        var bgCount: Double = 0
+
+        srgbBuffer.rgba.withUnsafeBufferPointer { srcPtr in
+            guard let src = srcPtr.baseAddress else { return }
+            for y in y0...y1 {
+                let isHorizEdge = (y <= y0 + 1) || (y >= y1 - 1)
+                let rowOffset = y * w
+                if isHorizEdge {
+                    for x in x0...x1 {
+                        let idx = (rowOffset + x) * 4
+                        bgR += Double(src[idx])
+                        bgG += Double(src[idx + 1])
+                        bgB += Double(src[idx + 2])
+                        bgCount += 1
+                    }
+                } else {
+                    for x in [x0, min(x0 + 1, x1), max(x1 - 1, x0), x1] {
+                        let idx = (rowOffset + x) * 4
+                        bgR += Double(src[idx])
+                        bgG += Double(src[idx + 1])
+                        bgB += Double(src[idx + 2])
+                        bgCount += 1
+                    }
+                }
+            }
+        }
+        guard bgCount > 0 else { return nil }
+        let meanR = Float(bgR / (255.0 * bgCount))
+        let meanG = Float(bgG / (255.0 * bgCount))
+        let meanB = Float(bgB / (255.0 * bgCount))
+
+        // Higher tolerance allows pixels closer to the border color to still be included.
+        let tol = Float(min(max(tolerance, 0.05), 1.0))
+        let lowDist: Float = max(0.03, 0.16 - tol * 0.11)
+        let highDist: Float = lowDist + 0.14
+        let denom = max(0.0001, highDist - lowDist)
+
+        var maskBytes = [UInt8](repeating: 0, count: w * h)
+        srgbBuffer.rgba.withUnsafeBufferPointer { srcPtr in
+            guard let src = srcPtr.baseAddress else { return }
+            maskBytes.withUnsafeMutableBufferPointer { dstPtr in
+                guard let dst = dstPtr.baseAddress else { return }
+                for y in y0...y1 {
+                    let rowOffset = y * w
+                    for x in x0...x1 {
+                        let idx = (rowOffset + x) * 4
+                        let dr = Float(src[idx]) * (1.0 / 255.0) - meanR
+                        let dg = Float(src[idx + 1]) * (1.0 / 255.0) - meanG
+                        let db = Float(src[idx + 2]) * (1.0 / 255.0) - meanB
+                        let dist = sqrt((dr * dr + dg * dg + db * db) * (1.0 / 3.0))
+                        let fg: Float
+                        if dist <= lowDist {
+                            fg = 0.0
+                        } else if dist >= highDist {
+                            fg = 1.0
+                        } else {
+                            let t = (dist - lowDist) / denom
+                            fg = t * t * (3.0 - 2.0 * t)
+                        }
+                        dst[rowOffset + x] = UInt8(min(max(fg * 255.0 + 0.5, 0.0), 255.0))
+                    }
+                }
+            }
+        }
+
+        guard let provider = CGDataProvider(data: Data(maskBytes) as CFData),
+              let cg = CGImage(
+                  width: w,
+                  height: h,
+                  bitsPerComponent: 8,
+                  bitsPerPixel: 8,
+                  bytesPerRow: w,
+                  space: Self.linearGrayColorSpace,
+                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                  provider: provider,
+                  decode: nil,
+                  shouldInterpolate: true,
+                  intent: .defaultIntent
+              ) else {
+            return nil
+        }
+        return fit(CIImage(cgImage: cg), to: extent)
+    }
+
+    private func averageMaskValue(in rect: CGRect, image: CIImage, ciContext: CIContext) -> Float {
+        guard rect.width >= 1, rect.height >= 1 else { return 0 }
+        let avgFilter = CIFilter.areaAverage()
+        avgFilter.inputImage = image.cropped(to: rect)
+        avgFilter.extent = rect
+        guard let avgOutput = avgFilter.outputImage else { return 0 }
+        var pixel = [UInt8](repeating: 0, count: 4)
+        ciContext.render(
+            avgOutput,
+            toBitmap: &pixel,
+            rowBytes: 4,
+            bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+            format: .RGBA8,
+            colorSpace: Self.srgbColorSpace
+        )
+        return Float(pixel[0]) / 255.0
     }
 
     // MARK: - Helpers

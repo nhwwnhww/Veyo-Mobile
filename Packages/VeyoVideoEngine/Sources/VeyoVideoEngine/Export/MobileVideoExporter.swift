@@ -1,4 +1,5 @@
 @preconcurrency import AVFoundation
+import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
@@ -87,6 +88,13 @@ public final class MobileVideoExporter: @unchecked Sendable {
         let durationSec = (durationCM.isValid && !durationCM.isIndefinite && durationCM.seconds.isFinite)
             ? max(0.01, durationCM.seconds)
             : 1.0
+
+        let isTrimmed = grade.trimRange.isTrimmed(forDuration: durationSec)
+        let resolvedTrim = grade.trimRange.resolved(forDuration: durationSec)
+        let trimStartSec = isTrimmed ? resolvedTrim.start : 0.0
+        let trimEndSec = isTrimmed ? resolvedTrim.end : durationSec
+        let effectiveDurationSec = max(0.01, trimEndSec - trimStartSec)
+        let trimStartCM = isTrimmed ? CMTime(seconds: trimStartSec, preferredTimescale: 600) : .zero
 
         let orientation = VideoDisplayOrientation(preferredTransform: preferredTransform)
         let baseDims = orientation.displayDimensions(
@@ -216,10 +224,17 @@ public final class MobileVideoExporter: @unchecked Sendable {
             throw VideoEngineError.textureCacheCreationFailed(cacheStatus)
         }
 
+        if isTrimmed {
+            reader.timeRange = CMTimeRange(
+                start: trimStartCM,
+                duration: CMTime(seconds: effectiveDurationSec, preferredTimescale: 600)
+            )
+        }
+
         guard writer.startWriting() else {
             throw MobileExportError.writerFailed(writer.error?.localizedDescription ?? "AVAssetWriter 启动失败。")
         }
-        writer.startSession(atSourceTime: .zero)
+        writer.startSession(atSourceTime: trimStartCM)
 
         guard reader.startReading() else {
             writer.cancelWriting()
@@ -228,7 +243,7 @@ public final class MobileVideoExporter: @unchecked Sendable {
         }
 
         let cancelFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
-        let estimatedFrames = max(1, Int((durationSec * targetFPS).rounded()))
+        let estimatedFrames = max(1, Int((effectiveDurationSec * targetFPS).rounded()))
         let startTime = CFAbsoluteTimeGetCurrent()
 
         let videoCtx = SendableVideoPumpContext(
@@ -250,7 +265,9 @@ public final class MobileVideoExporter: @unchecked Sendable {
                         context: videoCtx,
                         grade: grade,
                         orientation: orientation,
-                        durationSec: durationSec,
+                        trimStartCM: trimStartCM,
+                        trimStartSec: trimStartSec,
+                        durationSec: effectiveDurationSec,
                         minFrameIntervalSeconds: minFrameIntervalSeconds,
                         estimatedFrames: estimatedFrames,
                         startTime: startTime,
@@ -339,6 +356,8 @@ public final class MobileVideoExporter: @unchecked Sendable {
         context: SendableVideoPumpContext,
         grade: MobileGradeConfiguration,
         orientation: VideoDisplayOrientation,
+        trimStartCM: CMTime,
+        trimStartSec: Double,
         durationSec: Double,
         minFrameIntervalSeconds: Double,
         estimatedFrames: Int,
@@ -371,8 +390,11 @@ public final class MobileVideoExporter: @unchecked Sendable {
                             return .success(true)
                         }
                         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-                        let safePTS = pts >= .zero ? pts : .zero
-                        let ptsSec = safePTS.seconds.isFinite ? max(0, safePTS.seconds) : 0
+                        if trimStartCM > .zero && pts < trimStartCM {
+                            return .success(true)
+                        }
+                        let safePTS = pts >= trimStartCM ? pts : trimStartCM
+                        let ptsSec = safePTS.seconds.isFinite ? max(trimStartSec, safePTS.seconds) : trimStartSec
                         if minFrameIntervalSeconds > 0,
                            let lastSec = state.lastAppendedSeconds,
                            (ptsSec - lastSec) < minFrameIntervalSeconds {
@@ -412,7 +434,7 @@ public final class MobileVideoExporter: @unchecked Sendable {
                             CVMetalTextureCacheFlush(context.cache, 0)
                         }
 
-                        let fraction = min(0.995, ptsSec / durationSec)
+                        let fraction = min(0.995, max(0, ptsSec - trimStartSec) / durationSec)
                         onProgress(ExportProgress(
                             fraction: fraction,
                             framesCompleted: state.frameCount,
@@ -536,6 +558,591 @@ public final class MobileVideoExporter: @unchecked Sendable {
                     AVVideoAllowFrameReorderingKey: true,
                 ],
             ]
+        }
+    }
+
+    // MARK: - Multi-Clip Workspace Timeline Export
+
+    public struct WorkspaceExportSegment: @unchecked Sendable {
+        public let asset: AVAsset?
+        public let stillImage: CGImage?
+        public let grade: MobileGradeConfiguration
+        public let sourceStartSeconds: Double
+        public let sourceEndSeconds: Double
+        public let speed: Double
+        public let volume: Double
+        public let metadata: VideoClipMetadata?
+
+        public init(
+            asset: AVAsset,
+            grade: MobileGradeConfiguration,
+            sourceStartSeconds: Double,
+            sourceEndSeconds: Double,
+            speed: Double,
+            volume: Double,
+            metadata: VideoClipMetadata?
+        ) {
+            self.asset = asset
+            self.stillImage = nil
+            self.grade = grade
+            self.sourceStartSeconds = max(0, sourceStartSeconds)
+            self.sourceEndSeconds = max(self.sourceStartSeconds + 0.1, sourceEndSeconds)
+            self.speed = min(max(speed, 0.25), 4.0)
+            self.volume = min(max(volume, 0.0), 1.0)
+            self.metadata = metadata
+        }
+
+        public init(
+            stillImage: CGImage,
+            durationSeconds: Double
+        ) {
+            self.asset = nil
+            self.stillImage = stillImage
+            self.grade = .default
+            self.sourceStartSeconds = 0
+            self.sourceEndSeconds = max(0.2, durationSeconds)
+            self.speed = 1.0
+            self.volume = 0.0
+            self.metadata = nil
+        }
+
+        public var sourceDurationSeconds: Double {
+            max(0.1, sourceEndSeconds - sourceStartSeconds)
+        }
+
+        public var timelineDurationSeconds: Double {
+            max(0.1, sourceDurationSeconds / max(0.25, speed))
+        }
+    }
+
+    /// Exports an ordered sequence of graded video and static photo segments into a single Rec.709 MP4.
+    public func exportTimeline(
+        segments: [WorkspaceExportSegment],
+        outputURL: URL,
+        preset: ExportPreset,
+        onProgress: @escaping @Sendable (ExportProgress) -> Void
+    ) async throws -> URL {
+        guard !segments.isEmpty else {
+            throw MobileExportError.invalidSource("时间线中没有可导出的素材片段。")
+        }
+
+        let fm = FileManager.default
+        if fm.fileExists(atPath: outputURL.path) {
+            try fm.removeItem(at: outputURL)
+        }
+
+        let baseDims: (width: Int, height: Int)
+        let sourceFPS: Double
+        if let firstVideoAsset = segments.compactMap(\.asset).first,
+           let firstTrack = try await firstVideoAsset.loadTracks(withMediaType: .video).first {
+            let (firstNaturalSize, firstTransform, firstNominalFPS) = try await firstTrack.load(
+                .naturalSize,
+                .preferredTransform,
+                .nominalFrameRate
+            )
+            let firstOrientation = VideoDisplayOrientation(preferredTransform: firstTransform)
+            baseDims = firstOrientation.displayDimensions(
+                forWidth: max(2, Int(abs(firstNaturalSize.width).rounded())),
+                height: max(2, Int(abs(firstNaturalSize.height).rounded()))
+            )
+            sourceFPS = (firstNominalFPS > 0 && firstNominalFPS.isFinite) ? Double(firstNominalFPS) : 30.0
+        } else if let firstStill = segments.compactMap(\.stillImage).first {
+            let w = max(2, (firstStill.width / 2) * 2)
+            let h = max(2, (firstStill.height / 2) * 2)
+            baseDims = (w, h)
+            sourceFPS = 30.0
+        } else {
+            throw MobileExportError.invalidSource("时间线中缺少有效的视频或图片素材。")
+        }
+
+        let targetDims = preset.resolution.resolvedDimensions(
+            sourceWidth: baseDims.width,
+            sourceHeight: baseDims.height
+        )
+        let targetFPS = preset.frameRate.targetFPS.map { min(sourceFPS, $0) } ?? sourceFPS
+        let totalDurationSec = max(0.1, segments.reduce(0) { $0 + $1.timelineDurationSeconds })
+        let estimatedFrames = max(1, Int((totalDurationSec * targetFPS).rounded()))
+
+        // Build stitched audio composition if audio is enabled
+        var audioReader: AVAssetReader?
+        var audioOutput: AVAssetReaderAudioMixOutput?
+        var audioInput: AVAssetWriterInput?
+        if preset.includeAudio {
+            let audioComp = AVMutableComposition()
+            if let compAudioTrack = audioComp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+                var cursor = CMTime.zero
+                var mixParams: [AVMutableAudioMixInputParameters] = []
+                let trackParams = AVMutableAudioMixInputParameters(track: compAudioTrack)
+                var hasAnyAudio = false
+
+                for seg in segments {
+                    let segTimelineDur = CMTime(seconds: seg.timelineDurationSeconds, preferredTimescale: 600)
+                    let segSourceRange = CMTimeRange(
+                        start: CMTime(seconds: seg.sourceStartSeconds, preferredTimescale: 600),
+                        duration: CMTime(seconds: seg.sourceDurationSeconds, preferredTimescale: 600)
+                    )
+                    if seg.volume > 0.01,
+                       let segAsset = seg.asset,
+                       let srcAudio = (try? await segAsset.loadTracks(withMediaType: .audio))?.first {
+                        do {
+                            try compAudioTrack.insertTimeRange(segSourceRange, of: srcAudio, at: cursor)
+                            if abs(seg.speed - 1.0) > 0.01 {
+                                compAudioTrack.scaleTimeRange(
+                                    CMTimeRange(start: cursor, duration: segSourceRange.duration),
+                                    toDuration: segTimelineDur
+                                )
+                            }
+                            trackParams.setVolume(Float(seg.volume), at: cursor)
+                            hasAnyAudio = true
+                        } catch {
+                            compAudioTrack.insertEmptyTimeRange(CMTimeRange(start: cursor, duration: segTimelineDur))
+                        }
+                    } else {
+                        compAudioTrack.insertEmptyTimeRange(CMTimeRange(start: cursor, duration: segTimelineDur))
+                        trackParams.setVolume(0, at: cursor)
+                    }
+                    cursor = CMTimeAdd(cursor, segTimelineDur)
+                }
+
+                if hasAnyAudio {
+                    mixParams.append(trackParams)
+                    let audioMix = AVMutableAudioMix()
+                    audioMix.inputParameters = mixParams
+                    let pcmSettings: [String: Any] = [
+                        AVFormatIDKey: kAudioFormatLinearPCM,
+                        AVSampleRateKey: Self.audioSampleRate,
+                        AVNumberOfChannelsKey: Self.audioChannelCount,
+                        AVLinearPCMBitDepthKey: 16,
+                        AVLinearPCMIsBigEndianKey: false,
+                        AVLinearPCMIsFloatKey: false,
+                        AVLinearPCMIsNonInterleaved: false,
+                    ]
+                    if let aReader = try? AVAssetReader(asset: audioComp) {
+                        let aOut = AVAssetReaderAudioMixOutput(audioTracks: [compAudioTrack], audioSettings: pcmSettings)
+                        aOut.audioMix = audioMix
+                        aOut.alwaysCopiesSampleData = false
+                        let aacSettings: [String: Any] = [
+                            AVFormatIDKey: kAudioFormatMPEG4AAC,
+                            AVSampleRateKey: Self.audioSampleRate,
+                            AVNumberOfChannelsKey: Self.audioChannelCount,
+                            AVEncoderBitRateKey: Self.audioBitRate,
+                        ]
+                        let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: aacSettings)
+                        aIn.expectsMediaDataInRealTime = false
+                        if aReader.canAdd(aOut) {
+                            aReader.add(aOut)
+                            audioReader = aReader
+                            audioOutput = aOut
+                            audioInput = aIn
+                        }
+                    }
+                }
+            }
+        }
+
+        let writer: AVAssetWriter
+        do {
+            writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+        } catch {
+            throw MobileExportError.writerFailed(error.localizedDescription)
+        }
+
+        let videoWriteSettings = Self.videoWriterSettings(
+            codec: preset.codec,
+            quality: preset.quality,
+            width: targetDims.width,
+            height: targetDims.height,
+            fps: targetFPS
+        )
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoWriteSettings)
+        videoInput.expectsMediaDataInRealTime = false
+        guard writer.canAdd(videoInput) else {
+            throw MobileExportError.writerFailed("无法创建硬件视频编码输入。")
+        }
+        writer.add(videoInput)
+
+        let adaptorAttributes: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: targetDims.width,
+            kCVPixelBufferHeightKey as String: targetDims.height,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+        ]
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: videoInput,
+            sourcePixelBufferAttributes: adaptorAttributes
+        )
+
+        if let audioInput, writer.canAdd(audioInput) {
+            writer.add(audioInput)
+        } else {
+            audioReader = nil
+            audioOutput = nil
+            audioInput = nil
+        }
+
+        var exportCache: CVMetalTextureCache?
+        let cacheStatus = CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, renderer.device, nil, &exportCache)
+        guard cacheStatus == kCVReturnSuccess, let exportCache else {
+            throw VideoEngineError.textureCacheCreationFailed(cacheStatus)
+        }
+
+        guard writer.startWriting() else {
+            throw MobileExportError.writerFailed(writer.error?.localizedDescription ?? "AVAssetWriter 启动失败。")
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        if let audioReader, !audioReader.startReading() {
+            audioOutput = nil
+            audioInput?.markAsFinished()
+            audioInput = nil
+        }
+
+        let cancelFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let startTime = CFAbsoluteTimeGetCurrent()
+        let videoBox = SendableTimelineVideoWriterBox(videoInput: videoInput, adaptor: adaptor, cache: exportCache)
+        let audioBox: SendableTimelineAudioBox? = (audioReader != nil && audioOutput != nil && audioInput != nil)
+            ? SendableTimelineAudioBox(reader: audioReader!, output: audioOutput!, input: audioInput!)
+            : nil
+        let writerCancelBox = SendableTimelineCancelBox(writer: writer, audioReader: audioReader)
+
+        return try await withTaskCancellationHandler {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    try await self.pumpTimelineVideoSegments(
+                        segments: segments,
+                        writerBox: videoBox,
+                        targetDims: targetDims,
+                        targetFPS: targetFPS,
+                        totalDurationSec: totalDurationSec,
+                        estimatedFrames: estimatedFrames,
+                        startTime: startTime,
+                        cancelFlag: cancelFlag,
+                        onProgress: onProgress
+                    )
+                }
+
+                if let audioBox {
+                    group.addTask {
+                        try await self.pumpTimelineAudioSamples(
+                            context: audioBox,
+                            cancelFlag: cancelFlag
+                        )
+                    }
+                }
+
+                try await group.waitForAll()
+            }
+
+            if Task.isCancelled || cancelFlag.withLock({ $0 }) {
+                writer.cancelWriting()
+                audioReader?.cancelReading()
+                try? fm.removeItem(at: outputURL)
+                CVMetalTextureCacheFlush(exportCache, 0)
+                throw MobileExportError.cancelled
+            }
+
+            await writer.finishWriting()
+            CVMetalTextureCacheFlush(exportCache, 0)
+
+            if writer.status == .failed {
+                try? fm.removeItem(at: outputURL)
+                throw MobileExportError.writerFailed(writer.error?.localizedDescription ?? "封装时间线 MP4 失败。")
+            }
+
+            onProgress(ExportProgress(
+                fraction: 1.0,
+                framesCompleted: estimatedFrames,
+                estimatedFrames: estimatedFrames,
+                elapsedSeconds: CFAbsoluteTimeGetCurrent() - startTime
+            ))
+            return outputURL
+        } onCancel: {
+            cancelFlag.withLock { $0 = true }
+            writerCancelBox.audioReader?.cancelReading()
+            writerCancelBox.writer.cancelWriting()
+        }
+    }
+
+    private struct SendableTimelineVideoWriterBox: @unchecked Sendable {
+        let videoInput: AVAssetWriterInput
+        let adaptor: AVAssetWriterInputPixelBufferAdaptor
+        let cache: CVMetalTextureCache
+    }
+
+    private struct SendableTimelineAudioBox: @unchecked Sendable {
+        let reader: AVAssetReader
+        let output: AVAssetReaderAudioMixOutput
+        let input: AVAssetWriterInput
+    }
+
+    private struct SendableTimelineCancelBox: @unchecked Sendable {
+        let writer: AVAssetWriter
+        let audioReader: AVAssetReader?
+    }
+
+    private static func drawStillImage(_ cgImage: CGImage, into pixelBuffer: CVPixelBuffer, width: Int, height: Int) {
+        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+        guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let ctx = CGContext(
+            data: baseAddress,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else { return }
+        ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let imgW = CGFloat(max(1, cgImage.width))
+        let imgH = CGFloat(max(1, cgImage.height))
+        let canvasW = CGFloat(width)
+        let canvasH = CGFloat(height)
+        let scale = min(canvasW / imgW, canvasH / imgH)
+        let drawW = imgW * scale
+        let drawH = imgH * scale
+        let drawRect = CGRect(
+            x: (canvasW - drawW) * 0.5,
+            y: (canvasH - drawH) * 0.5,
+            width: drawW,
+            height: drawH
+        )
+        ctx.interpolationQuality = .high
+        ctx.draw(cgImage, in: drawRect)
+    }
+
+    private func pumpTimelineVideoSegments(
+        segments: [WorkspaceExportSegment],
+        writerBox: SendableTimelineVideoWriterBox,
+        targetDims: (width: Int, height: Int),
+        targetFPS: Double,
+        totalDurationSec: Double,
+        estimatedFrames: Int,
+        startTime: CFAbsoluteTime,
+        cancelFlag: OSAllocatedUnfairLock<Bool>,
+        onProgress: @escaping @Sendable (ExportProgress) -> Void
+    ) async throws {
+        defer {
+            writerBox.videoInput.markAsFinished()
+        }
+
+        var timelineCursorSec: Double = 0
+        var lastAppendedSec: Double = -1.0
+        var totalFramesWritten = 0
+
+        for segment in segments {
+            if Task.isCancelled || cancelFlag.withLock({ $0 }) {
+                throw MobileExportError.cancelled
+            }
+
+            if let stillImage = segment.stillImage {
+                guard let pool = writerBox.adaptor.pixelBufferPool else {
+                    throw MobileExportError.pixelBufferPoolUnavailable
+                }
+                var stillPB: CVPixelBuffer?
+                let poolStatus = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &stillPB)
+                guard poolStatus == kCVReturnSuccess, let stillPB else {
+                    throw MobileExportError.pixelBufferPoolUnavailable
+                }
+                Self.drawStillImage(stillImage, into: stillPB, width: targetDims.width, height: targetDims.height)
+
+                let safeFPS = max(1.0, targetFPS)
+                let frameCount = max(1, Int((segment.timelineDurationSeconds * safeFPS).rounded()))
+                for frameIdx in 0..<frameCount {
+                    if Task.isCancelled || cancelFlag.withLock({ $0 }) {
+                        throw MobileExportError.cancelled
+                    }
+                    while !writerBox.videoInput.isReadyForMoreMediaData {
+                        if Task.isCancelled || cancelFlag.withLock({ $0 }) {
+                            throw MobileExportError.cancelled
+                        }
+                        try await Task.sleep(for: .milliseconds(4))
+                    }
+                    var mappedSec = timelineCursorSec + (Double(frameIdx) / safeFPS)
+                    if mappedSec <= lastAppendedSec + 0.001 {
+                        mappedSec = lastAppendedSec + 0.002
+                    }
+                    let outPTS = CMTime(seconds: mappedSec, preferredTimescale: 600)
+                    guard writerBox.adaptor.append(stillPB, withPresentationTime: outPTS) else {
+                        throw MobileExportError.writerFailed("写入时间线静态图片帧失败。")
+                    }
+                    lastAppendedSec = mappedSec
+                    totalFramesWritten += 1
+                    let fraction = min(0.995, max(0, mappedSec / totalDurationSec))
+                    onProgress(ExportProgress(
+                        fraction: fraction,
+                        framesCompleted: totalFramesWritten,
+                        estimatedFrames: estimatedFrames,
+                        elapsedSeconds: CFAbsoluteTimeGetCurrent() - startTime
+                    ))
+                }
+                timelineCursorSec += segment.timelineDurationSeconds
+                continue
+            }
+
+            guard let segAsset = segment.asset,
+                  let videoTrack = try await segAsset.loadTracks(withMediaType: .video).first else {
+                timelineCursorSec += segment.timelineDurationSeconds
+                continue
+            }
+            let preferredTransform = try await videoTrack.load(.preferredTransform)
+            let orientation = VideoDisplayOrientation(preferredTransform: preferredTransform)
+
+            let reader = try AVAssetReader(asset: segAsset)
+            let segStartCM = CMTime(seconds: segment.sourceStartSeconds, preferredTimescale: 600)
+            let segDurCM = CMTime(seconds: segment.sourceDurationSeconds, preferredTimescale: 600)
+            reader.timeRange = CMTimeRange(start: segStartCM, duration: segDurCM)
+
+            let readerSettings: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: AVFoundationFrameDecoder.preferredReaderPixelFormats(for: segment.metadata),
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+            ]
+            let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: readerSettings)
+            videoOutput.alwaysCopiesSampleData = false
+            guard reader.canAdd(videoOutput) else {
+                throw MobileExportError.readerFailed("无法附加时间线片段解码输出。")
+            }
+            reader.add(videoOutput)
+
+            guard reader.startReading() else {
+                throw MobileExportError.readerFailed(reader.error?.localizedDescription ?? "无法读取时间线视频片段。")
+            }
+
+            let segSpeed = max(0.25, segment.speed)
+            while reader.status == .reading {
+                if Task.isCancelled || cancelFlag.withLock({ $0 }) {
+                    reader.cancelReading()
+                    throw MobileExportError.cancelled
+                }
+
+                while !writerBox.videoInput.isReadyForMoreMediaData {
+                    if Task.isCancelled || cancelFlag.withLock({ $0 }) {
+                        reader.cancelReading()
+                        throw MobileExportError.cancelled
+                    }
+                    try await Task.sleep(for: .milliseconds(4))
+                }
+
+                let shouldContinue: Bool = try autoreleasepool {
+                    guard let sampleBuffer = videoOutput.copyNextSampleBuffer() else {
+                        return false
+                    }
+                    guard let inputPB = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+                        return true
+                    }
+                    let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                    if pts < segStartCM {
+                        return true
+                    }
+                    let rawSourceSec = pts.seconds.isFinite ? max(segment.sourceStartSeconds, pts.seconds) : segment.sourceStartSeconds
+                    let localTimelineSec = (rawSourceSec - segment.sourceStartSeconds) / segSpeed
+                    var mappedSec = timelineCursorSec + localTimelineSec
+                    if mappedSec <= lastAppendedSec + 0.001 {
+                        mappedSec = lastAppendedSec + 0.002
+                    }
+
+                    guard let pool = writerBox.adaptor.pixelBufferPool else {
+                        throw MobileExportError.pixelBufferPoolUnavailable
+                    }
+                    var outputPB: CVPixelBuffer?
+                    let poolStatus = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outputPB)
+                    guard poolStatus == kCVReturnSuccess, let outputPB else {
+                        throw MobileExportError.pixelBufferPoolUnavailable
+                    }
+
+                    try self.renderer.renderPixelBuffer(
+                        inputPB,
+                        into: outputPB,
+                        outputMetalFormat: .bgra8Unorm,
+                        grade: segment.grade,
+                        orientation: orientation,
+                        clampUnormOutput: true,
+                        textureCache: writerBox.cache
+                    )
+
+                    let outPTS = CMTime(seconds: mappedSec, preferredTimescale: 600)
+                    guard writerBox.adaptor.append(outputPB, withPresentationTime: outPTS) else {
+                        throw MobileExportError.writerFailed("写入时间线编码帧失败。")
+                    }
+
+                    lastAppendedSec = mappedSec
+                    totalFramesWritten += 1
+                    if totalFramesWritten % Self.cacheFlushIntervalFrames == 0 {
+                        CVMetalTextureCacheFlush(writerBox.cache, 0)
+                    }
+
+                    let fraction = min(0.995, max(0, mappedSec / totalDurationSec))
+                    onProgress(ExportProgress(
+                        fraction: fraction,
+                        framesCompleted: totalFramesWritten,
+                        estimatedFrames: max(estimatedFrames, totalFramesWritten),
+                        elapsedSeconds: CFAbsoluteTimeGetCurrent() - startTime
+                    ))
+                    return true
+                }
+
+                if !shouldContinue {
+                    break
+                }
+            }
+
+            if reader.status == .failed {
+                throw MobileExportError.readerFailed(reader.error?.localizedDescription ?? "读取时间线片段失败。")
+            }
+            timelineCursorSec += segment.timelineDurationSeconds
+        }
+    }
+
+    private func pumpTimelineAudioSamples(
+        context: SendableTimelineAudioBox,
+        cancelFlag: OSAllocatedUnfairLock<Bool>
+    ) async throws {
+        let queue = DispatchQueue(label: "com.veyo.mobile.export.timeline.audio", qos: .userInitiated)
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let state = PumpState()
+
+            context.input.requestMediaDataWhenReady(on: queue) {
+                while context.input.isReadyForMoreMediaData {
+                    if state.isCompleted { return }
+                    if Task.isCancelled || cancelFlag.withLock({ $0 }) {
+                        state.isCompleted = true
+                        context.input.markAsFinished()
+                        continuation.resume(throwing: MobileExportError.cancelled)
+                        return
+                    }
+
+                    let outcome: Result<Bool, Error> = autoreleasepool {
+                        guard context.reader.status == .reading,
+                              let sampleBuffer = context.output.copyNextSampleBuffer() else {
+                            return .success(false)
+                        }
+                        guard context.input.append(sampleBuffer) else {
+                            return .failure(MobileExportError.writerFailed("写入时间线音频轨道失败。"))
+                        }
+                        return .success(true)
+                    }
+
+                    switch outcome {
+                    case .success(true):
+                        continue
+                    case .success(false):
+                        state.isCompleted = true
+                        context.input.markAsFinished()
+                        continuation.resume()
+                        return
+                    case .failure(let error):
+                        state.isCompleted = true
+                        context.input.markAsFinished()
+                        continuation.resume(throwing: error)
+                        return
+                    }
+                }
+            }
         }
     }
 }

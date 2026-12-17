@@ -105,6 +105,10 @@ public struct ProjectMediaEntry: Identifiable, Codable, Equatable, Sendable {
         self.cachedDurationSeconds = try container.decodeIfPresent(Double.self, forKey: .cachedDurationSeconds)
         self.cachedSpecBadge = try container.decodeIfPresent(String.self, forKey: .cachedSpecBadge)
     }
+
+    public var isEdited: Bool {
+        assetType == .photo ? (photoGrade?.isEdited ?? false) : grade.isEdited
+    }
 }
 
 /// Pure-index project file referencing external USB-C / Files / Photos media with zero file duplication.

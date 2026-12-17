@@ -17,6 +17,13 @@ public enum MobileGradingShaderSource {
     constant uint FLAG_SOFT_ROLLOFF        = 1u << 4;
     constant uint FLAG_HAS_BASIC_GRADE     = 1u << 5;
     constant uint FLAG_CLAMP_UNORM_OUTPUT  = 1u << 6;
+    constant uint FLAG_INPUT_IS_APPLE_LOG  = 1u << 7;
+    constant uint FLAG_HAS_CUSTOM_LUT                = 1u << 8;
+    constant uint FLAG_HAS_BUILTIN_LOOK              = 1u << 9;
+    constant uint FLAG_HAS_TONE_CURVE                = 1u << 10;
+    constant uint FLAG_HAS_COLOR_MIXER               = 1u << 11;
+    constant uint FLAG_HAS_POINT_COLOR               = 1u << 12;
+    constant uint FLAG_VISUALIZE_POINT_COLOR_RANGE   = 1u << 13;
 
     struct MobileGradingUniforms {
         float3x3 ycbcrToRGB;
@@ -25,10 +32,23 @@ public enum MobileGradingShaderSource {
         float4 ycbcrParams1;        // (chromaRange, legalToCodeScale, legalToCodeOffset, unused)
         float4 primaryBasic0;       // (exposureEV, contrastNorm, highlightsNorm, shadowsNorm)
         float4 primaryBasic1;       // (tempNorm, tintNorm, saturationScale, unused)
+        float4 lutDomainMin;        // (minR, minG, minB, lutIntensity)
+        float4 lutDomainMax;        // (maxR, maxG, maxB, unused)
         uint flags;
         uint rotationQuarterTurns;
         uint isMirrored;
         uint bypassGrading;
+        uint builtInLookIndex;
+        uint lutSize;
+        float lutIntensity;
+        float toneCurveRefineSat;
+        uint pointColorCount;
+        int selectedPointColorIndex;
+        uint reserved0;
+        uint reserved1;
+        float4 hslBands[8];             // (hueNorm[-1..1], satNorm[-1..1], lumNorm[-1..1], 0)
+        float4 pointColorSamples[8];    // (h[0..360], s[0..1], l[0..1], range[0..1])
+        float4 pointColorShifts[8];     // (hueShiftNorm[-1..1], satShiftNorm[-1..1], lumShiftNorm[-1..1], 0)
     };
 
     struct MobileViewportDisplayUniforms {
@@ -73,6 +93,114 @@ public enum MobileGradingShaderSource {
             canonLog2DecodeScalar(t.g),
             canonLog2DecodeScalar(t.b)
         );
+    }
+
+    inline float appleLogDecodeScalar(float p) {
+        constexpr float r0 = -0.05641088f;
+        constexpr float c = 47.28711236f;
+        constexpr float beta = 0.00964052f;
+        constexpr float gamma = 0.08550479f;
+        constexpr float delta = 0.69336945f;
+        constexpr float pt = 0.20855532f; // c * (0.01 - r0)^2
+        if (p >= pt) {
+            return exp2((p - delta) / gamma) - beta;
+        } else if (p >= 0.0f) {
+            return sqrt(p / c) + r0;
+        }
+        return r0;
+    }
+
+    inline float3 appleLogDecode(float3 p) {
+        return float3(
+            appleLogDecodeScalar(p.r),
+            appleLogDecodeScalar(p.g),
+            appleLogDecodeScalar(p.b)
+        );
+    }
+
+    inline float3 sampleLUT3DTrilinear(
+        texture3d<float, access::sample> lutTex,
+        uint lutSize,
+        float3 coord
+    ) {
+        constexpr sampler lutSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+        float n = float(max(lutSize, 2u));
+        float3 clamped = clamp(coord, 0.0f, 1.0f);
+        float3 sampleCoord = clamped * ((n - 1.0f) / n) + (0.5f / n);
+        return lutTex.sample(lutSampler, sampleCoord).rgb;
+    }
+
+    inline float3 filmicSCurve(float3 v, float strength) {
+        float3 s = v * v * (3.0f - 2.0f * v);
+        return mix(v, s, strength);
+    }
+
+    inline float3 applyBuiltInLook(float3 rgb, uint lookIndex) {
+        constexpr float3 lumaW = float3(0.2126f, 0.7152f, 0.0722f);
+        float3 c = clamp(rgb, 0.0f, 1.0f);
+        float luma = dot(c, lumaW);
+        float blackAnchor = smoothstep(0.0f, 0.08f, luma);
+        float shadowW = blackAnchor * (1.0f - smoothstep(0.04f, 0.46f, luma));
+        float highW = smoothstep(0.40f, 1.0f, luma);
+
+        if (lookIndex == 1u) {
+            // Kodak 2383: classic print toe, rich color matrix, warm creamy highlights, cool cyan shadows
+            const float3x3 kodakMatrix = float3x3(
+                float3( 0.96f,  0.05f, -0.01f),
+                float3(-0.02f,  1.03f, -0.01f),
+                float3( 0.00f,  0.04f,  0.96f)
+            );
+            c = pow(max(c, 0.0f), float3(1.08f));
+            c = filmicSCurve(c, 0.52f);
+            c = clamp(kodakMatrix * c, 0.0f, 1.0f);
+            float3 warmHi = mix(float3(1.0f), float3(1.09f, 1.02f, 0.86f), highW);
+            float3 coolSh = mix(float3(1.0f), float3(0.88f, 0.97f, 1.10f), shadowW);
+            c *= warmHi * coolSh;
+            float outLuma = dot(c, lumaW);
+            c = mix(float3(outLuma), c, 1.14f - 0.16f * highW);
+        } else if (lookIndex == 2u) {
+            // 电影青橙: strong teal lower-shadows + warm amber-orange highlights & midtone separation
+            const float3x3 tealOrangeMatrix = float3x3(
+                float3( 1.08f, -0.04f, -0.04f),
+                float3(-0.02f,  1.02f,  0.00f),
+                float3(-0.05f,  0.04f,  1.01f)
+            );
+            c = filmicSCurve(c, 0.40f);
+            c = clamp(tealOrangeMatrix * c, 0.0f, 1.0f);
+            float3 tealSh = mix(float3(1.0f), float3(0.72f, 1.05f, 1.18f), shadowW);
+            float3 orangeHi = mix(float3(1.0f), float3(1.18f, 0.98f, 0.74f), highW);
+            c *= tealSh * orangeHi;
+            float outLuma = dot(c, lumaW);
+            c = mix(float3(outLuma), c, 1.15f);
+        } else if (lookIndex == 3u) {
+            // 清透日常: airy lifted midtones, crisp cool-neutral whites, fresh bright contrast
+            c = filmicSCurve(c, 0.20f);
+            float3 liftedMid = pow(max(c, 0.0f), float3(0.80f));
+            c = mix(c, liftedMid, blackAnchor * (1.0f - highW * 0.45f));
+            c += float3(0.018f) * shadowW;
+            float3 freshHi = mix(float3(1.0f), float3(0.97f, 1.01f, 1.06f), highW);
+            c *= freshHi;
+            float outLuma = dot(c, lumaW);
+            c = mix(float3(outLuma), c, 1.12f);
+        } else if (lookIndex == 4u) {
+            // 舞台夜景: deep moody blacks, cool indigo shadow tint, early highlight roll-off + warm stage glow
+            c = pow(max(c, 0.0f), float3(1.14f));
+            float3 hiCompressed = 0.58f + 0.42f * tanh(min(max(c - 0.58f, 0.0f) / 0.42f, 20.0f));
+            c = select(c, hiCompressed, c > 0.58f);
+            float3 nightSh = mix(float3(1.0f), float3(0.82f, 0.91f, 1.16f), shadowW);
+            float3 stageHi = mix(float3(1.0f), float3(1.08f, 1.00f, 0.88f), highW);
+            c *= nightSh * stageHi;
+            float outLuma = dot(c, lumaW);
+            c = mix(c, float3(outLuma), highW * 0.22f);
+        } else if (lookIndex == 5u) {
+            // 电影黑白: panchromatic silver-halide monochrome + high-contrast ink S-curve
+            float mono = clamp(dot(c, float3(0.299f, 0.587f, 0.114f)), 0.0f, 1.0f);
+            mono = pow(mono, 1.08f);
+            float monoCurve = mono * mono * (3.0f - 2.0f * mono);
+            mono = mix(mono, monoCurve, 0.58f);
+            c = float3(mono);
+        }
+        return clamp(c, 0.0f, 1.0f);
     }
 
     inline float rec709InverseOETFScalar(float encoded) {
@@ -150,10 +278,198 @@ public enum MobileGradingShaderSource {
         return max(c, float3(0.0f));
     }
 
+    inline float3 rgbToHSL(float3 rgb) {
+        float3 c = clamp(rgb, 0.0f, 1.0f);
+        float maxV = max(c.r, max(c.g, c.b));
+        float minV = min(c.r, min(c.g, c.b));
+        float delta = maxV - minV;
+        float l = 0.5f * (maxV + minV);
+        float h = 0.0f;
+        float s = 0.0f;
+        if (delta > 1e-6f) {
+            s = (l < 0.5f)
+                ? (delta / max(maxV + minV, 1e-6f))
+                : (delta / max(2.0f - maxV - minV, 1e-6f));
+            if (maxV == c.r) {
+                h = fmod((c.g - c.b) / delta, 6.0f);
+                if (h < 0.0f) { h += 6.0f; }
+            } else if (maxV == c.g) {
+                h = ((c.b - c.r) / delta) + 2.0f;
+            } else {
+                h = ((c.r - c.g) / delta) + 4.0f;
+            }
+            h *= 60.0f;
+            if (h < 0.0f) { h += 360.0f; }
+        }
+        return float3(h, clamp(s, 0.0f, 1.0f), clamp(l, 0.0f, 1.0f));
+    }
+
+    inline float3 hslToRGB(float3 hsl) {
+        float h = fmod(hsl.x, 360.0f);
+        if (h < 0.0f) { h += 360.0f; }
+        float s = clamp(hsl.y, 0.0f, 1.0f);
+        float l = clamp(hsl.z, 0.0f, 1.0f);
+        if (s <= 1e-6f) {
+            return float3(l);
+        }
+        float c = (1.0f - abs(2.0f * l - 1.0f)) * s;
+        float hp = h / 60.0f;
+        float x = c * (1.0f - abs(fmod(hp, 2.0f) - 1.0f));
+        float3 rgb1;
+        if (hp < 1.0f)      { rgb1 = float3(c, x, 0.0f); }
+        else if (hp < 2.0f) { rgb1 = float3(x, c, 0.0f); }
+        else if (hp < 3.0f) { rgb1 = float3(0.0f, c, x); }
+        else if (hp < 4.0f) { rgb1 = float3(0.0f, x, c); }
+        else if (hp < 5.0f) { rgb1 = float3(x, 0.0f, c); }
+        else                { rgb1 = float3(c, 0.0f, x); }
+        float m = l - 0.5f * c;
+        return clamp(rgb1 + float3(m), 0.0f, 1.0f);
+    }
+
+    inline float circularHueDelta(float h, float center) {
+        float d = fmod(h - center + 540.0f, 360.0f) - 180.0f;
+        return d;
+    }
+
+    inline float3 applyToneCurve(
+        float3 rgb,
+        texture2d<float, access::sample> curveTex,
+        float refineSat
+    ) {
+        constexpr sampler curveSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+        constexpr float scale = 255.0f / 256.0f;
+        constexpr float offset = 0.5f / 256.0f;
+        float3 c = clamp(rgb, 0.0f, 1.0f);
+
+        float rMaster = curveTex.sample(curveSampler, float2(c.r * scale + offset, 0.5f)).a;
+        float gMaster = curveTex.sample(curveSampler, float2(c.g * scale + offset, 0.5f)).a;
+        float bMaster = curveTex.sample(curveSampler, float2(c.b * scale + offset, 0.5f)).a;
+
+        float rOut = curveTex.sample(curveSampler, float2(clamp(rMaster, 0.0f, 1.0f) * scale + offset, 0.5f)).r;
+        float gOut = curveTex.sample(curveSampler, float2(clamp(gMaster, 0.0f, 1.0f) * scale + offset, 0.5f)).g;
+        float bOut = curveTex.sample(curveSampler, float2(clamp(bMaster, 0.0f, 1.0f) * scale + offset, 0.5f)).b;
+        float3 curved = clamp(float3(rOut, gOut, bOut), 0.0f, 1.0f);
+
+        float satComp = clamp(refineSat, 0.0f, 1.0f);
+        if (satComp > 1e-4f) {
+            constexpr float3 lumaW = float3(0.2126f, 0.7152f, 0.0722f);
+            float inLuma = dot(c, lumaW);
+            float outLuma = dot(curved, lumaW);
+            float3 inChroma = c - float3(inLuma);
+            float lumaRatio = clamp(outLuma / max(inLuma, 1e-3f), 0.5f, 1.5f);
+            float3 balanced = clamp(float3(outLuma) + inChroma * lumaRatio, 0.0f, 1.0f);
+            curved = mix(curved, balanced, satComp);
+        }
+        return curved;
+    }
+
+    inline float3 applyColorMixerHSL(float3 rgb, constant MobileGradingUniforms& u) {
+        constexpr float bandCenters[8] = { 0.0f, 30.0f, 60.0f, 120.0f, 180.0f, 240.0f, 275.0f, 315.0f };
+        constexpr float leftSpans[8]   = { 45.0f, 30.0f, 30.0f, 60.0f, 60.0f, 60.0f, 35.0f, 40.0f };
+        constexpr float rightSpans[8]  = { 30.0f, 30.0f, 60.0f, 60.0f, 60.0f, 35.0f, 40.0f, 45.0f };
+        constexpr float kPi = 3.14159265f;
+
+        float3 hsl = rgbToHSL(rgb);
+        float satMask = smoothstep(0.015f, 0.10f, hsl.y);
+        if (satMask <= 1e-5f) {
+            return rgb;
+        }
+
+        float dHue = 0.0f;
+        float dSat = 0.0f;
+        float dLum = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) {
+            float4 band = u.hslBands[i];
+            if (abs(band.x) <= 1e-5f && abs(band.y) <= 1e-5f && abs(band.z) <= 1e-5f) {
+                continue;
+            }
+            float delta = circularHueDelta(hsl.x, bandCenters[i]);
+            float span = (delta < 0.0f) ? leftSpans[i] : rightSpans[i];
+            float t = clamp(abs(delta) / span, 0.0f, 1.0f);
+            float w = 0.5f * (1.0f + cos(t * kPi));
+            dHue += w * band.x;
+            dSat += w * band.y;
+            dLum += w * band.z;
+        }
+
+        hsl.x += dHue * 30.0f * satMask;
+        float satShift = clamp(dSat, -1.0f, 1.0f) * satMask;
+        hsl.y = (satShift >= 0.0f)
+            ? (hsl.y + (1.0f - hsl.y) * satShift * 0.78f)
+            : (hsl.y * (1.0f + satShift));
+        float lumShift = clamp(dLum, -1.0f, 1.0f) * satMask;
+        hsl.z = clamp(hsl.z + lumShift * 0.28f * (1.0f - abs(2.0f * hsl.z - 1.0f) * 0.5f), 0.0f, 1.0f);
+        return hslToRGB(hsl);
+    }
+
+    inline float pointColorWeight(float3 hsl, float4 sampleHSLRange) {
+        float rangeNorm = clamp(sampleHSLRange.w, 0.0f, 1.0f);
+        float hRadius = mix(10.0f, 55.0f, rangeNorm);
+        float sRadius = mix(0.12f, 0.55f, rangeNorm);
+        float lRadius = mix(0.14f, 0.65f, rangeNorm);
+
+        float dh = abs(circularHueDelta(hsl.x, sampleHSLRange.x)) / hRadius;
+        float ds = abs(hsl.y - sampleHSLRange.y) / sRadius;
+        float dl = abs(hsl.z - sampleHSLRange.z) / lRadius;
+        float dist = sqrt(dh * dh + ds * ds * 0.65f + dl * dl * 0.45f);
+        float satGate = smoothstep(0.015f, 0.08f, hsl.y);
+        return (1.0f - smoothstep(0.25f, 1.15f, dist)) * satGate;
+    }
+
+    inline float3 applyPointColor(float3 rgb, constant MobileGradingUniforms& u) {
+        uint count = min(u.pointColorCount, 8u);
+        if (count == 0u) {
+            return rgb;
+        }
+        float3 hsl = rgbToHSL(rgb);
+        float totalH = 0.0f;
+        float totalS = 0.0f;
+        float totalL = 0.0f;
+        for (uint i = 0u; i < count; ++i) {
+            float4 shifts = u.pointColorShifts[i];
+            if (abs(shifts.x) <= 1e-5f && abs(shifts.y) <= 1e-5f && abs(shifts.z) <= 1e-5f) {
+                continue;
+            }
+            float w = pointColorWeight(hsl, u.pointColorSamples[i]);
+            totalH += shifts.x * w;
+            totalS += shifts.y * w;
+            totalL += shifts.z * w;
+        }
+        hsl.x += clamp(totalH, -1.5f, 1.5f) * 45.0f;
+        float sShift = clamp(totalS, -1.0f, 1.0f);
+        hsl.y = (sShift >= 0.0f)
+            ? (hsl.y + (1.0f - hsl.y) * sShift * 0.80f)
+            : (hsl.y * (1.0f + sShift));
+        float lShift = clamp(totalL, -1.0f, 1.0f);
+        hsl.z = clamp(hsl.z + lShift * 0.30f * (1.0f - abs(2.0f * hsl.z - 1.0f) * 0.45f), 0.0f, 1.0f);
+        return hslToRGB(hsl);
+    }
+
+    inline float3 visualizePointColorMask(float3 rgb, constant MobileGradingUniforms& u) {
+        uint count = min(u.pointColorCount, 8u);
+        if (count == 0u) {
+            return rgb;
+        }
+        float3 hsl = rgbToHSL(rgb);
+        float w = 0.0f;
+        if (u.selectedPointColorIndex >= 0 && uint(u.selectedPointColorIndex) < count) {
+            w = pointColorWeight(hsl, u.pointColorSamples[u.selectedPointColorIndex]);
+        } else {
+            for (uint i = 0u; i < count; ++i) {
+                w = max(w, pointColorWeight(hsl, u.pointColorSamples[i]));
+            }
+        }
+        constexpr float3 lumaW = float3(0.2126f, 0.7152f, 0.0722f);
+        float gray = dot(rgb, lumaW) * 0.72f;
+        return mix(float3(gray), rgb, clamp(w, 0.0f, 1.0f));
+    }
+
     kernel void mobile_video_grade_kernel(
         texture2d<float, access::read> lumaTex [[texture(0)]],
         texture2d<float, access::sample> chromaTex [[texture(1)]],
         texture2d<float, access::write> outTex [[texture(2)]],
+        texture3d<float, access::sample> lutTex [[texture(3)]],
+        texture2d<float, access::sample> toneCurveTex [[texture(4)]],
         constant MobileGradingUniforms& u [[buffer(0)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
@@ -226,18 +542,70 @@ public enum MobileGradingShaderSource {
                 float3 t = rgb * u.ycbcrParams1.y + float3(u.ycbcrParams1.z);
                 linearInput = canonLog2Decode(t);
                 isLog = true;
+            } else if ((u.flags & FLAG_INPUT_IS_APPLE_LOG) != 0u) {
+                linearInput = appleLogDecode(rgb);
+                isLog = true;
             } else {
                 linearInput = rec709InverseOETF(rgb);
             }
 
-            float3 linearOutput = max(u.gamutMatrix * linearInput, float3(0.0f));
-            if ((u.flags & FLAG_HAS_BASIC_GRADE) != 0u) {
-                linearOutput = applyBasicGrade(linearOutput, u);
+            float lookIntensity = clamp(u.lutIntensity, 0.0f, 1.0f);
+            bool hasCustomLUT = ((u.flags & FLAG_HAS_CUSTOM_LUT) != 0u) && (u.lutSize >= 2u);
+            bool hasBuiltInLook = ((u.flags & FLAG_HAS_BUILTIN_LOOK) != 0u) && (u.builtInLookIndex != 0u);
+            bool hasLook = (hasCustomLUT || hasBuiltInLook) && (lookIntensity > 1e-4f);
+
+            if (hasLook) {
+                // 1. Technical CST first (to Rec.709 display-referred [0, 1])
+                if (isLog) {
+                    float3 linearCST = max(u.gamutMatrix * linearInput, float3(0.0f));
+                    if ((u.flags & FLAG_SOFT_ROLLOFF) != 0u) {
+                        linearCST = softRollOff(linearCST);
+                    }
+                    rgb = rec709OETF(linearCST);
+                } else {
+                    rgb = clamp(rgb, 0.0f, 1.0f);
+                }
+
+                // 2. Style Look or Custom 3D .cube LUT (trilinear hardware sampling)
+                float3 baseColor = rgb;
+                float3 lookColor = baseColor;
+                if (hasCustomLUT) {
+                    float3 span = max(u.lutDomainMax.xyz - u.lutDomainMin.xyz, float3(1e-5f));
+                    float3 lutCoord = (baseColor - u.lutDomainMin.xyz) / span;
+                    lookColor = sampleLUT3DTrilinear(lutTex, u.lutSize, lutCoord);
+                } else if (hasBuiltInLook) {
+                    lookColor = applyBuiltInLook(baseColor, u.builtInLookIndex);
+                }
+                rgb = mix(baseColor, lookColor, lookIntensity);
+
+                // 3. Basic grading adjustments in linear light
+                if ((u.flags & FLAG_HAS_BASIC_GRADE) != 0u) {
+                    float3 postLinear = rec709InverseOETF(max(rgb, float3(0.0f)));
+                    postLinear = applyBasicGrade(postLinear, u);
+                    rgb = rec709OETF(postLinear);
+                }
+            } else {
+                float3 linearOutput = max(u.gamutMatrix * linearInput, float3(0.0f));
+                if ((u.flags & FLAG_HAS_BASIC_GRADE) != 0u) {
+                    linearOutput = applyBasicGrade(linearOutput, u);
+                }
+                if (isLog && ((u.flags & FLAG_SOFT_ROLLOFF) != 0u)) {
+                    linearOutput = softRollOff(linearOutput);
+                }
+                rgb = rec709OETF(linearOutput);
             }
-            if (isLog && ((u.flags & FLAG_SOFT_ROLLOFF) != 0u)) {
-                linearOutput = softRollOff(linearOutput);
+
+            if ((u.flags & FLAG_HAS_TONE_CURVE) != 0u) {
+                rgb = applyToneCurve(rgb, toneCurveTex, u.toneCurveRefineSat);
             }
-            rgb = rec709OETF(linearOutput);
+            if ((u.flags & FLAG_HAS_COLOR_MIXER) != 0u) {
+                rgb = applyColorMixerHSL(rgb, u);
+            }
+            if ((u.flags & FLAG_VISUALIZE_POINT_COLOR_RANGE) != 0u) {
+                rgb = visualizePointColorMask(rgb, u);
+            } else if ((u.flags & FLAG_HAS_POINT_COLOR) != 0u) {
+                rgb = applyPointColor(rgb, u);
+            }
         }
 
         if ((u.flags & FLAG_CLAMP_UNORM_OUTPUT) != 0u) {

@@ -687,6 +687,14 @@ public final class AVFoundationFrameDecoder: VideoFrameDecoder {
             .joined(separator: " ")
             .lowercased()
 
+        if transferLower.contains("applelog") ||
+            transferLower.contains("apple_log") ||
+            transferLower.contains("apple log") ||
+            allTextLower.contains("applelog") ||
+            allTextLower.contains("apple log") {
+            return .appleLogProbable
+        }
+
         if transferLower.contains("canonlog2") ||
             transferLower.contains("c-log2") ||
             allTextLower.contains("canonlog2") ||

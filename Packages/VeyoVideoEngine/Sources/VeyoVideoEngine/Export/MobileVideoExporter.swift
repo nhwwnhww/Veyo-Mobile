@@ -97,7 +97,9 @@ public final class MobileVideoExporter: @unchecked Sendable {
             sourceWidth: baseDims.width,
             sourceHeight: baseDims.height
         )
-        let fps = (nominalFPS > 0 && nominalFPS.isFinite) ? Double(nominalFPS) : 24.0
+        let sourceFPS = (nominalFPS > 0 && nominalFPS.isFinite) ? Double(nominalFPS) : 24.0
+        let targetFPS = preset.frameRate.targetFPS.map { min(sourceFPS, $0) } ?? sourceFPS
+        let minFrameIntervalSeconds = (targetFPS < sourceFPS - 0.5) ? (0.9 / max(targetFPS, 1.0)) : 0.0
 
         let reader: AVAssetReader
         do {
@@ -117,8 +119,8 @@ public final class MobileVideoExporter: @unchecked Sendable {
         }
         reader.add(videoOutput)
 
-        // Audio setup: compressed passthrough when AAC, otherwise decode & encode AAC for universal MP4.
-        let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+        // Audio setup: skip when muted; otherwise compressed passthrough for AAC or AAC encode.
+        let audioTracks = preset.includeAudio ? ((try? await asset.loadTracks(withMediaType: .audio)) ?? []) : []
         var audioOutput: AVAssetReaderTrackOutput?
         var audioInput: AVAssetWriterInput?
         var audioPassthrough = false
@@ -178,9 +180,10 @@ public final class MobileVideoExporter: @unchecked Sendable {
 
         let videoWriteSettings = Self.videoWriterSettings(
             codec: preset.codec,
+            quality: preset.quality,
             width: targetDims.width,
             height: targetDims.height,
-            fps: fps
+            fps: targetFPS
         )
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoWriteSettings)
         videoInput.expectsMediaDataInRealTime = false
@@ -225,7 +228,7 @@ public final class MobileVideoExporter: @unchecked Sendable {
         }
 
         let cancelFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
-        let estimatedFrames = max(1, Int((durationSec * fps).rounded()))
+        let estimatedFrames = max(1, Int((durationSec * targetFPS).rounded()))
         let startTime = CFAbsoluteTimeGetCurrent()
 
         let videoCtx = SendableVideoPumpContext(
@@ -248,6 +251,7 @@ public final class MobileVideoExporter: @unchecked Sendable {
                         grade: grade,
                         orientation: orientation,
                         durationSec: durationSec,
+                        minFrameIntervalSeconds: minFrameIntervalSeconds,
                         estimatedFrames: estimatedFrames,
                         startTime: startTime,
                         cancelFlag: cancelFlag,
@@ -328,6 +332,7 @@ public final class MobileVideoExporter: @unchecked Sendable {
     private final class PumpState: @unchecked Sendable {
         var frameCount = 0
         var isCompleted = false
+        var lastAppendedSeconds: Double?
     }
 
     private func pumpVideoFrames(
@@ -335,6 +340,7 @@ public final class MobileVideoExporter: @unchecked Sendable {
         grade: MobileGradeConfiguration,
         orientation: VideoDisplayOrientation,
         durationSec: Double,
+        minFrameIntervalSeconds: Double,
         estimatedFrames: Int,
         startTime: CFAbsoluteTime,
         cancelFlag: OSAllocatedUnfairLock<Bool>,
@@ -364,6 +370,14 @@ public final class MobileVideoExporter: @unchecked Sendable {
                         guard let inputPB = CMSampleBufferGetImageBuffer(sampleBuffer) else {
                             return .success(true)
                         }
+                        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                        let safePTS = pts >= .zero ? pts : .zero
+                        let ptsSec = safePTS.seconds.isFinite ? max(0, safePTS.seconds) : 0
+                        if minFrameIntervalSeconds > 0,
+                           let lastSec = state.lastAppendedSeconds,
+                           (ptsSec - lastSec) < minFrameIntervalSeconds {
+                            return .success(true)
+                        }
                         guard let pool = context.adaptor.pixelBufferPool else {
                             return .failure(MobileExportError.pixelBufferPoolUnavailable)
                         }
@@ -388,18 +402,16 @@ public final class MobileVideoExporter: @unchecked Sendable {
                             return .failure(error)
                         }
 
-                        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-                        let safePTS = pts >= .zero ? pts : .zero
                         guard context.adaptor.append(outputPB, withPresentationTime: safePTS) else {
                             return .failure(MobileExportError.writerFailed("写入编码帧失败。"))
                         }
 
+                        state.lastAppendedSeconds = ptsSec
                         state.frameCount += 1
                         if state.frameCount % Self.cacheFlushIntervalFrames == 0 {
                             CVMetalTextureCacheFlush(context.cache, 0)
                         }
 
-                        let ptsSec = pts.seconds.isFinite ? max(0, pts.seconds) : 0
                         let fraction = min(0.995, ptsSec / durationSec)
                         onProgress(ExportProgress(
                             fraction: fraction,
@@ -482,6 +494,7 @@ public final class MobileVideoExporter: @unchecked Sendable {
 
     private static func videoWriterSettings(
         codec: ExportVideoCodec,
+        quality: ExportVideoQuality,
         width: Int,
         height: Int,
         fps: Double
@@ -492,8 +505,7 @@ public final class MobileVideoExporter: @unchecked Sendable {
             AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
         ]
 
-        let rawBitRate = Int(Double(width * height) * max(24.0, fps) * 0.16)
-        let bitRate = max(12_000_000, min(80_000_000, rawBitRate))
+        let bitRate = quality.targetBitrate(width: width, height: height, fps: fps, codec: codec)
 
         switch codec {
         case .hevc8Bit:

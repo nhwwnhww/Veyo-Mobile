@@ -244,6 +244,36 @@ public enum ColorScience {
         }
     }
 
+    // MARK: - Apple Log (Apple Log Profile White Paper, Sept 2023)
+
+    public enum AppleLog {
+        public static let r0 = -0.05641088
+        public static let rt = 0.01
+        public static let c = 47.28711236
+        public static let beta = 0.00964052
+        public static let gamma = 0.08550479
+        public static let delta = 0.69336945
+        public static let pt = c * (rt - r0) * (rt - r0)
+
+        public static func decode(_ p: Double) -> Double {
+            if p >= pt {
+                return pow(2.0, (p - delta) / gamma) - beta
+            } else if p >= 0.0 {
+                return sqrt(p / c) + r0
+            }
+            return r0
+        }
+
+        public static func encode(_ linear: Double) -> Double {
+            if linear >= rt {
+                return gamma * log2(linear + beta) + delta
+            } else if linear >= r0 {
+                return c * (linear - r0) * (linear - r0)
+            }
+            return 0.0
+        }
+    }
+
     // MARK: - Highlight Roll-Off & Display Transfers
 
     public enum SoftHighlightRollOff {
@@ -297,6 +327,8 @@ public enum ColorScience {
         switch profile {
         case .canonLog3ToRec709, .canonLog2ToRec709:
             cinemaGamutPrimaries
+        case .appleLogToRec709:
+            rec2020Primaries
         case .off:
             rec709Primaries
         }
@@ -308,7 +340,7 @@ public enum ColorScience {
         quantization: YCbCrQuantization,
         grade: MobileGradeConfiguration
     ) -> SIMD3<Double> {
-        let bypassAll = grade.inputProfile == .off && grade.basic.isDefault
+        let bypassAll = grade.inputProfile == .off && grade.basic.isDefault && !grade.hasActiveLook
         if bypassAll {
             return rgbPrime
         }
@@ -335,12 +367,52 @@ public enum ColorScience {
             let matrix = gamutMatrix(from: cinemaGamutPrimaries, to: rec709Primaries)
             linear = clampNonNegative(matrix * raw)
 
+        case .appleLogToRec709:
+            let raw = SIMD3(
+                AppleLog.decode(rgbPrime.x),
+                AppleLog.decode(rgbPrime.y),
+                AppleLog.decode(rgbPrime.z)
+            )
+            let matrix = gamutMatrix(from: rec2020Primaries, to: rec709Primaries)
+            linear = clampNonNegative(matrix * raw)
+
         case .off:
             linear = SIMD3(
                 Rec709Transfer.inverseOETF(rgbPrime.x),
                 Rec709Transfer.inverseOETF(rgbPrime.y),
                 Rec709Transfer.inverseOETF(rgbPrime.z)
             )
+        }
+
+        if let builtInLook = VideoBuiltInLook.from(presetID: grade.lookPresetID), grade.hasActiveLook {
+            if grade.inputProfile.isLog && grade.toneMapping == .softRollOff {
+                linear = SIMD3(
+                    SoftHighlightRollOff.apply(linear.x),
+                    SoftHighlightRollOff.apply(linear.y),
+                    SoftHighlightRollOff.apply(linear.z)
+                )
+            }
+            var encoded = grade.inputProfile.isLog
+                ? SIMD3(Rec709Transfer.oetf(linear.x), Rec709Transfer.oetf(linear.y), Rec709Transfer.oetf(linear.z))
+                : SIMD3(min(max(rgbPrime.x, 0.0), 1.0), min(max(rgbPrime.y, 0.0), 1.0), min(max(rgbPrime.z, 0.0), 1.0))
+
+            let looked = applyBuiltInLook(encoded, look: builtInLook)
+            encoded = simd_mix(encoded, looked, SIMD3<Double>(repeating: min(max(grade.lutIntensity, 0.0), 1.0)))
+
+            if !grade.basic.isDefault {
+                var postLinear = SIMD3(
+                    Rec709Transfer.inverseOETF(encoded.x),
+                    Rec709Transfer.inverseOETF(encoded.y),
+                    Rec709Transfer.inverseOETF(encoded.z)
+                )
+                postLinear = applyBasicGrade(postLinear, basic: grade.basic)
+                return SIMD3(
+                    Rec709Transfer.oetf(postLinear.x),
+                    Rec709Transfer.oetf(postLinear.y),
+                    Rec709Transfer.oetf(postLinear.z)
+                )
+            }
+            return encoded
         }
 
         if !grade.basic.isDefault {
@@ -360,6 +432,74 @@ public enum ColorScience {
             Rec709Transfer.oetf(linear.y),
             Rec709Transfer.oetf(linear.z)
         )
+    }
+
+    public static func applyBuiltInLook(_ input: SIMD3<Double>, look: VideoBuiltInLook) -> SIMD3<Double> {
+        let lumaW = SIMD3<Double>(0.2126, 0.7152, 0.0722)
+        var c = SIMD3(min(max(input.x, 0.0), 1.0), min(max(input.y, 0.0), 1.0), min(max(input.z, 0.0), 1.0))
+        let luma = simd_dot(c, lumaW)
+        let blackAnchor = smoothstep(edge0: 0.0, edge1: 0.08, x: luma)
+        let shadowW = blackAnchor * (1.0 - smoothstep(edge0: 0.05, edge1: 0.44, x: luma))
+        let highW = smoothstep(edge0: 0.44, edge1: 1.0, x: luma)
+
+        func sCurve(_ v: SIMD3<Double>, strength: Double) -> SIMD3<Double> {
+            let s = v * v * (SIMD3<Double>(repeating: 3.0) - 2.0 * v)
+            return simd_mix(v, s, SIMD3<Double>(repeating: strength))
+        }
+
+        switch look {
+        case .kodak2383:
+            c = SIMD3(pow(c.x, 1.04), pow(c.y, 1.04), pow(c.z, 1.04))
+            c = sCurve(c, strength: 0.36)
+            let warmHi = simd_mix(SIMD3<Double>(repeating: 1.0), SIMD3(1.05, 1.01, 0.92), SIMD3<Double>(repeating: highW))
+            let coolSh = simd_mix(SIMD3<Double>(repeating: 1.0), SIMD3(0.94, 0.98, 1.05), SIMD3<Double>(repeating: shadowW))
+            c *= warmHi * coolSh
+            let outLuma = simd_dot(c, lumaW)
+            let sat = 1.08 - 0.16 * highW
+            c = simd_mix(SIMD3<Double>(repeating: outLuma), c, SIMD3<Double>(repeating: sat))
+
+        case .cinemaTealOrange:
+            c = sCurve(c, strength: 0.30)
+            let tealSh = simd_mix(SIMD3<Double>(repeating: 1.0), SIMD3(0.86, 1.03, 1.12), SIMD3<Double>(repeating: shadowW))
+            let orangeHi = simd_mix(SIMD3<Double>(repeating: 1.0), SIMD3(1.10, 1.00, 0.86), SIMD3<Double>(repeating: highW))
+            c *= tealSh * orangeHi
+            let outLuma = simd_dot(c, lumaW)
+            c = simd_mix(SIMD3<Double>(repeating: outLuma), c, SIMD3<Double>(repeating: 1.08))
+
+        case .cleanDaily:
+            c = sCurve(c, strength: 0.16)
+            let liftedMid = SIMD3(pow(c.x, 0.92), pow(c.y, 0.92), pow(c.z, 0.92))
+            c = simd_mix(c, liftedMid, SIMD3<Double>(repeating: blackAnchor * (1.0 - highW * 0.5)))
+            let freshHi = simd_mix(SIMD3<Double>(repeating: 1.0), SIMD3(0.99, 1.01, 1.03), SIMD3<Double>(repeating: highW))
+            c *= freshHi
+            let outLuma = simd_dot(c, lumaW)
+            c = simd_mix(SIMD3<Double>(repeating: outLuma), c, SIMD3<Double>(repeating: 1.06))
+
+        case .stageNight:
+            c = SIMD3(pow(c.x, 1.06), pow(c.y, 1.06), pow(c.z, 1.06))
+            func compressStage(_ x: Double) -> Double {
+                guard x > 0.65 else { return x }
+                return 0.65 + 0.35 * tanh((x - 0.65) / 0.35)
+            }
+            c = SIMD3(compressStage(c.x), compressStage(c.y), compressStage(c.z))
+            let midLuma = simd_dot(c, lumaW)
+            c = simd_mix(c, SIMD3<Double>(repeating: midLuma), SIMD3<Double>(repeating: highW * 0.35))
+            let midW = blackAnchor * (1.0 - highW)
+            let poise = simd_mix(SIMD3<Double>(repeating: 1.0), SIMD3(1.02, 1.00, 0.96), SIMD3<Double>(repeating: midW * 0.5))
+            c *= poise
+
+        case .cinemaBW:
+            let silverWeights = SIMD3<Double>(0.30, 0.56, 0.14)
+            var mono = min(max(simd_dot(c, silverWeights), 0.0), 1.0)
+            mono = pow(mono, 1.05)
+            let monoCurve = mono * mono * (3.0 - 2.0 * mono)
+            mono = mono + (monoCurve - mono) * 0.42
+            let split = simd_mix(SIMD3<Double>(repeating: 1.0), SIMD3(0.98, 0.99, 1.03), SIMD3<Double>(repeating: shadowW * 0.35))
+                * simd_mix(SIMD3<Double>(repeating: 1.0), SIMD3(1.02, 1.01, 0.98), SIMD3<Double>(repeating: highW * 0.35))
+            c = SIMD3<Double>(repeating: mono) * split
+        }
+
+        return SIMD3(min(max(c.x, 0.0), 1.0), min(max(c.y, 0.0), 1.0), min(max(c.z, 0.0), 1.0))
     }
 
     public static func applyBasicGrade(_ input: SIMD3<Double>, basic: BasicGradeSettings) -> SIMD3<Double> {

@@ -50,6 +50,33 @@ private struct SendableMaskSetBox: @unchecked Sendable {
     let overlay: CIImage?
 }
 
+private struct PhotoRenderRequest: @unchecked Sendable {
+    let generation: Int
+    let clipID: UUID?
+    let proxy: PhotoProxyPayload
+    let grade: PhotoGradeSettings
+    let showOriginal: Bool
+    let applyCrop: Bool
+    let maskImages: [PhotoMaskKind: CIImage]
+    let overlayMaskLayerID: UUID?
+    let visualizeRangeSwatchID: UUID?
+    let refineSmartBrushEdges: Bool
+}
+
+public enum BatchExportDestination: Sendable, Equatable {
+    case photoLibrary
+    case shareSheet
+}
+
+public struct BatchExportSummary: Identifiable, Equatable, Sendable {
+    public let id = UUID()
+    public let destination: BatchExportDestination
+    public let succeededCount: Int
+    public let failedCount: Int
+    public let cancelled: Bool
+    public let errorNotes: [String]
+}
+
 /// Central `@MainActor` coordinator for Mandatory-Named Zero-Copy Projects, Media Bin & Develop.
 @MainActor
 @Observable
@@ -67,9 +94,11 @@ public final class DarkroomViewModel {
     public var activeTab: WorkspaceTab = .mediaBin
     public var mediaItems: [MediaBinItem] = []
     public var thumbnails: [UUID: UIImage] = [:]
+    public var developPreviewCache: [UUID: UIImage] = [:]
     public var filterState: MediaBinFilterState = .init()
     public var selectedClipID: UUID?
     public var isScanningFolder: Bool = false
+    public var isTransitioningVideoFrame: Bool = false
 
     // Offline & Relink state
     public var activeClipAvailability: MediaAvailability = .available
@@ -84,23 +113,57 @@ public final class DarkroomViewModel {
 
     public var grade: MobileGradeConfiguration = .default
     public var selectedParameter: GradeParameter = .exposure
+    public var selectedVideoGradeSubTab: PhotoGradeSubTab = .basic
+    public var selectedVideoCurveChannel: ToneCurveChannel = .rgb
+    public var selectedVideoHSLBand: HSLColorBand = .red
+    public var selectedVideoPointColorID: UUID?
+    public var isSamplingVideoPointColor: Bool = false
+    public var isVisualizingVideoPointColorRange: Bool = false
+    public var videoSamplingPreviewImage: UIImage?
+    public var videoSamplingContentAspect: CGFloat = 16.0 / 9.0
     public var isBeforeAfterHeld: Bool = false
+    public var importedVideoLUTs: [ImportedVideoLUT] = []
 
     // Photo Develop state
     public var photoGrade: PhotoGradeSettings = .default
     public var selectedPhotoParameter: PhotoGradeParameter = .exposure
+    public var selectedGradeSubTab: PhotoGradeSubTab = .basic
+    public var selectedCurveChannel: ToneCurveChannel = .rgb
+    public var selectedHSLBand: HSLColorBand = .red
+    public var selectedPointColorID: UUID?
+    public var isSamplingPointColor: Bool = false
+    public var isVisualizingPointColorRange: Bool = false
+    public var activePhotoHistogram: [Float] = []
     public var isCroppingPhoto: Bool = false
     public var isEditingPhotoMasks: Bool = false
+    public var selectedMaskSubTab: PhotoGradeSubTab = .basic
     public var selectedMaskID: UUID?
+    public var selectedMaskPointColorID: UUID?
     public var isMaskOverlayVisible: Bool = false
     public var isGeneratingMask: Bool = false
+    public var isPaintingMask: Bool = false
+    public var brushMode: MaskBrushMode = .add
+    public var brushStyle: MaskBrushStyle = .precision
+    public var brushRadius: Double = 0.045
+    public var brushFeather: Double = 0.45
+    public var brushTolerance: Double = 0.35
     public var activePhotoProxy: PhotoProxyPayload?
+    public var activePhotoProxyClipID: UUID?
     public var activePhotoPreviewImage: UIImage?
     public var activePhotoSpecText: String?
 
+    // Photo Presets state
+    public var userPresets: [PhotoPreset] = []
+    public var builtInPresets: [PhotoPreset] { PhotoPreset.builtInPresets }
+    public var presetThumbnails: [String: UIImage] = [:]
+    public var presetThumbnailsClipID: UUID?
+    public var cachedAutoEnhanceRecipe: PhotoPresetRecipe?
+    public var isComputingAutoEnhance: Bool = false
+
     public var isFullscreenPreviewPresented: Bool = false
     public var isDevelopDrawerExpanded: Bool = true
-    private var isNavigatingMedia: Bool = false
+    private var neighborPreloadTask: Task<Void, Never>?
+    private var activeDevelopLoadTask: Task<Void, Never>?
 
     public var isPlaying: Bool = false
     public var durationSeconds: Double = 0
@@ -111,6 +174,7 @@ public final class DarkroomViewModel {
     public var importErrorMessage: String?
 
     public var isShowingExportSheet: Bool = false
+    public var exportConfig: ExportConfiguration = ExportConfiguration.loadSaved()
     public var exportPreset: ExportPreset = .default
     public var isExporting: Bool = false
     public var exportProgress: ExportProgress?
@@ -120,11 +184,23 @@ public final class DarkroomViewModel {
 
     // Photo Export state
     public var isShowingPhotoExportSheet: Bool = false
-    public var photoExportFormat: PhotoExportFormat = .jpeg
+    public var photoExportFormat: PhotoExportFormat = .heic
     public var exportedPhotoURL: URL?
     public var exportedPhotoDimensions: String?
     public var exportedPhotoSizeBytes: Int64 = 0
     public var photoExportUsedPreviewFallback: Bool = false
+
+    // Batch Export state (Export tab)
+    public var isBatchExporting: Bool = false
+    public var batchExportCurrentIndex: Int = 0
+    public var batchExportTotalCount: Int = 0
+    public var batchExportCurrentFilename: String = ""
+    public var batchExportCurrentItemFraction: Double = 0
+    public var batchExportSummary: BatchExportSummary?
+    public var batchExportedFileURLs: [URL] = []
+    public var isShowingBatchShareSheet: Bool = false
+    private var batchExportTask: Task<Void, Never>?
+    private var batchExportTempDirectory: URL?
 
     private var activeDecoder: (any VideoFrameDecoder)?
     private var activePhotoAsset: AVAsset?
@@ -139,6 +215,14 @@ public final class DarkroomViewModel {
     private var activePhotoFileExtension: String = ""
     @ObservationIgnored private var activeMaskImages: [PhotoMaskKind: CIImage] = [:]
     @ObservationIgnored private var maskOverlayHideTask: Task<Void, Never>?
+    @ObservationIgnored private var persistDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingPhotoRenderRequest: PhotoRenderRequest?
+    @ObservationIgnored private var isPhotoRenderLoopRunning: Bool = false
+    @ObservationIgnored private var isActivelyBrushingStroke: Bool = false
+    @ObservationIgnored private let photoRenderQueue = DispatchQueue(label: "com.veyo.mobile.photoRender", qos: .userInteractive)
+    private var activePresetBaseRecipe: PhotoPresetRecipe?
+    private var presetThumbTask: Task<Void, Never>?
+    private var presetThumbnailSignature: String?
     private var photoRenderGeneration: Int = 0
     private var savedResumeTimeByClipID: [UUID: Double] = [:]
     private var displayLink: CADisplayLink?
@@ -156,6 +240,12 @@ public final class DarkroomViewModel {
             self.engineStartupError = error.localizedDescription
         }
         self.photoEngine = PhotoEngine(device: createdRenderer?.device)
+        let savedExport = ExportConfiguration.loadSaved()
+        self.exportConfig = savedExport
+        self.photoExportFormat = savedExport.photoFormat
+        self.exportPreset = savedExport.videoExportPreset
+        self.userPresets = PhotoPresetStore.loadUserPresets()
+        self.importedVideoLUTs = VideoLUTStore.loadImportedLUTs()
         refreshProjectsList()
     }
 
@@ -184,6 +274,72 @@ public final class DarkroomViewModel {
         return filteredAndSortedItems.firstIndex(where: { $0.id == selectedClipID })
     }
 
+    public var previousMediaItem: MediaBinItem? {
+        let items = filteredAndSortedItems
+        guard let idx = currentMediaIndexInBin, idx > 0 else { return nil }
+        return items[idx - 1]
+    }
+
+    public var nextMediaItem: MediaBinItem? {
+        let items = filteredAndSortedItems
+        guard let idx = currentMediaIndexInBin, idx + 1 < items.count else { return nil }
+        return items[idx + 1]
+    }
+
+    public var hasPreviousMediaItem: Bool { previousMediaItem != nil }
+    public var hasNextMediaItem: Bool { nextMediaItem != nil }
+
+    public func developPreviewImage(for itemID: UUID) -> UIImage? {
+        if itemID == selectedClipID, activeAssetType == .photo, let active = activePhotoPreviewImage {
+            return active
+        }
+        return developPreviewCache[itemID] ?? thumbnails[itemID]
+    }
+
+    public func effectivePhotoGrade(for id: UUID) -> PhotoGradeSettings {
+        if id == selectedClipID && activeAssetType == .photo {
+            return photoGrade
+        }
+        return photoGradesByClipID[id] ?? .default
+    }
+
+    public func effectiveVideoGrade(for id: UUID) -> MobileGradeConfiguration {
+        if id == selectedClipID && activeAssetType == .video {
+            return grade
+        }
+        return gradesByClipID[id] ?? .default
+    }
+
+    public func isItemEdited(_ item: MediaBinItem) -> Bool {
+        item.isEdited(
+            photoGrade: item.assetType == .photo ? effectivePhotoGrade(for: item.id) : nil,
+            videoGrade: item.assetType == .video ? effectiveVideoGrade(for: item.id) : nil
+        )
+    }
+
+    public var editedItemCount: Int {
+        mediaItems.reduce(into: 0) { count, item in
+            if isItemEdited(item) { count += 1 }
+        }
+    }
+
+    public func exportFilteredItems(editFilter: ExportEditFilter) -> [MediaBinItem] {
+        let base = filteredAndSortedItems
+        switch editFilter {
+        case .all:
+            return base
+        case .edited:
+            return base.filter { isItemEdited($0) }
+        }
+    }
+
+    public var batchExportOverallProgress: Double {
+        guard batchExportTotalCount > 0 else { return 0 }
+        let completedBase = Double(max(0, batchExportCurrentIndex - 1))
+        let frac = (completedBase + min(max(batchExportCurrentItemFraction, 0), 1)) / Double(batchExportTotalCount)
+        return min(max(frac, 0), 1)
+    }
+
     public var currentMediaPositionText: String? {
         let items = filteredAndSortedItems
         guard !items.isEmpty, let index = currentMediaIndexInBin else { return nil }
@@ -202,6 +358,11 @@ public final class DarkroomViewModel {
     public var selectedMaskLayer: PhotoMaskLayer? {
         guard let selectedMaskID else { return nil }
         return photoGrade.masks.first(where: { $0.id == selectedMaskID })
+    }
+
+    public var selectedPointColorSwatch: PhotoPointColorSwatch? {
+        guard let selectedPointColorID else { return nil }
+        return photoGrade.pointColor.swatches.first(where: { $0.id == selectedPointColorID })
     }
 
     // MARK: - Project Management
@@ -343,7 +504,10 @@ public final class DarkroomViewModel {
             exitFullscreenPreview()
         }
         if saveFirst {
-            persistActiveProject()
+            flushPendingPersist()
+        } else {
+            persistDebounceTask?.cancel()
+            persistDebounceTask = nil
         }
 
         stopPlaybackLoop()
@@ -351,8 +515,20 @@ public final class DarkroomViewModel {
         reachabilityPollingTask = nil
         probeTask?.cancel()
         probeTask = nil
+        neighborPreloadTask?.cancel()
+        neighborPreloadTask = nil
+        activeDevelopLoadTask?.cancel()
+        activeDevelopLoadTask = nil
+        presetThumbTask?.cancel()
+        presetThumbTask = nil
         exportTask?.cancel()
         exportTask = nil
+        batchExportTask?.cancel()
+        batchExportTask = nil
+        isBatchExporting = false
+        batchExportSummary = nil
+        isShowingBatchShareSheet = false
+        cleanupBatchExportTempFiles()
 
         activeDecoder?.close()
         activeDecoder = nil
@@ -370,6 +546,14 @@ public final class DarkroomViewModel {
 
         mediaItems.removeAll()
         thumbnails.removeAll()
+        developPreviewCache.removeAll()
+        presetThumbnails.removeAll()
+        presetThumbnailsClipID = nil
+        cachedAutoEnhanceRecipe = nil
+        activePresetBaseRecipe = nil
+        presetThumbnailSignature = nil
+        isComputingAutoEnhance = false
+        isTransitioningVideoFrame = false
         gradesByClipID.removeAll()
         photoGradesByClipID.removeAll()
         photoSpecByClipID.removeAll()
@@ -386,8 +570,14 @@ public final class DarkroomViewModel {
         activeClipAvailability = .available
         activeOfflineReason = nil
         grade = .default
+        selectedVideoPointColorID = nil
+        isSamplingVideoPointColor = false
+        isVisualizingVideoPointColorRange = false
+        videoSamplingPreviewImage = nil
+        renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
         photoGrade = .default
         activePhotoProxy = nil
+        activePhotoProxyClipID = nil
         activePhotoPreviewImage = nil
         activePhotoSpecText = nil
         activePhotoSourceData = nil
@@ -395,8 +585,22 @@ public final class DarkroomViewModel {
         isCroppingPhoto = false
         isEditingPhotoMasks = false
         selectedMaskID = nil
+        selectedMaskPointColorID = nil
         isMaskOverlayVisible = false
         isGeneratingMask = false
+        isPaintingMask = false
+        isActivelyBrushingStroke = false
+        isSamplingPointColor = false
+        isVisualizingPointColorRange = false
+        selectedPointColorID = nil
+        selectedMaskPointColorID = nil
+        isSamplingVideoPointColor = false
+        isVisualizingVideoPointColorRange = false
+        videoSamplingPreviewImage = nil
+        selectedVideoPointColorID = nil
+        renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
+        activePhotoHistogram = []
+        pendingPhotoRenderRequest = nil
         maskOverlayHideTask?.cancel()
         maskOverlayHideTask = nil
         activeMaskImages.removeAll()
@@ -412,7 +616,31 @@ public final class DarkroomViewModel {
     }
 
     public func persistActiveProject() {
-        guard var project = activeProject else { return }
+        persistDebounceTask?.cancel()
+        persistDebounceTask = nil
+        guard let project = buildUpdatedProjectSnapshot() else { return }
+        ProjectStore.saveProject(project)
+    }
+
+    public func schedulePersistActiveProject(delayMilliseconds: Int = 300) {
+        persistDebounceTask?.cancel()
+        persistDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMilliseconds))
+            guard let self, !Task.isCancelled else { return }
+            guard let project = self.buildUpdatedProjectSnapshot() else { return }
+            ProjectStore.saveProjectAsync(project)
+        }
+    }
+
+    public func flushPendingPersist() {
+        persistDebounceTask?.cancel()
+        persistDebounceTask = nil
+        guard let project = buildUpdatedProjectSnapshot() else { return }
+        ProjectStore.saveProject(project)
+    }
+
+    private func buildUpdatedProjectSnapshot() -> VeyoProject? {
+        guard var project = activeProject else { return nil }
 
         var entries: [ProjectMediaEntry] = []
         entries.reserveCapacity(mediaItems.count)
@@ -467,21 +695,42 @@ public final class DarkroomViewModel {
         }
         project.updatedAt = Date()
         activeProject = project
-        ProjectStore.saveProject(project)
+        return project
     }
 
     public func switchTab(to tab: WorkspaceTab) {
         guard activeTab != tab else { return }
-        if tab == .mediaBin {
+        if tab != .develop {
             if isFullscreenPreviewPresented {
                 exitFullscreenPreview()
             }
             if isPlaying {
                 pause()
             }
+            if isPaintingMask {
+                isPaintingMask = false
+                isActivelyBrushingStroke = false
+                isMaskOverlayVisible = false
+            }
+            if isSamplingVideoPointColor || isVisualizingVideoPointColorRange {
+                isSamplingVideoPointColor = false
+                isVisualizingVideoPointColorRange = false
+                videoSamplingPreviewImage = nil
+                renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
+            }
+            neighborPreloadTask?.cancel()
+            neighborPreloadTask = nil
+            activeDevelopLoadTask?.cancel()
+            activeDevelopLoadTask = nil
+            presetThumbTask?.cancel()
+            presetThumbTask = nil
+            developPreviewCache.removeAll()
+            isTransitioningVideoFrame = false
+            flushPendingPersist()
         }
         activeTab = tab
         if tab == .develop {
+            preloadAdjacentDevelopPreviews()
             Task {
                 await checkMediaAvailability(attemptAutoReconnect: true)
             }
@@ -489,7 +738,7 @@ public final class DarkroomViewModel {
     }
 
     public func navigateRelative(offset: Int) {
-        guard !isNavigatingMedia, offset != 0 else { return }
+        guard offset != 0 else { return }
         let items = filteredAndSortedItems
         guard let currentIndex = currentMediaIndexInBin else { return }
         let targetIndex = currentIndex + offset
@@ -497,10 +746,10 @@ public final class DarkroomViewModel {
 
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         let targetItem = items[targetIndex]
-        isNavigatingMedia = true
-        Task {
-            defer { isNavigatingMedia = false }
-            await selectAndDevelop(item: targetItem)
+        activeDevelopLoadTask?.cancel()
+        prepareImmediateDevelopSwitch(to: targetItem)
+        activeDevelopLoadTask = Task { [weak self] in
+            await self?.finishLoadingDevelopItem(targetItem, suppressLoadingOverlay: true)
         }
     }
 
@@ -524,6 +773,27 @@ public final class DarkroomViewModel {
             if activeAssetType == .photo {
                 refreshPhotoPreview()
             }
+        }
+        if isPaintingMask {
+            isPaintingMask = false
+            isActivelyBrushingStroke = false
+        }
+        if isSamplingPointColor {
+            isSamplingPointColor = false
+        }
+        if isVisualizingPointColorRange {
+            isVisualizingPointColorRange = false
+            if activeAssetType == .photo {
+                refreshPhotoPreview()
+            }
+        }
+        if isSamplingVideoPointColor {
+            isSamplingVideoPointColor = false
+            videoSamplingPreviewImage = nil
+        }
+        if isVisualizingVideoPointColorRange {
+            isVisualizingVideoPointColorRange = false
+            renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
         }
         isFullscreenPreviewPresented = true
         OrientationManager.shared.setAllowLandscape(true)
@@ -761,17 +1031,37 @@ public final class DarkroomViewModel {
         activeClipAvailability = .available
         activeOfflineReason = nil
         grade = .default
+        selectedVideoPointColorID = nil
+        isSamplingVideoPointColor = false
+        isVisualizingVideoPointColorRange = false
+        videoSamplingPreviewImage = nil
+        renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
         photoGrade = .default
         activePhotoProxy = nil
+        activePhotoProxyClipID = nil
         activePhotoPreviewImage = nil
         activePhotoSpecText = nil
         activePhotoSourceData = nil
         activePhotoFileExtension = ""
         isCroppingPhoto = false
         isEditingPhotoMasks = false
+        isPaintingMask = false
+        isActivelyBrushingStroke = false
         selectedMaskID = nil
+        selectedMaskPointColorID = nil
         isMaskOverlayVisible = false
         isGeneratingMask = false
+        isSamplingPointColor = false
+        isVisualizingPointColorRange = false
+        selectedPointColorID = nil
+        selectedMaskPointColorID = nil
+        isSamplingVideoPointColor = false
+        isVisualizingVideoPointColorRange = false
+        videoSamplingPreviewImage = nil
+        selectedVideoPointColorID = nil
+        renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
+        activePhotoHistogram = []
+        pendingPhotoRenderRequest = nil
         maskOverlayHideTask?.cancel()
         maskOverlayHideTask = nil
         activeMaskImages.removeAll()
@@ -1007,6 +1297,12 @@ public final class DarkroomViewModel {
     }
 
     public func selectAndDevelop(item: MediaBinItem) async {
+        activeDevelopLoadTask?.cancel()
+        prepareImmediateDevelopSwitch(to: item)
+        await finishLoadingDevelopItem(item, suppressLoadingOverlay: false)
+    }
+
+    private func prepareImmediateDevelopSwitch(to item: MediaBinItem) {
         if let currentID = selectedClipID {
             if activeAssetType == .photo {
                 photoGradesByClipID[currentID] = photoGrade
@@ -1016,25 +1312,77 @@ public final class DarkroomViewModel {
                     savedResumeTimeByClipID[currentID] = currentTimeSeconds
                 }
             }
-            persistActiveProject()
+            flushPendingPersist()
         }
         selectedClipID = item.id
         activeAssetType = item.assetType
+        if isBeforeAfterHeld {
+            isBeforeAfterHeld = false
+            renderer?.updateBypassGrading(false)
+        }
         isCroppingPhoto = false
         isEditingPhotoMasks = false
+        isPaintingMask = false
+        isActivelyBrushingStroke = false
         isMaskOverlayVisible = false
+        isSamplingPointColor = false
+        isVisualizingPointColorRange = false
+        selectedPointColorID = nil
+        selectedMaskPointColorID = nil
+        isSamplingVideoPointColor = false
+        isVisualizingVideoPointColorRange = false
+        videoSamplingPreviewImage = nil
+        selectedVideoPointColorID = nil
+        renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
+        activePhotoHistogram = []
+        pendingPhotoRenderRequest = nil
         maskOverlayHideTask?.cancel()
         maskOverlayHideTask = nil
+        presetThumbTask?.cancel()
+        presetThumbTask = nil
+        presetThumbnails.removeAll()
+        presetThumbnailsClipID = nil
+        cachedAutoEnhanceRecipe = nil
+        activePresetBaseRecipe = nil
+        presetThumbnailSignature = nil
+        isComputingAutoEnhance = false
         activeTab = .develop
 
+        if item.assetType == .photo {
+            isTransitioningVideoFrame = false
+            activePhotoProxy = nil
+            activePhotoProxyClipID = nil
+            activePhotoPreviewImage = developPreviewCache[item.id] ?? thumbnails[item.id]
+            activePhotoSpecText = photoSpecByClipID[item.id] ?? item.photoFormatBadge
+            activeClipAvailability = item.availability
+        } else {
+            isTransitioningVideoFrame = true
+            stopPlaybackLoop()
+            activePhotoProxy = nil
+            activePhotoProxyClipID = nil
+            activePhotoPreviewImage = nil
+            activePhotoSourceData = nil
+            activePhotoSpecText = nil
+            metadata = item.metadata
+            activeClipAvailability = item.availability
+        }
+
+        preloadAdjacentDevelopPreviews()
+    }
+
+    private func finishLoadingDevelopItem(_ item: MediaBinItem, suppressLoadingOverlay: Bool) async {
         await checkMediaAvailability(attemptAutoReconnect: true)
+        guard selectedClipID == item.id, !Task.isCancelled else { return }
+
         let latestItem = mediaItems.first(where: { $0.id == item.id }) ?? item
         if latestItem.availability == .missing {
+            isTransitioningVideoFrame = false
             stopPlaybackLoop()
             activeDecoder?.close()
             activeDecoder = nil
             activePhotoAsset = nil
             activePhotoProxy = nil
+            activePhotoProxyClipID = nil
             activePhotoPreviewImage = nil
             activePhotoSourceData = nil
             activePhotoSpecText = photoSpecByClipID[latestItem.id] ?? latestItem.photoFormatBadge
@@ -1054,11 +1402,12 @@ public final class DarkroomViewModel {
         }
 
         if latestItem.assetType == .photo {
-            await openPhotoItem(latestItem)
+            await openPhotoItem(latestItem, suppressLoadingOverlay: suppressLoadingOverlay)
             return
         }
 
         activePhotoProxy = nil
+        activePhotoProxyClipID = nil
         activePhotoPreviewImage = nil
         activePhotoSourceData = nil
         activePhotoSpecText = nil
@@ -1067,7 +1416,8 @@ public final class DarkroomViewModel {
             await openPhotoLibraryAsset(
                 localIdentifier: localIdentifier,
                 item: latestItem,
-                resumeAtSeconds: savedResumeTimeByClipID[latestItem.id]
+                resumeAtSeconds: savedResumeTimeByClipID[latestItem.id],
+                suppressLoadingOverlay: suppressLoadingOverlay
             )
         } else {
             await openImportedMedia(
@@ -1075,16 +1425,106 @@ public final class DarkroomViewModel {
                 companionResource: nil,
                 clipID: latestItem.id,
                 isCompanionProxyForCurrentCRM: false,
-                resumeAtSeconds: savedResumeTimeByClipID[latestItem.id]
+                resumeAtSeconds: savedResumeTimeByClipID[latestItem.id],
+                suppressLoadingOverlay: suppressLoadingOverlay
             )
         }
+    }
+
+    private func trimDevelopPreviewCache() {
+        let allowed = Set([previousMediaItem?.id, selectedClipID, nextMediaItem?.id].compactMap { $0 })
+        guard !allowed.isEmpty else {
+            developPreviewCache.removeAll()
+            return
+        }
+        for key in Array(developPreviewCache.keys) where !allowed.contains(key) {
+            developPreviewCache.removeValue(forKey: key)
+        }
+    }
+
+    private func storeDevelopPreview(_ image: UIImage, for clipID: UUID) {
+        developPreviewCache[clipID] = image
+        trimDevelopPreviewCache()
+    }
+
+    public func preloadAdjacentDevelopPreviews() {
+        trimDevelopPreviewCache()
+        neighborPreloadTask?.cancel()
+        guard activeTab == .develop, let activeID = selectedClipID else { return }
+
+        let targets = [nextMediaItem, previousMediaItem].compactMap { $0 }
+        guard !targets.isEmpty else { return }
+
+        let engine = photoEngine
+        neighborPreloadTask = Task(priority: .utility) { [weak self] in
+            for target in targets {
+                guard let self,
+                      !Task.isCancelled,
+                      self.selectedClipID == activeID,
+                      self.activeTab == .develop else { return }
+                if self.developPreviewCache[target.id] != nil { continue }
+                guard target.availability == .available else { continue }
+
+                var loadedImage: UIImage?
+                if let localID = target.photoLocalIdentifier {
+                    loadedImage = await self.fetchPhotoPreviewImage(localIdentifier: localID, maxPixelSize: 1280)
+                } else if target.assetType == .photo {
+                    if self.isURLReachable(target.url, scopeID: target.scopeRootID) {
+                        let fileURL = target.url
+                        let box = await Task.detached(priority: .background) {
+                            SendableCGImageBox(image: engine.generateThumbnail(from: fileURL, maxPixelSize: 1280))
+                        }.value
+                        if let cg = box.image {
+                            loadedImage = UIImage(cgImage: cg)
+                        }
+                    }
+                } else {
+                    if self.isURLReachable(target.url, scopeID: target.scopeRootID) {
+                        let fileURL = target.url
+                        let box = await Task.detached(priority: .background) {
+                            SendableCGImageBox(image: await MediaBinScanner.generateThumbnail(for: fileURL, maxPixelSize: 1280))
+                        }.value
+                        if let cg = box.image {
+                            loadedImage = UIImage(cgImage: cg)
+                        }
+                    }
+                }
+
+                guard !Task.isCancelled,
+                      self.selectedClipID == activeID,
+                      self.activeTab == .develop,
+                      let loadedImage else { continue }
+                self.storeDevelopPreview(loadedImage, for: target.id)
+            }
+        }
+    }
+
+    private func fetchPhotoPreviewImage(localIdentifier: String, maxPixelSize: CGFloat) async -> UIImage? {
+        let result = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
+        guard let phAsset = result.firstObject else { return nil }
+        let options = PHImageRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.deliveryMode = .highQualityFormat
+        options.resizeMode = .fast
+
+        let box = await withCheckedContinuation { (continuation: CheckedContinuation<SendableUIImageBox, Never>) in
+            PHImageManager.default().requestImage(
+                for: phAsset,
+                targetSize: CGSize(width: maxPixelSize, height: maxPixelSize),
+                contentMode: .aspectFit,
+                options: options
+            ) { image, _ in
+                continuation.resume(returning: SendableUIImageBox(image: image))
+            }
+        }
+        return box.image
     }
 
     // MARK: - Media Offline Detection, Auto-Reconnect & Batch Relink
 
     public func handleScenePhaseChange(_ phase: ScenePhase) {
         if phase == .background || phase == .inactive {
-            persistActiveProject()
+            flushPendingPersist()
             return
         }
         guard phase == .active, activeProject != nil else { return }
@@ -1487,16 +1927,28 @@ public final class DarkroomViewModel {
     private func openPhotoLibraryAsset(
         localIdentifier: String,
         item: MediaBinItem,
-        resumeAtSeconds: Double? = nil
+        resumeAtSeconds: Double? = nil,
+        suppressLoadingOverlay: Bool = false
     ) async {
-        isImporting = true
+        if !suppressLoadingOverlay {
+            isImporting = true
+        }
         importErrorMessage = nil
-        defer { isImporting = false }
+        defer {
+            if !suppressLoadingOverlay {
+                isImporting = false
+            }
+            if selectedClipID == item.id {
+                isTransitioningVideoFrame = false
+            }
+        }
 
         guard let avAsset = await fetchPhotoAVAsset(localIdentifier: localIdentifier) else {
+            guard selectedClipID == item.id && !Task.isCancelled else { return }
             handleActiveClipOffline(reason: "无法从系统相册读取视频，请检查照片权限或 iCloud 状态。")
             return
         }
+        guard selectedClipID == item.id && !Task.isCancelled else { return }
 
         do {
             let opened = try await AVFoundationFrameDecoder.open(
@@ -1505,6 +1957,10 @@ public final class DarkroomViewModel {
                 fileSizeBytes: item.fileSizeBytes,
                 sourceURL: (avAsset as? AVURLAsset)?.url
             )
+            guard selectedClipID == item.id && !Task.isCancelled else {
+                opened.decoder.close()
+                return
+            }
             stopPlaybackLoop()
             activeDecoder?.close()
             opened.decoder.onPlaybackDidEnd = { [weak self] in
@@ -1534,29 +1990,29 @@ public final class DarkroomViewModel {
             let nextGrade = gradesByClipID[item.id]
                 ?? MobileGradeConfiguration(inputProfile: opened.decoder.metadata.logProfileHint.suggestedInputProfile)
             grade = nextGrade
+            selectedVideoPointColorID = nextGrade.pointColor.swatches.first?.id
+            isSamplingVideoPointColor = false
+            isVisualizingVideoPointColorRange = false
+            videoSamplingPreviewImage = nil
             isBeforeAfterHeld = false
 
             renderer?.updateOrientation(opened.decoder.orientation)
             renderer?.updateGrade(nextGrade)
+            renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
             renderer?.updateBypassGrading(false)
 
-            if let resumeAtSeconds, resumeAtSeconds > 0.05 {
-                let clampedResume = min(resumeAtSeconds, max(0, opened.decoder.durationSeconds))
-                currentTimeSeconds = clampedResume
-                await opened.decoder.seek(to: clampedResume, accurate: true)
-                if let resumedFrame = opened.decoder.pullFrameAtCurrentTime() {
-                    renderer?.submitPixelBuffer(resumedFrame.pixelBuffer, presentationTime: resumedFrame.presentationTime)
-                } else if let initialFrame = opened.initialFrame {
-                    renderer?.submitPixelBuffer(initialFrame.pixelBuffer, presentationTime: initialFrame.presentationTime)
-                }
-            } else {
-                currentTimeSeconds = 0
-                if let initialFrame = opened.initialFrame {
-                    renderer?.submitPixelBuffer(initialFrame.pixelBuffer, presentationTime: initialFrame.presentationTime)
-                }
-            }
+            await presentInitialVideoFrame(
+                decoder: opened.decoder,
+                asset: avAsset,
+                targetSeconds: resumeAtSeconds ?? 0,
+                initialPixelBuffer: opened.initialFrame?.pixelBuffer,
+                initialPresentationTime: opened.initialFrame?.presentationTime,
+                clipID: item.id
+            )
+            guard selectedClipID == item.id && !Task.isCancelled else { return }
             persistActiveProject()
         } catch {
+            guard selectedClipID == item.id && !Task.isCancelled else { return }
             handleActiveClipOffline(reason: error.localizedDescription)
         }
         updatePollingState()
@@ -1567,14 +2023,31 @@ public final class DarkroomViewModel {
         companionResource: SecurityScopedMediaResource?,
         clipID: UUID?,
         isCompanionProxyForCurrentCRM: Bool,
-        resumeAtSeconds: Double? = nil
+        resumeAtSeconds: Double? = nil,
+        suppressLoadingOverlay: Bool = false
     ) async {
-        isImporting = true
+        if !suppressLoadingOverlay {
+            isImporting = true
+        }
         importErrorMessage = nil
-        defer { isImporting = false }
+        defer {
+            if !suppressLoadingOverlay {
+                isImporting = false
+            }
+            if clipID == nil || selectedClipID == clipID {
+                isTransitioningVideoFrame = false
+            }
+        }
 
         do {
             let result = try await ClipImportCoordinator.open(url: url)
+            if let clipID, (selectedClipID != clipID || Task.isCancelled) {
+                if case .playableVideo(let decoder, _, _) = result {
+                    decoder.close()
+                }
+                companionResource?.release()
+                return
+            }
             switch result {
             case .playableVideo(let decoder, let initialFrame, let suggestedProfile):
                 stopPlaybackLoop()
@@ -1617,30 +2090,26 @@ public final class DarkroomViewModel {
                     nextGrade = MobileGradeConfiguration(inputProfile: suggestedProfile)
                 }
                 grade = nextGrade
+                selectedVideoPointColorID = nextGrade.pointColor.swatches.first?.id
+                isSamplingVideoPointColor = false
+                isVisualizingVideoPointColorRange = false
+                videoSamplingPreviewImage = nil
                 isBeforeAfterHeld = false
 
                 renderer?.updateOrientation(decoder.orientation)
                 renderer?.updateGrade(nextGrade)
+                renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
                 renderer?.updateBypassGrading(false)
 
-                if let resumeAtSeconds, resumeAtSeconds > 0.05 {
-                    let clampedResume = min(resumeAtSeconds, max(0, decoder.durationSeconds))
-                    currentTimeSeconds = clampedResume
-                    await decoder.seek(to: clampedResume, accurate: true)
-                    if let resumedFrame = decoder.pullFrameAtCurrentTime() {
-                        renderer?.submitPixelBuffer(resumedFrame.pixelBuffer, presentationTime: resumedFrame.presentationTime)
-                    } else if let initialFrame {
-                        renderer?.submitPixelBuffer(initialFrame.pixelBuffer, presentationTime: initialFrame.presentationTime)
-                    }
-                } else {
-                    currentTimeSeconds = 0
-                    if let initialFrame {
-                        renderer?.submitPixelBuffer(
-                            initialFrame.pixelBuffer,
-                            presentationTime: initialFrame.presentationTime
-                        )
-                    }
-                }
+                await presentInitialVideoFrame(
+                    decoder: decoder,
+                    asset: AVURLAsset(url: url),
+                    targetSeconds: resumeAtSeconds ?? 0,
+                    initialPixelBuffer: initialFrame?.pixelBuffer,
+                    initialPresentationTime: initialFrame?.presentationTime,
+                    clipID: clipID
+                )
+                if let clipID, (selectedClipID != clipID || Task.isCancelled) { return }
                 persistActiveProject()
 
             case .crmContainer(let crmMetadata, let containerInfo, let proxyURL, let isBackendAvailable):
@@ -1677,7 +2146,9 @@ public final class DarkroomViewModel {
             }
         } catch {
             companionResource?.release()
-            handleActiveClipOffline(reason: error.localizedDescription)
+            if clipID == nil || (selectedClipID == clipID && !Task.isCancelled) {
+                handleActiveClipOffline(reason: error.localizedDescription)
+            }
         }
         updatePollingState()
     }
@@ -1800,6 +2271,118 @@ public final class DarkroomViewModel {
         }
     }
 
+    private func presentInitialVideoFrame(
+        decoder: any VideoFrameDecoder,
+        asset: AVAsset,
+        targetSeconds: Double,
+        initialPixelBuffer: CVPixelBuffer?,
+        initialPresentationTime: CMTime?,
+        clipID: UUID?
+    ) async {
+        let clampedTarget = max(0, min(targetSeconds, max(0, decoder.durationSeconds)))
+        if clampedTarget > 0.05 {
+            currentTimeSeconds = clampedTarget
+            await decoder.seek(to: clampedTarget, accurate: true)
+            if let clipID, (selectedClipID != clipID || Task.isCancelled) { return }
+            if let resumedFrame = decoder.pullFrameAtCurrentTime() {
+                renderer?.submitPixelBuffer(resumedFrame.pixelBuffer, presentationTime: resumedFrame.presentationTime)
+                renderer?.forceRedraw()
+                return
+            }
+        } else {
+            currentTimeSeconds = 0
+            if let initialPixelBuffer, let initialPresentationTime {
+                renderer?.submitPixelBuffer(initialPixelBuffer, presentationTime: initialPresentationTime)
+                renderer?.forceRedraw()
+                return
+            }
+            await decoder.seek(to: 0, accurate: true)
+            if let clipID, (selectedClipID != clipID || Task.isCancelled) { return }
+            if let frame0 = decoder.pullFrameAtCurrentTime() {
+                renderer?.submitPixelBuffer(frame0.pixelBuffer, presentationTime: frame0.presentationTime)
+                renderer?.forceRedraw()
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(35))
+            if let clipID, (selectedClipID != clipID || Task.isCancelled) { return }
+            if let retryFrame = decoder.pullFrameAtCurrentTime() {
+                renderer?.submitPixelBuffer(retryFrame.pixelBuffer, presentationTime: retryFrame.presentationTime)
+                renderer?.forceRedraw()
+                return
+            }
+        }
+
+        if let initialPixelBuffer, let initialPresentationTime {
+            renderer?.submitPixelBuffer(initialPixelBuffer, presentationTime: initialPresentationTime)
+            renderer?.forceRedraw()
+            return
+        }
+
+        let fallbackTime = clampedTarget > 0.05
+            ? CMTime(seconds: clampedTarget, preferredTimescale: 600)
+            : .zero
+        if let fallbackBuffer = await generateFallbackPixelBuffer(asset: asset, at: fallbackTime) {
+            if let clipID, (selectedClipID != clipID || Task.isCancelled) { return }
+            renderer?.submitPixelBuffer(fallbackBuffer, presentationTime: fallbackTime)
+            renderer?.forceRedraw()
+        }
+    }
+
+    private func generateFallbackPixelBuffer(asset: AVAsset, at time: CMTime) async -> CVPixelBuffer? {
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = false
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        guard let result = try? await generator.image(at: time) else {
+            return nil
+        }
+        return Self.makeBGRA32PixelBuffer(from: result.image)
+    }
+
+    private static func makeBGRA32PixelBuffer(from cgImage: CGImage) -> CVPixelBuffer? {
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0 else { return nil }
+
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+            kCVPixelBufferMetalCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+        ]
+        var pixelBuffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            attrs as CFDictionary,
+            &pixelBuffer
+        )
+        guard status == kCVReturnSuccess, let pixelBuffer else { return nil }
+
+        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+
+        guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let colorSpace = cgImage.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let context = CGContext(
+            data: baseAddress,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
+        }
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return pixelBuffer
+    }
+
     // MARK: - Grading Controls
 
     public func setInputProfile(_ profile: ColorInputProfile) {
@@ -1830,6 +2413,247 @@ public final class DarkroomViewModel {
         persistActiveProject()
     }
 
+    // MARK: - Video Tone Curve, HSL Color Mixer & Point Color
+
+    public func setVideoGradeSubTab(_ tab: PhotoGradeSubTab) {
+        selectedVideoGradeSubTab = tab
+        if tab != .mixer {
+            if isSamplingVideoPointColor {
+                isSamplingVideoPointColor = false
+                videoSamplingPreviewImage = nil
+            }
+            if isVisualizingVideoPointColorRange {
+                isVisualizingVideoPointColorRange = false
+                syncVideoPointColorVisualization()
+            }
+        }
+    }
+
+    public func setVideoToneCurve(_ curve: ToneCurveSettings) {
+        grade.toneCurve = curve
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        renderer?.updateGrade(grade)
+    }
+
+    public func setVideoColorMixer(_ mixer: PhotoColorMixerSettings) {
+        grade.colorMixer = mixer
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        renderer?.updateGrade(grade)
+    }
+
+    public func setVideoPointColor(_ pointColor: PhotoPointColorSettings) {
+        grade.pointColor = pointColor
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        renderer?.updateGrade(grade)
+        syncVideoPointColorVisualization()
+    }
+
+    public func commitVideoColorTools() {
+        schedulePersistActiveProject()
+    }
+
+    public func setSamplingVideoPointColor(_ sampling: Bool) {
+        if sampling {
+            if isPlaying {
+                pause()
+            }
+            if isBeforeAfterHeld {
+                setBeforeAfterHeld(false)
+            }
+            if isVisualizingVideoPointColorRange {
+                isVisualizingVideoPointColorRange = false
+                syncVideoPointColorVisualization()
+            }
+            if let captured = renderer?.captureCurrentFrameForColorSampling() {
+                videoSamplingPreviewImage = UIImage(cgImage: captured.cgImage)
+                videoSamplingContentAspect = captured.aspect
+                isSamplingVideoPointColor = true
+            } else {
+                videoSamplingPreviewImage = nil
+                isSamplingVideoPointColor = false
+                showToast("当前视频帧尚未就绪，请稍后再试")
+            }
+        } else {
+            isSamplingVideoPointColor = false
+            videoSamplingPreviewImage = nil
+        }
+    }
+
+    @discardableResult
+    public func addVideoPointColorSwatch(hsl: PhotoHSLColor) -> Bool {
+        isSamplingVideoPointColor = false
+        videoSamplingPreviewImage = nil
+        guard grade.pointColor.swatches.count < PhotoPointColorSettings.maxSwatches else {
+            showToast("最多支持 8 个点颜色样本")
+            return false
+        }
+        let swatch = PhotoPointColorSwatch(sampledColorHSL: hsl)
+        grade.pointColor.swatches.append(swatch)
+        grade.pointColor.isEnabled = true
+        selectedVideoPointColorID = swatch.id
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        renderer?.updateGrade(grade)
+        syncVideoPointColorVisualization()
+        schedulePersistActiveProject()
+        return true
+    }
+
+    public func selectVideoPointColorSwatch(id: UUID) {
+        guard grade.pointColor.swatches.contains(where: { $0.id == id }) else { return }
+        selectedVideoPointColorID = id
+        if isVisualizingVideoPointColorRange {
+            syncVideoPointColorVisualization()
+        }
+    }
+
+    public func deleteVideoPointColorSwatch(id: UUID) {
+        guard let idx = grade.pointColor.swatches.firstIndex(where: { $0.id == id }) else { return }
+        grade.pointColor.swatches.remove(at: idx)
+        if grade.pointColor.swatches.isEmpty {
+            selectedVideoPointColorID = nil
+            isVisualizingVideoPointColorRange = false
+        } else if selectedVideoPointColorID == id {
+            let nextIdx = min(idx, grade.pointColor.swatches.count - 1)
+            selectedVideoPointColorID = grade.pointColor.swatches[nextIdx].id
+        }
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        renderer?.updateGrade(grade)
+        syncVideoPointColorVisualization()
+        schedulePersistActiveProject()
+    }
+
+    public func toggleVisualizeVideoPointColorRange() {
+        isVisualizingVideoPointColorRange.toggle()
+        syncVideoPointColorVisualization()
+    }
+
+    public func resetAllVideoPointColor() {
+        grade.pointColor.resetAll()
+        selectedVideoPointColorID = nil
+        isVisualizingVideoPointColorRange = false
+        isSamplingVideoPointColor = false
+        videoSamplingPreviewImage = nil
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        renderer?.updateGrade(grade)
+        syncVideoPointColorVisualization()
+        schedulePersistActiveProject()
+    }
+
+    private func syncVideoPointColorVisualization() {
+        let selectedIdx: Int
+        if let id = selectedVideoPointColorID,
+           let idx = grade.pointColor.swatches.firstIndex(where: { $0.id == id }) {
+            selectedIdx = idx
+        } else {
+            selectedIdx = -1
+        }
+        let active = isVisualizingVideoPointColorRange && !grade.pointColor.swatches.isEmpty
+        renderer?.updatePointColorVisualization(enabled: active, selectedIndex: selectedIdx)
+    }
+
+    public func setVideoLookPreset(_ presetID: String?) {
+        let normalizedID = (presetID?.isEmpty == true) ? nil : presetID
+        grade.lookPresetID = normalizedID
+        if normalizedID != nil && grade.lutIntensity <= 1e-4 {
+            grade.lutIntensity = 1.0
+        }
+        if let normalizedID, VideoBuiltInLook.from(presetID: normalizedID) == nil {
+            renderer?.preloadCustomLUT(id: normalizedID)
+        }
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        renderer?.updateGrade(grade)
+        persistActiveProject()
+    }
+
+    public func updateVideoLUTIntensity(_ newValue: Double) {
+        let clamped = min(max(newValue, 0.0), 1.0)
+        grade.lutIntensity = clamped
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        renderer?.updateGrade(grade)
+        schedulePersistActiveProject()
+    }
+
+    public func resetVideoLUT() {
+        grade.inputProfile = .off
+        grade.lookPresetID = nil
+        grade.lutIntensity = 1.0
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        renderer?.updateGrade(grade)
+        persistActiveProject()
+    }
+
+    public func importCubeLUTs(from urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        var lastImported: ImportedVideoLUT?
+        var lastError: String?
+
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer {
+                if scoped { url.stopAccessingSecurityScopedResource() }
+            }
+
+            let ext = url.pathExtension.lowercased()
+            guard ext == "cube" else {
+                lastError = "仅支持导入 .cube 格式的 3D LUT 文件（\(url.lastPathComponent)）。"
+                continue
+            }
+
+            do {
+                let data = try Data(contentsOf: url)
+                let parsed = try CubeLUTParser.parse(data: data)
+                let fallbackStem = url.deletingPathExtension().lastPathComponent
+                let title = parsed.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let displayName = (title?.isEmpty == false) ? title! : fallbackStem
+                let saved = try VideoLUTStore.saveImportedLUTFile(
+                    data: data,
+                    name: displayName,
+                    gridSize: parsed.size
+                )
+                lastImported = saved
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+
+        importedVideoLUTs = VideoLUTStore.loadImportedLUTs()
+
+        if let lastImported {
+            if activeAssetType == .video && selectedClipID != nil {
+                setVideoLookPreset(lastImported.id)
+            } else {
+                renderer?.preloadCustomLUT(id: lastImported.id)
+            }
+            showToast("已导入 LUT：\(lastImported.name)")
+        }
+        if let lastError {
+            importErrorMessage = lastError
+        }
+    }
+
+    public func deleteImportedVideoLUT(_ lut: ImportedVideoLUT) {
+        importedVideoLUTs = VideoLUTStore.deleteImportedLUT(id: lut.id)
+        renderer?.evictCachedLUT(id: lut.id)
+
+        var affectedActive = false
+        if grade.lookPresetID == lut.id {
+            grade.lookPresetID = nil
+            grade.lutIntensity = 1.0
+            affectedActive = true
+        }
+        for (clipID, var savedGrade) in gradesByClipID where savedGrade.lookPresetID == lut.id {
+            savedGrade.lookPresetID = nil
+            savedGrade.lutIntensity = 1.0
+            gradesByClipID[clipID] = savedGrade
+        }
+        if affectedActive {
+            renderer?.updateGrade(grade)
+        }
+        persistActiveProject()
+        showToast("已删除 LUT：\(lut.name)")
+    }
+
     public func setBeforeAfterHeld(_ held: Bool) {
         guard isBeforeAfterHeld != held else { return }
         isBeforeAfterHeld = held
@@ -1840,12 +2664,23 @@ public final class DarkroomViewModel {
         }
     }
 
+    public func toggleBeforeAfter() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        setBeforeAfterHeld(!isBeforeAfterHeld)
+    }
+
     // MARK: - Photo Develop (RAW / Still Decode, Basic Grade, Crop & Full-Res Export)
 
-    private func openPhotoItem(_ item: MediaBinItem) async {
-        isImporting = true
+    private func openPhotoItem(_ item: MediaBinItem, suppressLoadingOverlay: Bool = false) async {
+        if !suppressLoadingOverlay {
+            isImporting = true
+        }
         importErrorMessage = nil
-        defer { isImporting = false }
+        defer {
+            if !suppressLoadingOverlay {
+                isImporting = false
+            }
+        }
 
         stopPlaybackLoop()
         activeDecoder?.close()
@@ -1861,6 +2696,7 @@ public final class DarkroomViewModel {
         durationSeconds = 0
         activeMaskImages = [:]
         selectedMaskID = nil
+        selectedMaskPointColorID = nil
         isMaskOverlayVisible = false
         maskOverlayHideTask?.cancel()
         maskOverlayHideTask = nil
@@ -1871,9 +2707,11 @@ public final class DarkroomViewModel {
             if let localID = item.photoLocalIdentifier {
                 guard let imageDataBox = await fetchPhotoImageData(localIdentifier: localID),
                       let data = imageDataBox.data else {
+                    guard selectedClipID == item.id && !Task.isCancelled else { return }
                     handleActiveClipOffline(reason: "无法从系统相册读取照片，请检查照片权限或 iCloud 状态。")
                     return
                 }
+                guard selectedClipID == item.id && !Task.isCancelled else { return }
                 let ext = (item.filename as NSString).pathExtension
                 activePhotoSourceData = data
                 activePhotoFileExtension = ext
@@ -1883,6 +2721,7 @@ public final class DarkroomViewModel {
                 }.value
             } else {
                 guard isURLReachable(item.url, scopeID: item.scopeRootID) else {
+                    guard selectedClipID == item.id && !Task.isCancelled else { return }
                     handleActiveClipOffline(reason: "外接存储已断开或找不到照片文件。")
                     return
                 }
@@ -1895,10 +2734,13 @@ public final class DarkroomViewModel {
                 }.value
             }
 
+            guard selectedClipID == item.id && !Task.isCancelled else { return }
+
             activeAssetType = .photo
             activeClipAvailability = .available
             activeOfflineReason = nil
             activePhotoProxy = proxy
+            activePhotoProxyClipID = item.id
             activePhotoSpecText = proxy.specBadge
             photoSpecByClipID[item.id] = proxy.specBadge
 
@@ -1910,26 +2752,44 @@ public final class DarkroomViewModel {
             let nextGrade = photoGradesByClipID[item.id] ?? .default
             photoGrade = nextGrade
             photoGradesByClipID[item.id] = nextGrade
+            activePresetBaseRecipe = resolvePresetRecipe(for: nextGrade.activePresetID)
             selectedMaskID = nextGrade.masks.first?.id
+            selectedMaskPointColorID = nextGrade.masks.first?.adjustments.pointColor.swatches.first?.id
+            selectedPointColorID = nextGrade.pointColor.swatches.first?.id
+            isPaintingMask = false
+            isActivelyBrushingStroke = false
+            isSamplingPointColor = false
+            isVisualizingPointColorRange = false
             isBeforeAfterHeld = false
             isCroppingPhoto = false
 
-            if let initialCG = engine.renderPreviewCGImage(
-                proxy: proxy,
-                grade: nextGrade,
-                showOriginal: false,
-                applyCrop: true
-            ) {
-                activePhotoPreviewImage = UIImage(cgImage: initialCG)
+            refreshPhotoPreview()
+            schedulePersistActiveProject()
+            let clipID = item.id
+            let shouldCacheAutoRecipe = (nextGrade.activePresetID == PhotoPreset.autoEnhanceID)
+            Task.detached(priority: .utility) { [weak self] in
+                let bins = engine.computeHistogram(for: proxy)
+                let autoRecipe = shouldCacheAutoRecipe ? engine.computeAutoEnhanceRecipe(for: proxy) : nil
+                await MainActor.run { [weak self] in
+                    guard let self, self.selectedClipID == clipID else { return }
+                    self.activePhotoHistogram = bins
+                    if let autoRecipe {
+                        self.cachedAutoEnhanceRecipe = autoRecipe
+                        if self.photoGrade.activePresetID == PhotoPreset.autoEnhanceID {
+                            self.activePresetBaseRecipe = autoRecipe
+                        }
+                    }
+                }
             }
-            persistActiveProject()
-            if !nextGrade.masks.isEmpty {
+            if nextGrade.masks.contains(where: { $0.kind != .brush }) {
                 Task { [weak self] in
                     await self?.ensurePhotoMasksLoaded()
                 }
             }
         } catch {
-            importErrorMessage = error.localizedDescription
+            if selectedClipID == item.id && !Task.isCancelled {
+                importErrorMessage = error.localizedDescription
+            }
         }
         updatePollingState()
     }
@@ -1958,7 +2818,7 @@ public final class DarkroomViewModel {
     }
 
     public func commitPhotoParameterEdit() {
-        persistActiveProject()
+        schedulePersistActiveProject()
     }
 
     public func resetSelectedPhotoParameter() {
@@ -1967,7 +2827,7 @@ public final class DarkroomViewModel {
             photoGradesByClipID[selectedClipID] = photoGrade
         }
         refreshPhotoPreview()
-        persistActiveProject()
+        schedulePersistActiveProject()
     }
 
     public func resetPhotoBasicParameters() {
@@ -1976,12 +2836,227 @@ public final class DarkroomViewModel {
             photoGradesByClipID[selectedClipID] = photoGrade
         }
         refreshPhotoPreview()
-        persistActiveProject()
+        schedulePersistActiveProject()
+    }
+
+    // MARK: - Photo Presets & Smart Auto-Enhance
+
+    private func resolvePresetRecipe(for presetID: String?) -> PhotoPresetRecipe? {
+        guard let presetID else { return nil }
+        if presetID == PhotoPreset.autoEnhanceID {
+            return cachedAutoEnhanceRecipe
+        }
+        if let builtIn = builtInPresets.first(where: { $0.id == presetID }) {
+            return builtIn.recipe
+        }
+        if let user = userPresets.first(where: { $0.id == presetID }) {
+            return user.recipe
+        }
+        return nil
+    }
+
+    public func applyOriginalPreset() {
+        photoGrade.resetColorAndAtmosphere()
+        activePresetBaseRecipe = nil
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func applyAutoEnhancePreset() {
+        guard let proxy = activePhotoProxy, let clipID = selectedClipID else { return }
+        if let cached = cachedAutoEnhanceRecipe {
+            activePresetBaseRecipe = cached
+            photoGrade.applyPresetRecipe(cached, presetID: PhotoPreset.autoEnhanceID, intensity: 1.0)
+            photoGradesByClipID[clipID] = photoGrade
+            refreshPhotoPreview()
+            schedulePersistActiveProject()
+            return
+        }
+
+        guard !isComputingAutoEnhance else { return }
+        isComputingAutoEnhance = true
+        let engine = photoEngine
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let recipe = engine.computeAutoEnhanceRecipe(for: proxy)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isComputingAutoEnhance = false
+                guard self.selectedClipID == clipID else { return }
+                self.cachedAutoEnhanceRecipe = recipe
+                self.activePresetBaseRecipe = recipe
+                self.photoGrade.applyPresetRecipe(recipe, presetID: PhotoPreset.autoEnhanceID, intensity: 1.0)
+                self.photoGradesByClipID[clipID] = self.photoGrade
+                self.refreshPhotoPreview()
+                self.schedulePersistActiveProject()
+            }
+        }
+    }
+
+    public func applyPhotoPreset(_ preset: PhotoPreset) {
+        activePresetBaseRecipe = preset.recipe
+        photoGrade.applyPresetRecipe(preset.recipe, presetID: preset.id, intensity: 1.0)
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func updatePresetIntensity(_ intensity: Double) {
+        guard let activeID = photoGrade.activePresetID else { return }
+        let base = activePresetBaseRecipe ?? resolvePresetRecipe(for: activeID)
+        guard let base else { return }
+        activePresetBaseRecipe = base
+        photoGrade.applyPresetRecipe(base, presetID: activeID, intensity: intensity)
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+    }
+
+    public func saveCurrentGradeAsPreset(name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let recipe = PhotoPresetRecipe.from(photoGrade)
+        let newPreset = PhotoPreset(
+            id: "user.\(UUID().uuidString)",
+            name: trimmed,
+            subtitle: "自定义",
+            isBuiltIn: false,
+            recipe: recipe
+        )
+        userPresets.append(newPreset)
+        PhotoPresetStore.saveUserPresets(userPresets)
+
+        activePresetBaseRecipe = recipe
+        photoGrade.activePresetID = newPreset.id
+        photoGrade.presetIntensity = 1.0
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        schedulePersistActiveProject()
+        generatePresetThumbnailsIfNeeded(force: true)
+        showToast("已保存预设「\(trimmed)」")
+    }
+
+    public func deleteUserPreset(id: String) {
+        userPresets.removeAll { $0.id == id }
+        PhotoPresetStore.saveUserPresets(userPresets)
+        presetThumbnails.removeValue(forKey: id)
+        if photoGrade.activePresetID == id {
+            photoGrade.activePresetID = nil
+            photoGrade.presetIntensity = 1.0
+            activePresetBaseRecipe = nil
+            if let selectedClipID {
+                photoGradesByClipID[selectedClipID] = photoGrade
+            }
+            schedulePersistActiveProject()
+        }
+    }
+
+    public func generatePresetThumbnailsIfNeeded(force: Bool = false) {
+        Task { [weak self] in
+            await self?.generatePresetThumbnailsForCurrentPhoto(force: force)
+        }
+    }
+
+    public func generatePresetThumbnailsForCurrentPhoto(force: Bool = false) async {
+        guard activeAssetType == .photo,
+              let proxy = activePhotoProxy,
+              let clipID = selectedClipID,
+              activePhotoProxyClipID == clipID else { return }
+
+        let crop = photoGrade.crop
+        let userIDs = userPresets.map(\.id).joined(separator: ",")
+        let sig = "\(clipID.uuidString)|\(photoGrade.rotationQuarterTurns)|\(crop.x)|\(crop.y)|\(crop.width)|\(crop.height)|\(userIDs)"
+        if !force && presetThumbnailSignature == sig && presetThumbnailsClipID == clipID && !presetThumbnails.isEmpty {
+            return
+        }
+        presetThumbnailSignature = sig
+        if presetThumbnailsClipID != clipID {
+            presetThumbnails.removeAll()
+        }
+        presetThumbnailsClipID = clipID
+        presetThumbTask?.cancel()
+
+        let engine = photoEngine
+        let rotationTurns = photoGrade.rotationQuarterTurns
+        let cropAspect = photoGrade.cropAspect
+        let builtIns = builtInPresets
+        let customPresets = userPresets
+        let existingAuto = cachedAutoEnhanceRecipe
+
+        let worker = Task.detached(priority: .utility) { [weak self] in
+            let baseCI = engine.makePresetPreviewBase(from: proxy, maxLongEdge: 140)
+            let autoRecipe = existingAuto ?? engine.computeAutoEnhanceRecipe(for: proxy)
+
+            await MainActor.run { [weak self] in
+                guard let self,
+                      !Task.isCancelled,
+                      self.selectedClipID == clipID,
+                      self.activePhotoProxyClipID == clipID else { return }
+                self.cachedAutoEnhanceRecipe = autoRecipe
+                if self.photoGrade.activePresetID == PhotoPreset.autoEnhanceID {
+                    self.activePresetBaseRecipe = autoRecipe
+                }
+            }
+
+            func makeGrade(for recipe: PhotoPresetRecipe, presetID: String?) -> PhotoGradeSettings {
+                var g = PhotoGradeSettings(
+                    crop: crop,
+                    cropAspect: cropAspect,
+                    rotationQuarterTurns: rotationTurns
+                )
+                g.applyPresetRecipe(recipe, presetID: presetID, intensity: 1.0)
+                return g
+            }
+
+            var jobs: [(id: String, grade: PhotoGradeSettings)] = [
+                (PhotoPreset.originalID, makeGrade(for: .identity, presetID: nil)),
+                (PhotoPreset.autoEnhanceID, makeGrade(for: autoRecipe, presetID: PhotoPreset.autoEnhanceID))
+            ]
+            for preset in builtIns {
+                jobs.append((preset.id, makeGrade(for: preset.recipe, presetID: preset.id)))
+            }
+            for preset in customPresets {
+                jobs.append((preset.id, makeGrade(for: preset.recipe, presetID: preset.id)))
+            }
+
+            for job in jobs {
+                if Task.isCancelled { return }
+                let cgBox = SendableCGImageBox(image: engine.renderPresetThumbnailCGImage(baseCI: baseCI, grade: job.grade))
+                guard let cg = cgBox.image else { continue }
+                let uiImage = UIImage(cgImage: cg)
+                await MainActor.run { [weak self] in
+                    guard let self,
+                          !Task.isCancelled,
+                          self.selectedClipID == clipID,
+                          self.activePhotoProxyClipID == clipID,
+                          self.presetThumbnailSignature == sig else { return }
+                    self.presetThumbnails[job.id] = uiImage
+                }
+            }
+        }
+        presetThumbTask = worker
+        await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
     }
 
     public func togglePhotoCropMode(_ enabled: Bool) {
         guard isCroppingPhoto != enabled else { return }
         isCroppingPhoto = enabled
+        if enabled {
+            isBeforeAfterHeld = false
+            isSamplingPointColor = false
+            isVisualizingPointColorRange = false
+        }
         refreshPhotoPreview()
     }
 
@@ -1995,7 +3070,7 @@ public final class DarkroomViewModel {
             photoGradesByClipID[selectedClipID] = photoGrade
         }
         refreshPhotoPreview()
-        persistActiveProject()
+        schedulePersistActiveProject()
     }
 
     public func setPhotoCropAspect(_ aspect: PhotoCropAspectRatio) {
@@ -2008,7 +3083,7 @@ public final class DarkroomViewModel {
             photoGradesByClipID[selectedClipID] = photoGrade
         }
         refreshPhotoPreview()
-        persistActiveProject()
+        schedulePersistActiveProject()
     }
 
     public func updatePhotoCrop(_ rect: NormalizedCropRect) {
@@ -2016,7 +3091,7 @@ public final class DarkroomViewModel {
         if let selectedClipID {
             photoGradesByClipID[selectedClipID] = photoGrade
         }
-        persistActiveProject()
+        schedulePersistActiveProject()
     }
 
     public func resetPhotoCrop() {
@@ -2025,7 +3100,7 @@ public final class DarkroomViewModel {
             photoGradesByClipID[selectedClipID] = photoGrade
         }
         refreshPhotoPreview()
-        persistActiveProject()
+        schedulePersistActiveProject()
     }
 
     public func rotatedPhotoDimensions() -> (width: Int, height: Int)? {
@@ -2042,7 +3117,263 @@ public final class DarkroomViewModel {
         return h > 0 ? (w / h) : 1.5
     }
 
-    // MARK: - AI Photo Masking Workflow
+    // MARK: - Tone Curve, HSL Color Mixer & Point Color
+
+    public func setGradeSubTab(_ tab: PhotoGradeSubTab) {
+        selectedGradeSubTab = tab
+        if tab != .mixer {
+            var needsRefresh = false
+            if isSamplingPointColor {
+                isSamplingPointColor = false
+            }
+            if isVisualizingPointColorRange {
+                isVisualizingPointColorRange = false
+                needsRefresh = true
+            }
+            if needsRefresh {
+                refreshPhotoPreview()
+            }
+        }
+    }
+
+    public func setGlobalToneCurve(_ curve: ToneCurveSettings) {
+        photoGrade.toneCurve = curve
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+    }
+
+    public func setGlobalColorMixer(_ mixer: PhotoColorMixerSettings) {
+        photoGrade.colorMixer = mixer
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+    }
+
+    public func setGlobalPointColor(_ pointColor: PhotoPointColorSettings) {
+        photoGrade.pointColor = pointColor
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+    }
+
+    public func updateToneCurvePoints(_ points: [ToneCurvePoint], for channel: ToneCurveChannel) {
+        photoGrade.toneCurve.setPoints(points, for: channel)
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+    }
+
+    public func updateToneCurveRefineSaturation(_ value: Double) {
+        photoGrade.toneCurve.refineSaturation = min(max(value, 0.0), 100.0)
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+    }
+
+    public func applyToneCurvePreset(_ preset: ToneCurvePreset) {
+        photoGrade.toneCurve.applyPreset(preset)
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func toggleToneCurveEnabled() {
+        photoGrade.toneCurve.isEnabled.toggle()
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func resetToneCurve(channel: ToneCurveChannel) {
+        photoGrade.toneCurve.reset(channel: channel)
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func resetAllToneCurves() {
+        photoGrade.toneCurve.resetAll()
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func updateHSL(hue: Double? = nil, saturation: Double? = nil, luminance: Double? = nil) {
+        var current = photoGrade.colorMixer[selectedHSLBand]
+        if let hue { current.hue = min(max(hue, -100), 100) }
+        if let saturation { current.saturation = min(max(saturation, -100), 100) }
+        if let luminance { current.luminance = min(max(luminance, -100), 100) }
+        photoGrade.colorMixer[selectedHSLBand] = current
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+    }
+
+    public func toggleColorMixerEnabled() {
+        photoGrade.colorMixer.isEnabled.toggle()
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func resetSelectedHSLBand() {
+        photoGrade.colorMixer.reset(band: selectedHSLBand)
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func resetAllColorMixer() {
+        photoGrade.colorMixer.resetAll()
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func setSamplingPointColor(_ sampling: Bool) {
+        isSamplingPointColor = sampling
+        if sampling {
+            isCroppingPhoto = false
+            isPaintingMask = false
+            isActivelyBrushingStroke = false
+            isBeforeAfterHeld = false
+            isVisualizingPointColorRange = false
+            maskOverlayHideTask?.cancel()
+            maskOverlayHideTask = nil
+            isMaskOverlayVisible = false
+            refreshPhotoPreview()
+        }
+    }
+
+    @discardableResult
+    public func addPointColorSwatch(hsl: PhotoHSLColor) -> Bool {
+        isSamplingPointColor = false
+        if isEditingPhotoMasks {
+            guard let idx = photoGrade.masks.firstIndex(where: { $0.id == selectedMaskID }) else { return false }
+            guard photoGrade.masks[idx].adjustments.pointColor.swatches.count < PhotoPointColorSettings.maxSwatches else {
+                showToast("最多支持 8 个点颜色样本")
+                return false
+            }
+            let swatch = PhotoPointColorSwatch(sampledColorHSL: hsl)
+            photoGrade.masks[idx].adjustments.pointColor.swatches.append(swatch)
+            photoGrade.masks[idx].adjustments.pointColor.isEnabled = true
+            selectedMaskPointColorID = swatch.id
+            if let selectedClipID {
+                photoGradesByClipID[selectedClipID] = photoGrade
+            }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            refreshPhotoPreview()
+            schedulePersistActiveProject()
+            return true
+        }
+
+        guard photoGrade.pointColor.swatches.count < PhotoPointColorSettings.maxSwatches else {
+            showToast("最多支持 8 个点颜色样本")
+            return false
+        }
+        let swatch = PhotoPointColorSwatch(sampledColorHSL: hsl)
+        photoGrade.pointColor.swatches.append(swatch)
+        photoGrade.pointColor.isEnabled = true
+        selectedPointColorID = swatch.id
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+        return true
+    }
+
+    public func selectPointColorSwatch(id: UUID) {
+        guard photoGrade.pointColor.swatches.contains(where: { $0.id == id }) else { return }
+        selectedPointColorID = id
+        if isVisualizingPointColorRange {
+            refreshPhotoPreview()
+        }
+    }
+
+    public func deletePointColorSwatch(id: UUID) {
+        guard let idx = photoGrade.pointColor.swatches.firstIndex(where: { $0.id == id }) else { return }
+        photoGrade.pointColor.swatches.remove(at: idx)
+        if photoGrade.pointColor.swatches.isEmpty {
+            selectedPointColorID = nil
+            isVisualizingPointColorRange = false
+        } else if selectedPointColorID == id {
+            let nextIdx = min(idx, photoGrade.pointColor.swatches.count - 1)
+            selectedPointColorID = photoGrade.pointColor.swatches[nextIdx].id
+        }
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func updateSelectedPointColor(
+        hueShift: Double? = nil,
+        saturationShift: Double? = nil,
+        luminanceShift: Double? = nil,
+        range: Double? = nil
+    ) {
+        guard let idx = photoGrade.pointColor.swatches.firstIndex(where: { $0.id == selectedPointColorID }) else { return }
+        if let hueShift { photoGrade.pointColor.swatches[idx].hueShift = min(max(hueShift, -100), 100) }
+        if let saturationShift { photoGrade.pointColor.swatches[idx].saturationShift = min(max(saturationShift, -100), 100) }
+        if let luminanceShift { photoGrade.pointColor.swatches[idx].luminanceShift = min(max(luminanceShift, -100), 100) }
+        if let range { photoGrade.pointColor.swatches[idx].range = min(max(range, 0), 100) }
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+    }
+
+    public func togglePointColorEnabled() {
+        photoGrade.pointColor.isEnabled.toggle()
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func toggleVisualizePointColorRange() {
+        isVisualizingPointColorRange.toggle()
+        refreshPhotoPreview()
+    }
+
+    public func resetAllPointColor() {
+        photoGrade.pointColor.resetAll()
+        selectedPointColorID = nil
+        isVisualizingPointColorRange = false
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    // MARK: - AI Photo Masking & Manual Brush Workflow
 
     public func setPhotoMaskEditing(_ on: Bool) {
         isEditingPhotoMasks = on
@@ -2050,7 +3381,15 @@ public final class DarkroomViewModel {
             if selectedMaskID == nil || !photoGrade.masks.contains(where: { $0.id == selectedMaskID }) {
                 selectedMaskID = photoGrade.masks.first?.id
             }
+            let currentSwatches = selectedMaskLayer?.adjustments.pointColor.swatches ?? []
+            if selectedMaskPointColorID == nil || !currentSwatches.contains(where: { $0.id == selectedMaskPointColorID }) {
+                selectedMaskPointColorID = currentSwatches.first?.id
+            }
         } else {
+            isPaintingMask = false
+            isActivelyBrushingStroke = false
+            isSamplingPointColor = false
+            isVisualizingPointColorRange = false
             maskOverlayHideTask?.cancel()
             maskOverlayHideTask = nil
             isMaskOverlayVisible = false
@@ -2058,10 +3397,41 @@ public final class DarkroomViewModel {
         refreshPhotoPreview()
     }
 
+    public func setMaskSubTab(_ tab: PhotoGradeSubTab) {
+        selectedMaskSubTab = tab
+        if tab != .mixer {
+            var needsRefresh = false
+            if isSamplingPointColor {
+                isSamplingPointColor = false
+            }
+            if isVisualizingPointColorRange {
+                isVisualizingPointColorRange = false
+                needsRefresh = true
+            }
+            if needsRefresh {
+                refreshPhotoPreview()
+            }
+        }
+    }
+
     public func addPhotoMask(kind: PhotoMaskKind) {
         guard let proxy = activePhotoProxy,
-              let clipID = selectedClipID,
-              !isGeneratingMask else { return }
+              let clipID = selectedClipID else { return }
+
+        if kind == .brush {
+            let existingSameKind = photoGrade.masks.filter { $0.kind == .brush }.count
+            let uniqueName = existingSameKind == 0 ? kind.title : "\(kind.title) \(existingSameKind + 1)"
+            let layer = PhotoMaskLayer(kind: .brush, name: uniqueName)
+            photoGrade.masks.append(layer)
+            photoGradesByClipID[clipID] = photoGrade
+            selectedMaskID = layer.id
+            selectedMaskPointColorID = nil
+            setMaskBrushMode(true)
+            schedulePersistActiveProject()
+            return
+        }
+
+        guard !isGeneratingMask else { return }
 
         isGeneratingMask = true
         let engine = photoEngine
@@ -2099,15 +3469,26 @@ public final class DarkroomViewModel {
             self.photoGrade.masks.append(layer)
             self.photoGradesByClipID[clipID] = self.photoGrade
             self.selectedMaskID = layer.id
+            self.selectedMaskPointColorID = nil
             self.flashMaskOverlay()
-            self.persistActiveProject()
+            self.schedulePersistActiveProject()
         }
     }
 
     public func selectPhotoMask(id: UUID) {
-        guard photoGrade.masks.contains(where: { $0.id == id }) else { return }
+        guard let layer = photoGrade.masks.first(where: { $0.id == id }) else { return }
         selectedMaskID = id
-        flashMaskOverlay()
+        selectedMaskPointColorID = layer.adjustments.pointColor.swatches.first?.id
+        isSamplingPointColor = false
+        isVisualizingPointColorRange = false
+        if isPaintingMask {
+            maskOverlayHideTask?.cancel()
+            maskOverlayHideTask = nil
+            isMaskOverlayVisible = true
+            refreshPhotoPreview()
+        } else {
+            flashMaskOverlay()
+        }
     }
 
     public func toggleSelectedMaskInverted() {
@@ -2116,8 +3497,12 @@ public final class DarkroomViewModel {
         if let selectedClipID {
             photoGradesByClipID[selectedClipID] = photoGrade
         }
-        flashMaskOverlay()
-        persistActiveProject()
+        if isPaintingMask {
+            refreshPhotoPreview()
+        } else {
+            flashMaskOverlay()
+        }
+        schedulePersistActiveProject()
     }
 
     public func toggleSelectedMaskEnabled() {
@@ -2127,7 +3512,7 @@ public final class DarkroomViewModel {
             photoGradesByClipID[selectedClipID] = photoGrade
         }
         refreshPhotoPreview()
-        persistActiveProject()
+        schedulePersistActiveProject()
     }
 
     public func deleteSelectedMask() {
@@ -2136,18 +3521,27 @@ public final class DarkroomViewModel {
         photoGrade.masks.remove(at: idx)
         if photoGrade.masks.isEmpty {
             selectedMaskID = nil
+            selectedMaskPointColorID = nil
             isMaskOverlayVisible = false
+            isPaintingMask = false
+            isActivelyBrushingStroke = false
+            isSamplingPointColor = false
+            isVisualizingPointColorRange = false
             maskOverlayHideTask?.cancel()
             maskOverlayHideTask = nil
         } else {
             let nextIndex = min(idx, photoGrade.masks.count - 1)
-            selectedMaskID = photoGrade.masks[nextIndex].id
+            let nextLayer = photoGrade.masks[nextIndex]
+            selectedMaskID = nextLayer.id
+            selectedMaskPointColorID = nextLayer.adjustments.pointColor.swatches.first?.id
+            isSamplingPointColor = false
+            isVisualizingPointColorRange = false
         }
         if let selectedClipID {
             photoGradesByClipID[selectedClipID] = photoGrade
         }
         refreshPhotoPreview()
-        persistActiveProject()
+        schedulePersistActiveProject()
     }
 
     public func toggleMaskOverlayPinned() {
@@ -2194,22 +3588,196 @@ public final class DarkroomViewModel {
             photoGradesByClipID[selectedClipID] = photoGrade
         }
         refreshPhotoPreview()
-        persistActiveProject()
+        schedulePersistActiveProject()
     }
 
     public func resetSelectedMaskAdjustments() {
         guard let idx = photoGrade.masks.firstIndex(where: { $0.id == selectedMaskID }) else { return }
         photoGrade.masks[idx].adjustments = .zero
+        selectedMaskPointColorID = nil
+        isVisualizingPointColorRange = false
         if let selectedClipID {
             photoGradesByClipID[selectedClipID] = photoGrade
         }
         refreshPhotoPreview()
-        persistActiveProject()
+        schedulePersistActiveProject()
+    }
+
+    public func setSelectedMaskToneCurve(_ curve: ToneCurveSettings) {
+        guard let idx = photoGrade.masks.firstIndex(where: { $0.id == selectedMaskID }) else { return }
+        maskOverlayHideTask?.cancel()
+        maskOverlayHideTask = nil
+        isMaskOverlayVisible = false
+        photoGrade.masks[idx].adjustments.toneCurve = curve
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+    }
+
+    public func setSelectedMaskColorMixer(_ mixer: PhotoColorMixerSettings) {
+        guard let idx = photoGrade.masks.firstIndex(where: { $0.id == selectedMaskID }) else { return }
+        maskOverlayHideTask?.cancel()
+        maskOverlayHideTask = nil
+        isMaskOverlayVisible = false
+        photoGrade.masks[idx].adjustments.colorMixer = mixer
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+    }
+
+    public func setSelectedMaskPointColor(_ pointColor: PhotoPointColorSettings) {
+        guard let idx = photoGrade.masks.firstIndex(where: { $0.id == selectedMaskID }) else { return }
+        maskOverlayHideTask?.cancel()
+        maskOverlayHideTask = nil
+        isMaskOverlayVisible = false
+        photoGrade.masks[idx].adjustments.pointColor = pointColor
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+    }
+
+    public func selectMaskPointColorSwatch(id: UUID) {
+        guard let layer = selectedMaskLayer,
+              layer.adjustments.pointColor.swatches.contains(where: { $0.id == id }) else { return }
+        selectedMaskPointColorID = id
+        if isVisualizingPointColorRange {
+            refreshPhotoPreview()
+        }
+    }
+
+    public func deleteMaskPointColorSwatch(id: UUID) {
+        guard let maskIdx = photoGrade.masks.firstIndex(where: { $0.id == selectedMaskID }),
+              let idx = photoGrade.masks[maskIdx].adjustments.pointColor.swatches.firstIndex(where: { $0.id == id }) else { return }
+        photoGrade.masks[maskIdx].adjustments.pointColor.swatches.remove(at: idx)
+        let remaining = photoGrade.masks[maskIdx].adjustments.pointColor.swatches
+        if remaining.isEmpty {
+            selectedMaskPointColorID = nil
+            isVisualizingPointColorRange = false
+        } else if selectedMaskPointColorID == id {
+            let nextIdx = min(idx, remaining.count - 1)
+            selectedMaskPointColorID = remaining[nextIdx].id
+        }
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func resetSelectedMaskPointColor() {
+        guard let maskIdx = photoGrade.masks.firstIndex(where: { $0.id == selectedMaskID }) else { return }
+        photoGrade.masks[maskIdx].adjustments.pointColor.resetAll()
+        selectedMaskPointColorID = nil
+        isVisualizingPointColorRange = false
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    // MARK: - Dual-Mode Brush Masking
+
+    public func setMaskBrushMode(_ enabled: Bool) {
+        if enabled {
+            guard selectedMaskLayer != nil else { return }
+            isBeforeAfterHeld = false
+            isCroppingPhoto = false
+            isSamplingPointColor = false
+            isVisualizingPointColorRange = false
+            isPaintingMask = true
+            isActivelyBrushingStroke = false
+            maskOverlayHideTask?.cancel()
+            maskOverlayHideTask = nil
+            isMaskOverlayVisible = true
+        } else {
+            isPaintingMask = false
+            isActivelyBrushingStroke = false
+            isMaskOverlayVisible = false
+        }
+        refreshPhotoPreview()
+    }
+
+    public func beginMaskBrushStroke(at point: MaskNormalizedPoint) {
+        guard let idx = photoGrade.masks.firstIndex(where: { $0.id == selectedMaskID }),
+              let proxy = activePhotoProxy else { return }
+
+        var seedRGB: [Float]?
+        if brushStyle == .smart {
+            seedRGB = photoEngine.sampleSeedRGB(at: point, in: proxy)
+        }
+
+        let stroke = PhotoMaskStroke(
+            mode: brushMode,
+            style: brushStyle,
+            points: [point],
+            radius: brushRadius,
+            feather: brushFeather,
+            tolerance: brushTolerance,
+            seedColorRGB: seedRGB
+        )
+        photoGrade.masks[idx].strokes.append(stroke)
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        isActivelyBrushingStroke = true
+        isMaskOverlayVisible = true
+        refreshPhotoPreview()
+    }
+
+    public func appendMaskBrushPoint(_ point: MaskNormalizedPoint) {
+        guard let idx = photoGrade.masks.firstIndex(where: { $0.id == selectedMaskID }),
+              !photoGrade.masks[idx].strokes.isEmpty else { return }
+
+        let lastStrokeIdx = photoGrade.masks[idx].strokes.count - 1
+        if let prev = photoGrade.masks[idx].strokes[lastStrokeIdx].points.last {
+            let dist = hypot(point.x - prev.x, point.y - prev.y)
+            guard dist >= 0.004 else { return }
+        }
+        photoGrade.masks[idx].strokes[lastStrokeIdx].points.append(point)
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+    }
+
+    public func endMaskBrushStroke() {
+        guard isActivelyBrushingStroke else { return }
+        isActivelyBrushingStroke = false
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func undoLastMaskStroke() {
+        guard let idx = photoGrade.masks.firstIndex(where: { $0.id == selectedMaskID }),
+              !photoGrade.masks[idx].strokes.isEmpty else { return }
+        photoGrade.masks[idx].strokes.removeLast()
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func clearSelectedMaskStrokes() {
+        guard let idx = photoGrade.masks.firstIndex(where: { $0.id == selectedMaskID }),
+              !photoGrade.masks[idx].strokes.isEmpty else { return }
+        photoGrade.masks[idx].strokes.removeAll()
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
     }
 
     public func ensurePhotoMasksLoaded() async {
         guard let proxy = activePhotoProxy, let clipID = selectedClipID else { return }
-        let neededKinds = Array(Set(photoGrade.masks.map(\.kind))).filter { activeMaskImages[$0] == nil }
+        let neededKinds = Array(Set(photoGrade.masks.map(\.kind))).filter { $0 != .brush && activeMaskImages[$0] == nil }
         guard !neededKinds.isEmpty else { return }
 
         let engine = photoEngine
@@ -2241,47 +3809,103 @@ public final class DarkroomViewModel {
         guard let proxy = activePhotoProxy else { return }
         photoRenderGeneration &+= 1
         let targetGeneration = photoRenderGeneration
-        let engine = photoEngine
-        let snapshotGrade = photoGrade
         let showOriginal = isBeforeAfterHeld
         let applyCrop = !isCroppingPhoto
 
-        var overlay: CIImage?
-        if isEditingPhotoMasks,
-           isMaskOverlayVisible,
-           let layer = selectedMaskLayer,
-           let baseMask = activeMaskImages[layer.kind] {
-            if layer.isInverted {
-                let invert = CIFilter.colorInvert()
-                invert.inputImage = baseMask
-                overlay = invert.outputImage?.cropped(to: baseMask.extent) ?? baseMask
-            } else {
-                overlay = baseMask
-            }
-        }
-        let maskBox = SendableMaskSetBox(masks: activeMaskImages, overlay: overlay)
+        let isMaskVisualizing = isEditingPhotoMasks &&
+            !isPaintingMask &&
+            selectedMaskSubTab == .mixer &&
+            isVisualizingPointColorRange
+        let isGlobalVisualizing = !isEditingPhotoMasks &&
+            selectedGradeSubTab == .mixer &&
+            isVisualizingPointColorRange
+        let visualizeID: UUID? = (!showOriginal && !isCroppingPhoto && (isMaskVisualizing || isGlobalVisualizing))
+            ? (isMaskVisualizing ? selectedMaskPointColorID : selectedPointColorID)
+            : nil
 
-        Task.detached(priority: .userInteractive) {
-            let box = SendableCGImageBox(
-                image: engine.renderPreviewCGImage(
-                    proxy: proxy,
-                    grade: snapshotGrade,
-                    showOriginal: showOriginal,
-                    applyCrop: applyCrop,
-                    maskImages: maskBox.masks,
-                    overlayMask: maskBox.overlay
-                )
-            )
-            await MainActor.run { [weak self] in
-                guard let self, self.photoRenderGeneration == targetGeneration else { return }
-                if let cg = box.image {
-                    self.activePhotoPreviewImage = UIImage(cgImage: cg)
+        let overlayLayerID: UUID? = (
+            !showOriginal &&
+            !isSamplingPointColor &&
+            visualizeID == nil &&
+            isEditingPhotoMasks &&
+            (isMaskOverlayVisible || isPaintingMask)
+        ) ? selectedMaskID : nil
+
+        let request = PhotoRenderRequest(
+            generation: targetGeneration,
+            clipID: selectedClipID,
+            proxy: proxy,
+            grade: photoGrade,
+            showOriginal: showOriginal,
+            applyCrop: applyCrop,
+            maskImages: activeMaskImages,
+            overlayMaskLayerID: overlayLayerID,
+            visualizeRangeSwatchID: visualizeID,
+            refineSmartBrushEdges: !isActivelyBrushingStroke
+        )
+        enqueuePhotoRender(request)
+    }
+
+    private func enqueuePhotoRender(_ request: PhotoRenderRequest) {
+        pendingPhotoRenderRequest = request
+        guard !isPhotoRenderLoopRunning else { return }
+        isPhotoRenderLoopRunning = true
+
+        let engine = photoEngine
+        let queue = photoRenderQueue
+
+        Task { @MainActor [weak self] in
+            while let self, let nextRequest = self.pendingPhotoRenderRequest {
+                self.pendingPhotoRenderRequest = nil
+                let box: SendableCGImageBox = await withCheckedContinuation { continuation in
+                    queue.async {
+                        let cg = engine.renderPreviewCGImage(
+                            proxy: nextRequest.proxy,
+                            grade: nextRequest.grade,
+                            showOriginal: nextRequest.showOriginal,
+                            applyCrop: nextRequest.applyCrop,
+                            maskImages: nextRequest.maskImages,
+                            overlayMaskLayerID: nextRequest.overlayMaskLayerID,
+                            visualizeRangeSwatchID: nextRequest.visualizeRangeSwatchID,
+                            refineSmartBrushEdges: nextRequest.refineSmartBrushEdges
+                        )
+                        continuation.resume(returning: SendableCGImageBox(image: cg))
+                    }
+                }
+                if let clipID = nextRequest.clipID, self.selectedClipID == clipID, let cg = box.image {
+                    let rendered = UIImage(cgImage: cg)
+                    self.activePhotoPreviewImage = rendered
+                    if !nextRequest.showOriginal &&
+                        nextRequest.applyCrop &&
+                        nextRequest.overlayMaskLayerID == nil &&
+                        nextRequest.visualizeRangeSwatchID == nil {
+                        self.storeDevelopPreview(rendered, for: clipID)
+                    }
                 }
             }
+            self?.isPhotoRenderLoopRunning = false
         }
     }
 
     // MARK: - Export & Photos Save
+
+    public func selectExportPresetKind(_ kind: ExportPresetKind) {
+        guard kind != .custom else { return }
+        exportConfig = ExportConfiguration.preset(kind)
+        photoExportFormat = exportConfig.photoFormat
+        exportPreset = exportConfig.videoExportPreset
+        exportConfig.save()
+    }
+
+    public func updateExportConfig(_ update: (inout ExportConfiguration) -> Void) {
+        var next = exportConfig
+        update(&next)
+        next.presetKind = next.matchedBuiltInPresetKind()
+        exportConfig = next
+        photoExportFormat = next.photoFormat
+        exportPreset = next.videoExportPreset
+        next.save()
+    }
 
     public func prepareExportSheet() {
         guard canExport else { return }
@@ -2316,11 +3940,11 @@ public final class DarkroomViewModel {
         exportErrorMessage = nil
         savedToPhotosSuccess = false
 
-        let format = photoExportFormat
+        let configSnapshot = exportConfig
         let baseName = ((selectedMediaItem?.filename ?? "Veyo_Photo") as NSString).deletingPathExtension
         let safeBase = baseName.isEmpty ? "Veyo_Photo" : baseName
         let outURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("\(safeBase)_Veyo.\(format.fileExtension)")
+            .appendingPathComponent("\(safeBase)_Veyo.\(configSnapshot.photoFormat.fileExtension)")
         let snapshotGrade = photoGrade
         let sourceURL = activeSourceURL
         let sourceData = activePhotoSourceData
@@ -2338,7 +3962,7 @@ public final class DarkroomViewModel {
                             filename: "\(safeBase).\(fileExt)",
                             fileExtension: fileExt,
                             grade: snapshotGrade,
-                            format: format,
+                            configuration: configSnapshot,
                             outputURL: outURL,
                             maskImages: maskBox.masks
                         )
@@ -2346,7 +3970,7 @@ public final class DarkroomViewModel {
                         return try engine.exportFullResolution(
                             fromURL: sourceURL,
                             grade: snapshotGrade,
-                            format: format,
+                            configuration: configSnapshot,
                             outputURL: outURL,
                             maskImages: maskBox.masks
                         )
@@ -2404,12 +4028,12 @@ public final class DarkroomViewModel {
         let outputURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("Veyo_\(Int(Date().timeIntervalSince1970)).mp4")
         let snapshotGrade = grade
-        let snapshotPreset = exportPreset
+        let snapshotPreset = exportConfig.videoExportPreset
         let snapshotMeta = metadata
         let photoAsset = activePhotoAsset
         let sourceURL = activeSourceURL
 
-        exportTask = Task {
+        exportTask = Task { [weak self] in
             let exporter = MobileVideoExporter(renderer: renderer)
             do {
                 let resultURL: URL
@@ -2440,13 +4064,13 @@ public final class DarkroomViewModel {
                 } else {
                     throw MobileExportError.invalidSource("无可用媒体源。")
                 }
-                exportedFileURL = resultURL
+                self?.exportedFileURL = resultURL
             } catch is CancellationError {
-                exportErrorMessage = "导出已取消。"
+                self?.exportErrorMessage = "导出已取消。"
             } catch {
-                exportErrorMessage = error.localizedDescription
+                self?.exportErrorMessage = error.localizedDescription
             }
-            isExporting = false
+            self?.isExporting = false
         }
     }
 
@@ -2479,5 +4103,316 @@ public final class DarkroomViewModel {
             cancelExport()
         }
         isShowingExportSheet = false
+    }
+
+    // MARK: - Serial Memory-Safe Batch Export (Export Tab)
+
+    public func startBatchExport(itemIDs: [UUID], destination: BatchExportDestination) {
+        guard !isBatchExporting, !isExporting else { return }
+
+        if isPlaying {
+            pause()
+        }
+        if let currentID = selectedClipID {
+            if activeAssetType == .photo {
+                photoGradesByClipID[currentID] = photoGrade
+            } else {
+                gradesByClipID[currentID] = grade
+            }
+            flushPendingPersist()
+        }
+
+        let itemMap = Dictionary(uniqueKeysWithValues: mediaItems.map { ($0.id, $0) })
+        let targets = itemIDs.compactMap { id -> MediaBinItem? in
+            guard let item = itemMap[id], item.availability == .available else { return nil }
+            return item
+        }
+        guard !targets.isEmpty else { return }
+
+        batchExportSummary = nil
+        batchExportedFileURLs = []
+        isShowingBatchShareSheet = false
+        cleanupBatchExportTempFiles()
+
+        let batchDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VeyoBatchExport_\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: batchDir, withIntermediateDirectories: true)
+        batchExportTempDirectory = batchDir
+
+        isBatchExporting = true
+        batchExportTotalCount = targets.count
+        batchExportCurrentIndex = 1
+        batchExportCurrentFilename = targets[0].filename
+        batchExportCurrentItemFraction = 0.0
+
+        let configSnapshot = exportConfig
+        let photoFormat = configSnapshot.photoFormat
+        let videoPreset = configSnapshot.videoExportPreset
+        let engine = photoEngine
+        let activeRenderer = renderer
+
+        batchExportTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var succeededCount = 0
+            var failedCount = 0
+            var errorNotes: [String] = []
+            var shareURLs: [URL] = []
+            var wasCancelled = false
+
+            if destination == .photoLibrary {
+                let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+                guard status == .authorized || status == .limited else {
+                    self.isBatchExporting = false
+                    self.cleanupBatchExportTempFiles()
+                    self.batchExportSummary = BatchExportSummary(
+                        destination: destination,
+                        succeededCount: 0,
+                        failedCount: targets.count,
+                        cancelled: false,
+                        errorNotes: ["未获得相册写入权限，请在系统设置中开启照片权限。"]
+                    )
+                    return
+                }
+            }
+
+            for (offset, item) in targets.enumerated() {
+                if Task.isCancelled {
+                    wasCancelled = true
+                    break
+                }
+
+                self.batchExportCurrentIndex = offset + 1
+                self.batchExportCurrentFilename = item.filename
+                self.batchExportCurrentItemFraction = 0.05
+
+                let baseName = (item.filename as NSString).deletingPathExtension
+                let safeBase = baseName.isEmpty ? "Veyo_Asset_\(offset + 1)" : baseName
+
+                if item.assetType == .photo {
+                    let outURL = batchDir.appendingPathComponent("\(offset + 1)_\(safeBase)_Veyo.\(photoFormat.fileExtension)")
+                    let itemGrade = self.effectivePhotoGrade(for: item.id)
+                    let isActiveItem = (item.id == self.selectedClipID && self.activeAssetType == .photo)
+                    let aiMaskKinds = Array(Set(itemGrade.masks.map(\.kind))).filter { $0 != .brush }
+
+                    var preloadedMaskBox = SendableMaskSetBox(masks: [:], overlay: nil)
+                    if isActiveItem {
+                        await self.ensurePhotoMasksLoaded()
+                        preloadedMaskBox = SendableMaskSetBox(masks: self.activeMaskImages, overlay: nil)
+                    }
+
+                    var fetchedDataBox: SendableImageDataBox?
+                    if let localID = item.photoLocalIdentifier {
+                        fetchedDataBox = await self.fetchPhotoImageData(localIdentifier: localID)
+                    }
+
+                    do {
+                        let sourceData = fetchedDataBox?.data
+                        let sourceURL = item.photoLocalIdentifier == nil ? item.url : nil
+                        let fileExt = (item.filename as NSString).pathExtension
+                        let tempMaskKey = "batch-\(item.id.uuidString)"
+                        let existingMasks = preloadedMaskBox.masks
+
+                        let resultURL: URL = try await Task.detached(priority: .userInitiated) {
+                            try autoreleasepool {
+                                if let sourceURL, !FileManager.default.fileExists(atPath: sourceURL.path) {
+                                    throw PhotoEngineError.unreadableImage(item.filename)
+                                }
+                                if item.photoLocalIdentifier != nil && sourceData == nil {
+                                    throw PhotoEngineError.unreadableImage(item.filename)
+                                }
+
+                                var resolvedMasks = existingMasks
+                                if !isActiveItem && !aiMaskKinds.isEmpty {
+                                    let tempProxy: PhotoProxyPayload
+                                    if let sourceData {
+                                        tempProxy = try engine.decodeProxy(from: sourceData, filename: item.filename, fileExtension: fileExt)
+                                    } else if let sourceURL {
+                                        tempProxy = try engine.decodeProxy(from: sourceURL)
+                                    } else {
+                                        throw PhotoEngineError.unreadableImage(item.filename)
+                                    }
+                                    for kind in aiMaskKinds {
+                                        if let mask = try engine.generateMask(kind: kind, proxy: tempProxy, cacheKey: tempMaskKey) {
+                                            resolvedMasks[kind] = mask
+                                        }
+                                    }
+                                }
+
+                                defer {
+                                    if !isActiveItem {
+                                        engine.removeCachedMasks(cacheKey: tempMaskKey)
+                                    }
+                                    engine.clearBrushMaskCache()
+                                    engine.ciContext.clearCaches()
+                                }
+
+                                let exported: PhotoExportResult
+                                if let sourceData {
+                                    exported = try engine.exportFullResolution(
+                                        fromData: sourceData,
+                                        filename: item.filename,
+                                        fileExtension: fileExt,
+                                        grade: itemGrade,
+                                        configuration: configSnapshot,
+                                        outputURL: outURL,
+                                        maskImages: resolvedMasks
+                                    )
+                                } else if let sourceURL {
+                                    exported = try engine.exportFullResolution(
+                                        fromURL: sourceURL,
+                                        grade: itemGrade,
+                                        configuration: configSnapshot,
+                                        outputURL: outURL,
+                                        maskImages: resolvedMasks
+                                    )
+                                } else {
+                                    throw PhotoEngineError.unreadableImage(item.filename)
+                                }
+                                return exported.outputURL
+                            }
+                        }.value
+
+                        fetchedDataBox = nil
+                        self.batchExportCurrentItemFraction = 0.90
+
+                        if destination == .photoLibrary {
+                            try await PHPhotoLibrary.shared().performChanges {
+                                PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: resultURL)
+                            }
+                            try? FileManager.default.removeItem(at: resultURL)
+                        } else {
+                            shareURLs.append(resultURL)
+                        }
+                        self.batchExportCurrentItemFraction = 1.0
+                        succeededCount += 1
+                    } catch is CancellationError {
+                        try? FileManager.default.removeItem(at: outURL)
+                        wasCancelled = true
+                        break
+                    } catch {
+                        try? FileManager.default.removeItem(at: outURL)
+                        failedCount += 1
+                        errorNotes.append("\(item.filename)：\(error.localizedDescription)")
+                    }
+                } else {
+                    let outURL = batchDir.appendingPathComponent("\(offset + 1)_\(safeBase)_Veyo.mp4")
+                    do {
+                        guard let activeRenderer else {
+                            throw MobileExportError.invalidSource("视频渲染器未就绪。")
+                        }
+                        if item.containerKind == .canonCRM {
+                            let companion = (item.id == self.selectedClipID && self.crmStatus?.activeProxyFilename != nil)
+                                ? self.activeSourceURL
+                                : nil
+                            if companion == nil {
+                                throw MobileExportError.invalidSource("`.CRM` 原始档需先关联伴随代理 MP4。")
+                            }
+                        }
+
+                        let itemGrade = self.effectiveVideoGrade(for: item.id)
+                        let exporter = MobileVideoExporter(renderer: activeRenderer)
+                        let exportedURL: URL
+
+                        if let localID = item.photoLocalIdentifier {
+                            guard let avAsset = await self.fetchPhotoAVAsset(localIdentifier: localID) else {
+                                throw MobileExportError.invalidSource("无法从系统相册读取视频。")
+                            }
+                            exportedURL = try await exporter.export(
+                                asset: avAsset,
+                                outputURL: outURL,
+                                grade: itemGrade,
+                                preset: videoPreset,
+                                metadata: item.metadata
+                            ) { [weak self] progress in
+                                Task { @MainActor [weak self] in
+                                    self?.batchExportCurrentItemFraction = progress.fraction * 0.90
+                                }
+                            }
+                        } else {
+                            let sourceURL: URL
+                            if item.containerKind == .canonCRM,
+                               item.id == self.selectedClipID,
+                               let proxyURL = self.activeSourceURL {
+                                sourceURL = proxyURL
+                            } else {
+                                sourceURL = item.url
+                            }
+                            exportedURL = try await exporter.export(
+                                sourceURL: sourceURL,
+                                outputURL: outURL,
+                                grade: itemGrade,
+                                preset: videoPreset,
+                                metadata: item.metadata
+                            ) { [weak self] progress in
+                                Task { @MainActor [weak self] in
+                                    self?.batchExportCurrentItemFraction = progress.fraction * 0.90
+                                }
+                            }
+                        }
+
+                        activeRenderer.clearFrameAndFlushCache()
+
+                        if destination == .photoLibrary {
+                            try await PHPhotoLibrary.shared().performChanges {
+                                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: exportedURL)
+                            }
+                            try? FileManager.default.removeItem(at: exportedURL)
+                        } else {
+                            shareURLs.append(exportedURL)
+                        }
+                        self.batchExportCurrentItemFraction = 1.0
+                        succeededCount += 1
+                    } catch is CancellationError {
+                        activeRenderer?.clearFrameAndFlushCache()
+                        try? FileManager.default.removeItem(at: outURL)
+                        wasCancelled = true
+                        break
+                    } catch {
+                        activeRenderer?.clearFrameAndFlushCache()
+                        try? FileManager.default.removeItem(at: outURL)
+                        failedCount += 1
+                        errorNotes.append("\(item.filename)：\(error.localizedDescription)")
+                    }
+                }
+            }
+
+            self.isBatchExporting = false
+            self.batchExportCurrentItemFraction = 0
+            self.batchExportTask = nil
+
+            if destination == .shareSheet && !shareURLs.isEmpty && !wasCancelled {
+                self.batchExportedFileURLs = shareURLs
+                self.isShowingBatchShareSheet = true
+            } else if destination == .photoLibrary {
+                self.cleanupBatchExportTempFiles()
+            }
+
+            let summary = BatchExportSummary(
+                destination: destination,
+                succeededCount: succeededCount,
+                failedCount: failedCount,
+                cancelled: wasCancelled,
+                errorNotes: errorNotes
+            )
+            self.batchExportSummary = summary
+
+            if !wasCancelled && failedCount == 0 && succeededCount > 0 {
+                self.showToast(destination == .photoLibrary
+                    ? "已保存 \(succeededCount) 个素材到系统相册"
+                    : "已导出 \(succeededCount) 个素材")
+            }
+        }
+    }
+
+    public func cancelBatchExport() {
+        batchExportTask?.cancel()
+    }
+
+    public func cleanupBatchExportTempFiles() {
+        batchExportedFileURLs.removeAll()
+        if let dir = batchExportTempDirectory {
+            try? FileManager.default.removeItem(at: dir)
+            batchExportTempDirectory = nil
+        }
     }
 }

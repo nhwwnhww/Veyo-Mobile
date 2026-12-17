@@ -104,6 +104,7 @@ public final class PhotoEngine: @unchecked Sendable {
     public let ciContext: CIContext
     private let workingColorSpace: CGColorSpace
     private let displayP3ColorSpace: CGColorSpace
+    private let srgbColorSpace: CGColorSpace
 
     /// Optional CoreML segmentation model override for `.sky` masks; when nil, uses CoreImage sky heuristic.
     public var skySegmentationModel: VNCoreMLModel?
@@ -115,6 +116,10 @@ public final class PhotoEngine: @unchecked Sendable {
         return cache
     }()
 
+    private let colorLUTProcessor = PhotoColorLUTProcessor()
+    private let maskBrushProcessor = PhotoMaskBrushProcessor()
+    private let autoEnhancer = PhotoAutoEnhancer()
+
     public init(device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
         guard let device else {
             fatalError("Metal device unavailable on this iOS device.")
@@ -124,9 +129,12 @@ public final class PhotoEngine: @unchecked Sendable {
             ?? CGColorSpaceCreateDeviceRGB()
         let p3CS = CGColorSpace(name: CGColorSpace.displayP3)
             ?? CGColorSpaceCreateDeviceRGB()
+        let srgbCS = CGColorSpace(name: CGColorSpace.sRGB)
+            ?? CGColorSpaceCreateDeviceRGB()
         self.metalDevice = device
         self.workingColorSpace = workingCS
         self.displayP3ColorSpace = p3CS
+        self.srgbColorSpace = srgbCS
         self.ciContext = CIContext(
             mtlDevice: device,
             options: [
@@ -423,6 +431,21 @@ public final class PhotoEngine: @unchecked Sendable {
 
     public func removeAllCachedMasks() {
         maskCache.removeAllObjects()
+        maskBrushProcessor.removeAll()
+    }
+
+    public func clearBrushMaskCache() {
+        maskBrushProcessor.removeAll()
+    }
+
+    public func sampleSeedRGB(at normalizedPoint: MaskNormalizedPoint, in proxy: PhotoProxyPayload) -> [Float] {
+        autoreleasepool {
+            maskBrushProcessor.sampleSeedRGB(
+                at: normalizedPoint,
+                in: normalizeOrigin(proxy.proxyCIImage),
+                ciContext: ciContext
+            )
+        }
     }
 
     /// Generates an edge-refined grayscale mask in unrotated proxy coordinates using Apple Vision + CoreImage.
@@ -522,7 +545,7 @@ public final class PhotoEngine: @unchecked Sendable {
             let subjectExclusion = (try? generateMask(kind: .subject, proxy: proxy, cacheKey: cacheKey))
             return buildSkyHeuristicMask(from: sourceCI, extent: extent, subjectMask: subjectExclusion)
 
-        case .background:
+        case .background, .brush:
             return nil
         }
     }
@@ -658,67 +681,191 @@ public final class PhotoEngine: @unchecked Sendable {
             .cropped(to: targetExtent)
     }
 
-    // MARK: - Non-Destructive GPU Grade & Crop Pipeline
+    // MARK: - Histogram & Non-Destructive GPU Grade & Crop Pipeline
 
-    /// Applies global basic grading, enabled AI local masks, optional red mask overlay, 90-degree rotation, and crop.
+    public func computeHistogram(for proxy: PhotoProxyPayload, bins: Int = 64) -> [Float] {
+        autoreleasepool {
+            colorLUTProcessor.computeLuminanceHistogram(
+                from: normalizeOrigin(proxy.proxyCIImage),
+                ciContext: ciContext,
+                bins: bins
+            )
+        }
+    }
+
+    public func computeAutoEnhanceRecipe(for proxy: PhotoProxyPayload) -> PhotoPresetRecipe {
+        autoreleasepool {
+            autoEnhancer.computeRecipe(
+                from: normalizeOrigin(proxy.proxyCIImage),
+                ciContext: ciContext
+            )
+        }
+    }
+
+    public func makePresetPreviewBase(from proxy: PhotoProxyPayload, maxLongEdge: CGFloat = 140) -> CIImage {
+        downscaleIfNeeded(normalizeOrigin(proxy.proxyCIImage), maxLongEdge: maxLongEdge)
+    }
+
+    public func renderPresetThumbnailCGImage(baseCI: CIImage, grade: PhotoGradeSettings) -> CGImage? {
+        autoreleasepool {
+            let ci = applyGrade(
+                grade,
+                to: baseCI,
+                applyColorAdjustments: true,
+                applyCrop: true,
+                maskImages: [:],
+                overlayMaskLayerID: nil,
+                visualizeRangeSwatchID: nil,
+                isPreview: true,
+                refineSmartBrushEdges: false
+            )
+            return ciContext.createCGImage(
+                ci,
+                from: ci.extent,
+                format: .RGBA8,
+                colorSpace: displayP3ColorSpace
+            )
+        }
+    }
+
+    /// Applies global basic grading, Tone Curve, 8-color HSL Mixer, Point Color, enabled AI/brush local masks,
+    /// optional red mask overlay, 90-degree rotation, and crop.
     public func applyGrade(
         _ grade: PhotoGradeSettings,
         to inputImage: CIImage,
         applyColorAdjustments: Bool = true,
         applyCrop: Bool = true,
         maskImages: [PhotoMaskKind: CIImage] = [:],
-        overlayMask: CIImage? = nil
+        overlayMaskLayerID: UUID? = nil,
+        visualizeRangeSwatchID: UUID? = nil,
+        isPreview: Bool = false,
+        refineSmartBrushEdges: Bool = true
     ) -> CIImage {
         let base = normalizeOrigin(inputImage)
         let baseExtent = base.extent
         var image = base
 
-        // 1. Global basic adjustments in unrotated source space
+        // 1. Global basic adjustments + Tone Curve + HSL Color Mixer + Point Color
         if applyColorAdjustments {
-            image = applyBasicAdjustments(
+            image = applyColorPipeline(
                 exposure: grade.exposure,
                 contrast: grade.contrast,
                 highlights: grade.highlights,
                 shadows: grade.shadows,
                 temperature: grade.temperature,
                 saturation: grade.saturation,
+                toneCurve: grade.toneCurve,
+                colorMixer: grade.colorMixer,
+                pointColor: grade.pointColor,
+                visualizeRangeSwatchID: visualizeRangeSwatchID,
                 to: image,
-                extent: baseExtent
+                extent: baseExtent,
+                isPreview: isPreview
             )
 
-            // 2. Local AI mask layers via CIBlendWithMask
-            for layer in grade.masks where layer.isEnabled && !layer.adjustments.isDefault {
-                guard let rawMask = maskImages[layer.kind] else { continue }
-                var fittedMask = fit(rawMask, to: baseExtent)
+            var computedMasksByLayerID: [UUID: CIImage] = [:]
+
+            func resolvedMask(for layer: PhotoMaskLayer) -> CIImage? {
+                if let cached = computedMasksByLayerID[layer.id] {
+                    return cached
+                }
+                let baseAI = maskImages[layer.kind]
+                let rawEffective: CIImage?
+                if !layer.strokes.isEmpty || layer.kind == .brush {
+                    rawEffective = maskBrushProcessor.compositeLayerMask(
+                        layer: layer,
+                        baseAIMask: baseAI,
+                        sourceCI: base,
+                        ciContext: ciContext,
+                        targetExtent: baseExtent,
+                        isPreview: isPreview,
+                        refineSmartEdges: refineSmartBrushEdges
+                    )
+                } else if let baseAI {
+                    rawEffective = fit(baseAI, to: baseExtent)
+                } else {
+                    rawEffective = nil
+                }
+
+                guard var mask = rawEffective else { return nil }
                 if layer.isInverted {
                     let invert = CIFilter.colorInvert()
-                    invert.inputImage = fittedMask
+                    invert.inputImage = mask
                     if let inverted = invert.outputImage?.cropped(to: baseExtent) {
-                        fittedMask = inverted
+                        mask = inverted
                     }
                 }
-                let local = applyBasicAdjustments(
-                    exposure: layer.adjustments.exposure,
-                    contrast: layer.adjustments.contrast,
-                    highlights: layer.adjustments.highlights,
-                    shadows: layer.adjustments.shadows,
-                    temperature: layer.adjustments.temperature,
-                    saturation: layer.adjustments.saturation,
+                computedMasksByLayerID[layer.id] = mask
+                return mask
+            }
+
+            // 2. Local AI + manual brush mask layers using the exact same color pipeline via CIBlendWithMask
+            var didVisualizeMaskRange = false
+            for layer in grade.masks {
+                let isVisualizingThisMask = (visualizeRangeSwatchID != nil) &&
+                    layer.adjustments.pointColor.swatches.contains { $0.id == visualizeRangeSwatchID }
+                guard (layer.isEnabled && !layer.adjustments.isDefault) || isVisualizingThisMask else { continue }
+                guard let effectiveMask = resolvedMask(for: layer) else { continue }
+
+                let adj = layer.adjustments
+                let local = applyColorPipeline(
+                    exposure: adj.exposure,
+                    contrast: adj.contrast,
+                    highlights: adj.highlights,
+                    shadows: adj.shadows,
+                    temperature: adj.temperature,
+                    saturation: adj.saturation,
+                    toneCurve: adj.toneCurve,
+                    colorMixer: adj.colorMixer,
+                    pointColor: adj.pointColor,
+                    visualizeRangeSwatchID: isVisualizingThisMask ? visualizeRangeSwatchID : nil,
                     to: image,
-                    extent: baseExtent
+                    extent: baseExtent,
+                    isPreview: isPreview
                 )
+
+                let background: CIImage
+                if isVisualizingThisMask {
+                    let grayBG = CIFilter.colorControls()
+                    grayBG.inputImage = image
+                    grayBG.saturation = 0.0
+                    background = grayBG.outputImage?.cropped(to: baseExtent) ?? image
+                } else {
+                    background = image
+                }
+
                 let blend = CIFilter.blendWithMask()
                 blend.inputImage = local
-                blend.backgroundImage = image
-                blend.maskImage = fittedMask
+                blend.backgroundImage = background
+                blend.maskImage = effectiveMask
                 if let blended = blend.outputImage {
                     image = blended.cropped(to: baseExtent)
                 }
+
+                if isVisualizingThisMask {
+                    didVisualizeMaskRange = true
+                    break
+                }
+            }
+
+            // 2b. Atmosphere effects (Monochrome + Black-Mist Bloom + Film Grain)
+            if !didVisualizeMaskRange && visualizeRangeSwatchID == nil {
+                let monochromeMix = grade.activePresetID != nil ? grade.presetIntensity : 1.0
+                image = applyAtmosphereEffects(
+                    bloom: grade.bloom,
+                    grain: grade.grain,
+                    isMonochrome: grade.isMonochrome,
+                    monochromeMix: monochromeMix,
+                    to: image,
+                    extent: baseExtent
+                )
             }
 
             // 3. Optional 45% red mask selection overlay
-            if let overlayMask {
-                let fittedOverlay = fit(overlayMask, to: baseExtent)
+            if !didVisualizeMaskRange,
+               let overlayMaskLayerID,
+               let overlayLayer = grade.masks.first(where: { $0.id == overlayMaskLayerID }),
+               let fittedOverlay = resolvedMask(for: overlayLayer) {
                 let redLayer = CIImage(color: CIColor(red: 1.0, green: 0.15, blue: 0.10, alpha: 1.0))
                     .cropped(to: baseExtent)
                 let redBlend = CIFilter.blendWithMask()
@@ -774,6 +921,174 @@ public final class PhotoEngine: @unchecked Sendable {
         }
 
         return image
+    }
+
+    private func applyColorPipeline(
+        exposure: Double,
+        contrast: Double,
+        highlights: Double,
+        shadows: Double,
+        temperature: Double,
+        saturation: Double,
+        toneCurve: ToneCurveSettings,
+        colorMixer: PhotoColorMixerSettings,
+        pointColor: PhotoPointColorSettings,
+        visualizeRangeSwatchID: UUID?,
+        to inputImage: CIImage,
+        extent: CGRect,
+        isPreview: Bool
+    ) -> CIImage {
+        var image = applyBasicAdjustments(
+            exposure: exposure,
+            contrast: contrast,
+            highlights: highlights,
+            shadows: shadows,
+            temperature: temperature,
+            saturation: saturation,
+            to: inputImage,
+            extent: extent
+        )
+        image = colorLUTProcessor.apply(
+            to: image,
+            toneCurve: toneCurve,
+            colorMixer: colorMixer,
+            pointColor: pointColor,
+            visualizeRangeSwatchID: visualizeRangeSwatchID,
+            displayP3ColorSpace: displayP3ColorSpace,
+            isPreview: isPreview
+        )
+        return image.cropped(to: extent)
+    }
+
+    private func applyAtmosphereEffects(
+        bloom: Double,
+        grain: Double,
+        isMonochrome: Bool,
+        monochromeMix: Double,
+        to inputImage: CIImage,
+        extent: CGRect
+    ) -> CIImage {
+        let clampedBloom = min(max(bloom, 0.0), 100.0)
+        let clampedGrain = min(max(grain, 0.0), 100.0)
+        let monoStrength = isMonochrome ? min(max(monochromeMix, 0.0), 1.0) : 0.0
+
+        // Zero-overhead fast-path when all atmosphere controls are inactive.
+        guard clampedBloom > 0.001 || clampedGrain > 0.001 || monoStrength > 0.001 else {
+            return inputImage
+        }
+
+        var image = inputImage
+
+        // 1. Monochrome conversion before bloom & grain so halation and film grain remain B&W.
+        if monoStrength > 0.001 {
+            let monoFilter = CIFilter.colorControls()
+            monoFilter.inputImage = image
+            monoFilter.saturation = Float(max(0.0, 1.0 - monoStrength))
+            if let out = monoFilter.outputImage {
+                image = out.cropped(to: extent)
+            }
+        }
+
+        // 2. Highlight bloom / Black-Mist halation (highlights > 0.80 only, leaving shadows/midtones crisp).
+        if clampedBloom > 0.001 {
+            let norm = clampedBloom / 100.0
+            let longEdge = max(extent.width, extent.height)
+            let radius = Float(max(2.0, longEdge * (0.010 + 0.014 * norm)))
+
+            let sourceClamp = CIFilter.colorClamp()
+            sourceClamp.inputImage = image
+            sourceClamp.minComponents = CIVector(x: 0, y: 0, z: 0, w: 0)
+            sourceClamp.maxComponents = CIVector(x: 1, y: 1, z: 1, w: 1)
+
+            if let clampedSource = sourceClamp.outputImage?.cropped(to: extent) {
+                let toPerceptual = CIFilter.linearToSRGBToneCurve()
+                toPerceptual.inputImage = clampedSource
+
+                // Remap perceptual luminance [0.80, 1.00] -> [0.0, 1.0]; zero out shadows/midtones.
+                let invRange: CGFloat = 5.0
+                let lumaVec = CIVector(x: 0.2126 * invRange, y: 0.7152 * invRange, z: 0.0722 * invRange, w: 0)
+                let lumaRemap = CIFilter.colorMatrix()
+                lumaRemap.inputImage = toPerceptual.outputImage
+                lumaRemap.rVector = lumaVec
+                lumaRemap.gVector = lumaVec
+                lumaRemap.bVector = lumaVec
+                lumaRemap.aVector = CIVector(x: 0, y: 0, z: 0, w: 1)
+                lumaRemap.biasVector = CIVector(x: -4.0, y: -4.0, z: -4.0, w: 0)
+
+                let maskClamp = CIFilter.colorClamp()
+                maskClamp.inputImage = lumaRemap.outputImage
+                maskClamp.minComponents = CIVector(x: 0, y: 0, z: 0, w: 0)
+                maskClamp.maxComponents = CIVector(x: 1, y: 1, z: 1, w: 1)
+
+                let smoothRollOff = CIFilter.gammaAdjust()
+                smoothRollOff.inputImage = maskClamp.outputImage
+                smoothRollOff.power = 1.5
+
+                if let highlightMask = smoothRollOff.outputImage?.cropped(to: extent) {
+                    let isolateHighlights = CIFilter.multiplyCompositing()
+                    isolateHighlights.inputImage = clampedSource
+                    isolateHighlights.backgroundImage = highlightMask
+
+                    if let isolatedHighlights = isolateHighlights.outputImage?.cropped(to: extent) {
+                        let blurHighlights = CIFilter.gaussianBlur()
+                        blurHighlights.inputImage = isolatedHighlights.clampedToExtent()
+                        blurHighlights.radius = radius
+
+                        if let blurredHighlights = blurHighlights.outputImage?.cropped(to: extent) {
+                            let glowStrength = CGFloat(norm * 0.32)
+                            let scaleGlow = CIFilter.colorMatrix()
+                            scaleGlow.inputImage = blurredHighlights
+                            scaleGlow.rVector = CIVector(x: glowStrength, y: 0, z: 0, w: 0)
+                            scaleGlow.gVector = CIVector(x: 0, y: glowStrength, z: 0, w: 0)
+                            scaleGlow.bVector = CIVector(x: 0, y: 0, z: glowStrength, w: 0)
+                            scaleGlow.aVector = CIVector(x: 0, y: 0, z: 0, w: 1)
+                            scaleGlow.biasVector = CIVector(x: 0, y: 0, z: 0, w: 0)
+
+                            if let glowLayer = scaleGlow.outputImage?.cropped(to: extent) {
+                                let screenBlend = CIFilter.screenBlendMode()
+                                screenBlend.inputImage = glowLayer
+                                screenBlend.backgroundImage = clampedSource
+                                if let out = screenBlend.outputImage {
+                                    image = out.cropped(to: extent)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Fine monochrome film grain scaled consistently between proxy preview and full-res export.
+        if clampedGrain > 0.001,
+           let noiseRaw = CIFilter.randomGenerator().outputImage {
+            let norm = clampedGrain / 100.0
+            let strength = CGFloat(norm * 0.16)
+            let bias = 0.5 * (1.0 - strength)
+
+            let monoNoise = CIFilter.colorMatrix()
+            monoNoise.inputImage = noiseRaw
+            let lumVec = CIVector(x: 0.2126 * strength, y: 0.7152 * strength, z: 0.0722 * strength, w: 0)
+            monoNoise.rVector = lumVec
+            monoNoise.gVector = lumVec
+            monoNoise.bVector = lumVec
+            monoNoise.aVector = CIVector(x: 0, y: 0, z: 0, w: 1)
+            monoNoise.biasVector = CIVector(x: bias, y: bias, z: bias, w: 0)
+
+            if var grainLayer = monoNoise.outputImage {
+                let grainScale = max(1.0, max(extent.width, extent.height) / 1800.0)
+                if grainScale > 1.001 {
+                    grainLayer = grainLayer.transformed(by: CGAffineTransform(scaleX: grainScale, y: grainScale))
+                }
+                let softLight = CIFilter.softLightBlendMode()
+                softLight.inputImage = grainLayer.cropped(to: extent)
+                softLight.backgroundImage = image
+                if let out = softLight.outputImage {
+                    image = out.cropped(to: extent)
+                }
+            }
+        }
+
+        return image.cropped(to: extent)
     }
 
     private func applyBasicAdjustments(
@@ -857,7 +1172,9 @@ public final class PhotoEngine: @unchecked Sendable {
         showOriginal: Bool,
         applyCrop: Bool,
         maskImages: [PhotoMaskKind: CIImage] = [:],
-        overlayMask: CIImage? = nil
+        overlayMaskLayerID: UUID? = nil,
+        visualizeRangeSwatchID: UUID? = nil,
+        refineSmartBrushEdges: Bool = true
     ) -> CGImage? {
         autoreleasepool {
             let ci = applyGrade(
@@ -866,7 +1183,10 @@ public final class PhotoEngine: @unchecked Sendable {
                 applyColorAdjustments: !showOriginal,
                 applyCrop: applyCrop,
                 maskImages: maskImages,
-                overlayMask: overlayMask
+                overlayMaskLayerID: showOriginal ? nil : overlayMaskLayerID,
+                visualizeRangeSwatchID: showOriginal ? nil : visualizeRangeSwatchID,
+                isPreview: true,
+                refineSmartBrushEdges: refineSmartBrushEdges
             )
             return ciContext.createCGImage(
                 ci,
@@ -886,10 +1206,28 @@ public final class PhotoEngine: @unchecked Sendable {
         outputURL: URL,
         maskImages: [PhotoMaskKind: CIImage] = [:]
     ) throws -> PhotoExportResult {
+        var config = ExportConfiguration.preset(.originalHigh)
+        config.photoFormat = format
+        return try exportFullResolution(
+            fromURL: url,
+            grade: grade,
+            configuration: config,
+            outputURL: outputURL,
+            maskImages: maskImages
+        )
+    }
+
+    public func exportFullResolution(
+        fromURL url: URL,
+        grade: PhotoGradeSettings,
+        configuration: ExportConfiguration,
+        outputURL: URL,
+        maskImages: [PhotoMaskKind: CIImage] = [:]
+    ) throws -> PhotoExportResult {
         try autoreleasepool {
             let ext = url.pathExtension
             let isRAW = PhotoSupportedFormats.isRAWExtension(ext)
-            let originalProps = extractEXIFProperties(fromURL: url)
+            let originalProps = configuration.preserveEXIF ? extractEXIFProperties(fromURL: url) : [:]
 
             let fullCI: CIImage
             let usedFallback: Bool
@@ -906,7 +1244,7 @@ public final class PhotoEngine: @unchecked Sendable {
                 ciImage: fullCI,
                 originalProperties: originalProps,
                 grade: grade,
-                format: format,
+                configuration: configuration,
                 outputURL: outputURL,
                 usedPreviewFallback: usedFallback,
                 maskImages: maskImages
@@ -923,9 +1261,31 @@ public final class PhotoEngine: @unchecked Sendable {
         outputURL: URL,
         maskImages: [PhotoMaskKind: CIImage] = [:]
     ) throws -> PhotoExportResult {
+        var config = ExportConfiguration.preset(.originalHigh)
+        config.photoFormat = format
+        return try exportFullResolution(
+            fromData: data,
+            filename: filename,
+            fileExtension: fileExtension,
+            grade: grade,
+            configuration: config,
+            outputURL: outputURL,
+            maskImages: maskImages
+        )
+    }
+
+    public func exportFullResolution(
+        fromData data: Data,
+        filename: String,
+        fileExtension: String,
+        grade: PhotoGradeSettings,
+        configuration: ExportConfiguration,
+        outputURL: URL,
+        maskImages: [PhotoMaskKind: CIImage] = [:]
+    ) throws -> PhotoExportResult {
         try autoreleasepool {
             let isRAW = PhotoSupportedFormats.isRAWExtension(fileExtension)
-            let originalProps = extractEXIFProperties(fromData: data)
+            let originalProps = configuration.preserveEXIF ? extractEXIFProperties(fromData: data) : [:]
 
             let fullCI: CIImage
             let usedFallback: Bool
@@ -942,7 +1302,7 @@ public final class PhotoEngine: @unchecked Sendable {
                 ciImage: fullCI,
                 originalProperties: originalProps,
                 grade: grade,
-                format: format,
+                configuration: configuration,
                 outputURL: outputURL,
                 usedPreviewFallback: usedFallback,
                 maskImages: maskImages
@@ -1050,46 +1410,63 @@ public final class PhotoEngine: @unchecked Sendable {
         ciImage: CIImage,
         originalProperties: [CFString: Any],
         grade: PhotoGradeSettings,
-        format: PhotoExportFormat,
+        configuration: ExportConfiguration,
         outputURL: URL,
         usedPreviewFallback: Bool,
         maskImages: [PhotoMaskKind: CIImage] = [:]
     ) throws -> PhotoExportResult {
-        let graded = applyGrade(
+        var graded = applyGrade(
             grade,
             to: ciImage,
             applyColorAdjustments: true,
             applyCrop: true,
             maskImages: maskImages
         )
+        if let maxLongEdge = configuration.photoDimensionLimit.maxLongEdge {
+            graded = downscaleIfNeeded(graded, maxLongEdge: CGFloat(maxLongEdge))
+        }
+
+        let targetColorSpace = (configuration.photoColorSpace == .sRGB)
+            ? srgbColorSpace
+            : displayP3ColorSpace
+
         guard let cgImage = ciContext.createCGImage(
             graded,
             from: graded.extent,
             format: .RGBA8,
-            colorSpace: displayP3ColorSpace
+            colorSpace: targetColorSpace
         ) else {
             throw PhotoEngineError.renderFailed
         }
 
-        let utTypeIdentifier: CFString = (format == .heic)
-            ? (UTType.heic.identifier as CFString)
-            : (UTType.jpeg.identifier as CFString)
+        let utTypeIdentifier: CFString
+        switch configuration.photoFormat {
+        case .jpeg:
+            utTypeIdentifier = UTType.jpeg.identifier as CFString
+        case .heic:
+            utTypeIdentifier = UTType.heic.identifier as CFString
+        case .png:
+            utTypeIdentifier = UTType.png.identifier as CFString
+        }
 
         try? FileManager.default.removeItem(at: outputURL)
         guard let destination = CGImageDestinationCreateWithURL(outputURL as CFURL, utTypeIdentifier, 1, nil) else {
             throw PhotoEngineError.destinationCreationFailed
         }
 
-        var metadata = originalProperties
+        var metadata: [CFString: Any] = configuration.preserveEXIF ? originalProperties : [:]
         // Baked pixels are already upright and cropped; enforce orientation = 1 to prevent double-rotation.
         metadata[kCGImagePropertyOrientation] = 1
         metadata[kCGImagePropertyPixelWidth] = cgImage.width
         metadata[kCGImagePropertyPixelHeight] = cgImage.height
-        if var tiff = metadata[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+        if configuration.preserveEXIF,
+           var tiff = metadata[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
             tiff[kCGImagePropertyTIFFOrientation] = 1
             metadata[kCGImagePropertyTIFFDictionary] = tiff
         }
-        metadata[kCGImageDestinationLossyCompressionQuality] = (format == .heic) ? 0.92 : 0.95
+        if configuration.photoFormat.supportsCompressionQuality {
+            metadata[kCGImageDestinationLossyCompressionQuality] = min(max(configuration.photoQuality, 0.60), 1.0)
+        }
 
         CGImageDestinationAddImage(destination, cgImage, metadata as CFDictionary)
         guard CGImageDestinationFinalize(destination) else {

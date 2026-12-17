@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import VeyoMobileCore
 import VeyoPhotoEngine
 
@@ -10,6 +11,7 @@ struct PhotoDevelopView: View {
         case grade
         case crop
         case mask
+        case presets
         case rating
 
         var id: String { rawValue }
@@ -19,6 +21,7 @@ struct PhotoDevelopView: View {
             case .grade: return "调色"
             case .crop: return "裁切"
             case .mask: return "遮罩"
+            case .presets: return "预设"
             case .rating: return "评分"
             }
         }
@@ -28,6 +31,7 @@ struct PhotoDevelopView: View {
             case .grade: return "slider.horizontal.3"
             case .crop: return "crop.rotate"
             case .mask: return "wand.and.stars"
+            case .presets: return "camera.filters"
             case .rating: return "star.fill"
             }
         }
@@ -38,8 +42,15 @@ struct PhotoDevelopView: View {
     @State private var lastZoomScale: CGFloat = 1.0
     @State private var panOffset: CGSize = .zero
     @State private var lastPanOffset: CGSize = .zero
+    @State private var pagingOffset: CGFloat = 0
+    @State private var isAnimatingPageCommit: Bool = false
+    @State private var brushCursorPoint: CGPoint?
+    @State private var isShowingSavePresetAlert: Bool = false
+    @State private var newPresetName: String = ""
 
-    private let accent = Color(red: 0.96, green: 0.56, blue: 0.22)
+    @Namespace private var deckModeNamespace
+    @Namespace private var gradeSubTabNamespace
+    @Namespace private var maskSubTabNamespace
 
     var body: some View {
         VStack(spacing: 8) {
@@ -59,16 +70,45 @@ struct PhotoDevelopView: View {
             lastZoomScale = 1.0
             panOffset = .zero
             lastPanOffset = .zero
+            if !isAnimatingPageCommit {
+                pagingOffset = 0
+            }
         }
         .onChange(of: viewModel.isCroppingPhoto) { _, isCropping in
             if !isCropping && activeDeckMode == .crop {
-                activeDeckMode = .grade
+                withAnimation(.developPanelSpring) {
+                    activeDeckMode = .grade
+                }
             }
         }
         .onChange(of: viewModel.isEditingPhotoMasks) { _, isMasking in
             if !isMasking && activeDeckMode == .mask {
-                activeDeckMode = .grade
+                withAnimation(.developPanelSpring) {
+                    activeDeckMode = .grade
+                }
             }
+        }
+        .onChange(of: viewModel.isPaintingMask) { _, painting in
+            if !painting {
+                brushCursorPoint = nil
+            }
+        }
+        .task(id: presetThumbTaskKey) {
+            guard activeDeckMode == .presets else { return }
+            await viewModel.generatePresetThumbnailsForCurrentPhoto()
+        }
+        .alert("存为自定义预设", isPresented: $isShowingSavePresetAlert) {
+            TextField("输入预设名称", text: $newPresetName)
+            Button("取消", role: .cancel) {
+                newPresetName = ""
+            }
+            Button("保存") {
+                viewModel.saveCurrentGradeAsPreset(name: newPresetName)
+                newPresetName = ""
+            }
+            .disabled(newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        } message: {
+            Text("将当前照片的色彩、曲线、混色器与氛围效果存为可复用预设。")
         }
     }
 
@@ -81,15 +121,15 @@ struct PhotoDevelopView: View {
             } label: {
                 Image(systemName: "chevron.left")
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(.white.opacity(0.8))
+                    .foregroundStyle(VeyoTheme.textSecondary)
                     .frame(width: 26, height: 26)
-                    .background(Color.white.opacity(0.08), in: Circle())
+                    .background(VeyoTheme.controlSurface, in: Circle())
             }
             .buttonStyle(.plain)
 
             Text(viewModel.selectedMediaItem?.filename ?? "照片")
                 .font(.caption.weight(.medium))
-                .foregroundStyle(.white.opacity(0.85))
+                .foregroundStyle(VeyoTheme.textPrimary)
                 .lineLimit(1)
                 .truncationMode(.middle)
 
@@ -98,35 +138,37 @@ struct PhotoDevelopView: View {
             if let posText = viewModel.currentMediaPositionText {
                 Text(posText)
                     .font(.caption2.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.82))
+                    .foregroundStyle(VeyoTheme.textSecondary)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(Color.white.opacity(0.08), in: Capsule())
+                    .background(VeyoTheme.controlSurface, in: Capsule())
             }
 
             if viewModel.activePhotoProxy?.decodeMode == .embeddedPreviewFallback {
                 Text("預覽模式")
                     .font(.caption2.weight(.bold))
-                    .foregroundStyle(.black)
+                    .foregroundStyle(VeyoTheme.onAccent)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(Color.yellow.opacity(0.92), in: Capsule())
+                    .background(VeyoTheme.warningAmber, in: Capsule())
             }
 
             if let dimsText = croppedDimensionsBadge {
                 Text(dimsText)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(accent)
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(VeyoTheme.accent)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(Color.white.opacity(0.08), in: Capsule())
+                    .background(VeyoTheme.surface, in: Capsule())
+                    .overlay(Capsule().stroke(VeyoTheme.border, lineWidth: 1))
             } else if let spec = viewModel.activePhotoSpecText {
                 Text(spec)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(accent)
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(VeyoTheme.accent)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(Color.white.opacity(0.08), in: Capsule())
+                    .background(VeyoTheme.surface, in: Capsule())
+                    .overlay(Capsule().stroke(VeyoTheme.border, lineWidth: 1))
             }
         }
     }
@@ -148,7 +190,7 @@ struct PhotoDevelopView: View {
     private var photoCanvas: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color.black)
+                .fill(VeyoTheme.canvas)
 
             if let previewImage = viewModel.activePhotoPreviewImage {
                 GeometryReader { proxy in
@@ -157,15 +199,43 @@ struct PhotoDevelopView: View {
                         in: proxy.size,
                         padding: viewModel.isCroppingPhoto ? 18 : 6
                     )
+                    let pageStep = proxy.size.width + DevelopPagingPhysics.pageSpacing
+                    let isDirectCanvasInteractive = !viewModel.isCroppingPhoto && !viewModel.isSamplingPointColor && !viewModel.isPaintingMask
+                    let currentXOffset: CGFloat = (viewModel.isCroppingPhoto || viewModel.isSamplingPointColor)
+                        ? 0
+                        : (panOffset.width + (isDirectCanvasInteractive ? pagingOffset : 0))
+                    let currentYOffset: CGFloat = (viewModel.isCroppingPhoto || viewModel.isSamplingPointColor)
+                        ? 0
+                        : panOffset.height
 
                     ZStack {
+                        if isDirectCanvasInteractive, let prevItem = viewModel.previousMediaItem, pagingOffset > 0.5 {
+                            DevelopNeighborPreviewCard(
+                                item: prevItem,
+                                image: viewModel.developPreviewImage(for: prevItem.id),
+                                padding: 6
+                            )
+                            .frame(width: proxy.size.width, height: proxy.size.height)
+                            .offset(x: pagingOffset - pageStep)
+                        }
+
                         Image(uiImage: previewImage)
                             .resizable()
                             .aspectRatio(contentMode: .fit)
                             .frame(width: imageRect.width, height: imageRect.height)
                             .position(x: imageRect.midX, y: imageRect.midY)
-                            .scaleEffect(viewModel.isCroppingPhoto ? 1.0 : zoomScale)
-                            .offset(viewModel.isCroppingPhoto ? .zero : panOffset)
+                            .scaleEffect((viewModel.isCroppingPhoto || viewModel.isSamplingPointColor) ? 1.0 : zoomScale)
+                            .offset(x: currentXOffset, y: currentYOffset)
+
+                        if isDirectCanvasInteractive, let nextItem = viewModel.nextMediaItem, pagingOffset < -0.5 {
+                            DevelopNeighborPreviewCard(
+                                item: nextItem,
+                                image: viewModel.developPreviewImage(for: nextItem.id),
+                                padding: 6
+                            )
+                            .frame(width: proxy.size.width, height: proxy.size.height)
+                            .offset(x: pagingOffset + pageStep)
+                        }
 
                         if viewModel.isCroppingPhoto, let dims = viewModel.rotatedPhotoDimensions() {
                             RuleOfThirdsCropOverlay(
@@ -176,78 +246,185 @@ struct PhotoDevelopView: View {
                                 imageRect: imageRect,
                                 aspectRatio: viewModel.photoGrade.cropAspect,
                                 sourceAspect: dims.height > 0 ? Double(dims.width) / Double(dims.height) : 1.5,
-                                accent: accent,
+                                accent: VeyoTheme.accent,
                                 onCommit: { committed in
                                     viewModel.updatePhotoCrop(committed)
                                 }
                             )
+                        } else if viewModel.isSamplingPointColor {
+                            PointColorLoupeOverlay(
+                                previewImage: previewImage,
+                                imageRect: imageRect,
+                                containerSize: proxy.size,
+                                onSampled: { hsl in
+                                    viewModel.addPointColorSwatch(hsl: hsl)
+                                }
+                            )
+                        } else if viewModel.isPaintingMask {
+                            BrushCanvasGestureView(
+                                zoomScale: $zoomScale,
+                                lastZoomScale: $lastZoomScale,
+                                panOffset: $panOffset,
+                                lastPanOffset: $lastPanOffset,
+                                containerSize: proxy.size,
+                                onBrushBegan: { screenPt in
+                                    brushCursorPoint = screenPt
+                                    if let norm = normalizedSourcePoint(
+                                        screenPoint: screenPt,
+                                        containerSize: proxy.size,
+                                        imageRect: imageRect
+                                    ) {
+                                        viewModel.beginMaskBrushStroke(at: norm)
+                                    }
+                                },
+                                onBrushMoved: { screenPt in
+                                    brushCursorPoint = screenPt
+                                    if let norm = normalizedSourcePoint(
+                                        screenPoint: screenPt,
+                                        containerSize: proxy.size,
+                                        imageRect: imageRect
+                                    ) {
+                                        viewModel.appendMaskBrushPoint(norm)
+                                    }
+                                },
+                                onBrushEnded: {
+                                    brushCursorPoint = nil
+                                    viewModel.endMaskBrushStroke()
+                                },
+                                onBrushTapped: { screenPt in
+                                    if let norm = normalizedSourcePoint(
+                                        screenPoint: screenPt,
+                                        containerSize: proxy.size,
+                                        imageRect: imageRect
+                                    ) {
+                                        viewModel.beginMaskBrushStroke(at: norm)
+                                        viewModel.endMaskBrushStroke()
+                                    }
+                                }
+                            )
+                            .frame(width: proxy.size.width, height: proxy.size.height)
+
+                            if let cursor = brushCursorPoint {
+                                let diameter = brushScreenDiameter(imageRect: imageRect)
+                                Circle()
+                                    .stroke(
+                                        viewModel.brushMode == .add ? VeyoTheme.maskOverlay : VeyoTheme.textPrimary,
+                                        style: StrokeStyle(
+                                            lineWidth: 1.6,
+                                            dash: viewModel.brushMode == .subtract ? [5, 4] : []
+                                        )
+                                    )
+                                    .frame(width: diameter, height: diameter)
+                                    .position(cursor)
+                                    .allowsHitTesting(false)
+                            }
+                        } else if !viewModel.isCroppingPhoto {
+                            PhotoCanvasGestureView(
+                                zoomScale: $zoomScale,
+                                lastZoomScale: $lastZoomScale,
+                                panOffset: $panOffset,
+                                lastPanOffset: $lastPanOffset,
+                                containerSize: proxy.size,
+                                imageRect: imageRect,
+                                hasPrevious: viewModel.hasPreviousMediaItem,
+                                hasNext: viewModel.hasNextMediaItem,
+                                isPagingDisabled: isAnimatingPageCommit,
+                                onPagingChanged: { dampedX in
+                                    pagingOffset = dampedX
+                                },
+                                onPagingEnded: { rawX, velocityX in
+                                    commitPhotoPaging(rawX: rawX, velocityX: velocityX, canvasWidth: proxy.size.width)
+                                }
+                            )
+                            .frame(width: proxy.size.width, height: proxy.size.height)
                         }
                     }
                     .frame(width: proxy.size.width, height: proxy.size.height)
                     .clipped()
-                    .contentShape(Rectangle())
-                    .gesture(viewModel.isCroppingPhoto ? nil : zoomAndPanGestures(containerSize: proxy.size))
-                    .onTapGesture(count: 2) {
-                        guard !viewModel.isCroppingPhoto else { return }
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                            zoomScale = 1.0
-                            lastZoomScale = 1.0
-                            panOffset = .zero
-                            lastPanOffset = .zero
-                        }
-                    }
-                    .onLongPressGesture(
-                        minimumDuration: 0.16,
-                        maximumDistance: 24,
-                        pressing: { pressing in
-                            guard !viewModel.isCroppingPhoto else { return }
-                            viewModel.setBeforeAfterHeld(pressing)
-                        },
-                        perform: {}
-                    )
                 }
 
-                if viewModel.activeClipAvailability == .available && !viewModel.isCroppingPhoto {
+                if viewModel.activeClipAvailability == .available && !viewModel.isCroppingPhoto && !viewModel.isSamplingPointColor && !viewModel.isPaintingMask {
+                    if viewModel.isBeforeAfterHeld {
+                        VStack {
+                            Text("原图")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(VeyoTheme.textPrimary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(VeyoTheme.surface.opacity(0.92), in: Capsule())
+                                .overlay(Capsule().stroke(VeyoTheme.accent, lineWidth: 1))
+                                .padding(.top, 10)
+                            Spacer()
+                        }
+                        .allowsHitTesting(false)
+                    }
+
                     VStack {
                         HStack {
-                            if viewModel.isBeforeAfterHeld {
-                                Text("原片 Before")
+                            if viewModel.isVisualizingPointColorRange &&
+                                ((activeDeckMode == .grade && viewModel.selectedGradeSubTab == .mixer) ||
+                                 (activeDeckMode == .mask && !viewModel.isPaintingMask && viewModel.selectedMaskSubTab == .mixer)) {
+                                Text("范围可视化")
                                     .font(.caption.weight(.bold))
-                                    .foregroundStyle(.black)
+                                    .foregroundStyle(VeyoTheme.onActivePill)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 5)
-                                    .background(Color.white.opacity(0.92), in: Capsule())
+                                    .background(VeyoTheme.activePill, in: Capsule())
                             } else if zoomScale > 1.05 {
                                 Text(String(format: "%.1f×", zoomScale))
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.white)
+                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(VeyoTheme.textPrimary)
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 4)
-                                    .background(.black.opacity(0.65), in: Capsule())
+                                    .background(VeyoTheme.surface.opacity(0.88), in: Capsule())
+                                    .overlay(Capsule().stroke(VeyoTheme.border, lineWidth: 1))
                             }
                             Spacer()
                         }
                         Spacer()
-                        HStack {
-                            Text("长按对比 · 双指缩放 · 左右滑切换")
+                        HStack(spacing: 8) {
+                            Text("双指缩放 · 左右滑切换")
                                 .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.55))
+                                .foregroundStyle(VeyoTheme.textSecondary)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
-                                .background(.black.opacity(0.45), in: Capsule())
+                                .background(VeyoTheme.surface.opacity(0.85), in: Capsule())
                                 .allowsHitTesting(false)
 
                             Spacer()
+
+                            Button {
+                                viewModel.toggleBeforeAfter()
+                            } label: {
+                                Image(systemName: "rectangle.lefthalf.inset.filled")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(viewModel.isBeforeAfterHeld ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                                    .frame(width: 32, height: 32)
+                                    .background(
+                                        viewModel.isBeforeAfterHeld
+                                            ? VeyoTheme.accent
+                                            : VeyoTheme.surface.opacity(0.88),
+                                        in: Circle()
+                                    )
+                                    .overlay(
+                                        Circle().stroke(
+                                            viewModel.isBeforeAfterHeld ? VeyoTheme.accent : VeyoTheme.border,
+                                            lineWidth: 1
+                                        )
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(viewModel.isBeforeAfterHeld ? "退出原图对比" : "对比原图")
 
                             Button {
                                 viewModel.enterFullscreenPreview()
                             } label: {
                                 Image(systemName: "arrow.up.left.and.arrow.down.right")
                                     .font(.caption.weight(.bold))
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(VeyoTheme.textPrimary)
                                     .frame(width: 32, height: 32)
-                                    .background(.black.opacity(0.58), in: Circle())
-                                    .overlay(Circle().stroke(.white.opacity(0.18), lineWidth: 1))
+                                    .background(VeyoTheme.surface.opacity(0.88), in: Circle())
+                                    .overlay(Circle().stroke(VeyoTheme.border, lineWidth: 1))
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("全屏预览")
@@ -258,34 +435,61 @@ struct PhotoDevelopView: View {
             } else if viewModel.isImporting {
                 VStack(spacing: 10) {
                     ProgressView()
-                        .tint(.white)
+                        .tint(VeyoTheme.accent)
                     Text("正在解码高像素照片...")
                         .font(.caption)
-                        .foregroundStyle(.white.opacity(0.75))
+                        .foregroundStyle(VeyoTheme.textSecondary)
                 }
             } else {
                 Text("暂无可显示照片")
                     .font(.caption)
-                    .foregroundStyle(.white.opacity(0.55))
+                    .foregroundStyle(VeyoTheme.textSecondary)
             }
 
             if viewModel.activeClipAvailability == .missing {
                 offlineOverlay
             }
 
-            if viewModel.isGeneratingMask {
+            if viewModel.isSamplingPointColor {
+                VStack {
+                    Text("在画面上按住拖动取色，松手完成")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(VeyoTheme.surface.opacity(0.92), in: Capsule())
+                        .overlay(Capsule().stroke(VeyoTheme.border, lineWidth: 1))
+                        .padding(.top, 12)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+            } else if viewModel.isPaintingMask {
+                VStack {
+                    Text("单指涂抹 · 双指缩放/平移（\(viewModel.brushStyle.title)）")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(VeyoTheme.surface.opacity(0.92), in: Capsule())
+                        .overlay(Capsule().stroke(VeyoTheme.border, lineWidth: 1))
+                        .padding(.top, 12)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+            } else if viewModel.isGeneratingMask {
                 VStack {
                     HStack(spacing: 6) {
                         ProgressView()
                             .controlSize(.small)
-                            .tint(.white)
+                            .tint(VeyoTheme.accent)
                         Text("生成遮罩中…")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(VeyoTheme.textPrimary)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
-                    .background(.black.opacity(0.72), in: Capsule())
+                    .background(VeyoTheme.surface.opacity(0.92), in: Capsule())
+                    .overlay(Capsule().stroke(VeyoTheme.border, lineWidth: 1))
                     .padding(.top, 12)
                     Spacer()
                 }
@@ -295,51 +499,47 @@ struct PhotoDevelopView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(viewModel.activeClipAvailability == .missing ? Color.red.opacity(0.6) : Color.white.opacity(0.08), lineWidth: 1)
+                .stroke(viewModel.activeClipAvailability == .missing ? VeyoTheme.warningAmber.opacity(0.75) : VeyoTheme.border, lineWidth: 1)
         )
     }
 
-    private func zoomAndPanGestures(containerSize: CGSize) -> some Gesture {
-        let magnify = MagnifyGesture()
-            .onChanged { value in
-                let next = min(max(lastZoomScale * value.magnification, 1.0), 5.0)
-                zoomScale = next
-                if next <= 1.01 {
-                    panOffset = .zero
-                }
-            }
-            .onEnded { _ in
-                lastZoomScale = zoomScale
-                if zoomScale <= 1.02 {
-                    zoomScale = 1.0
-                    lastZoomScale = 1.0
-                    panOffset = .zero
-                    lastPanOffset = .zero
-                }
-            }
+    private func commitPhotoPaging(rawX: CGFloat, velocityX: CGFloat, canvasWidth: CGFloat) {
+        let predictedX = rawX + velocityX * DevelopPagingPhysics.flickLookaheadSeconds
+        let dir = DevelopPagingPhysics.commitDirection(
+            rawX: rawX,
+            predictedX: predictedX,
+            canvasWidth: canvasWidth,
+            hasPrevious: viewModel.hasPreviousMediaItem,
+            hasNext: viewModel.hasNextMediaItem
+        )
 
-        let drag = DragGesture(minimumDistance: 16)
-            .onChanged { value in
-                guard zoomScale > 1.02 else { return }
-                let maxX = containerSize.width * (zoomScale - 1.0) * 0.5
-                let maxY = containerSize.height * (zoomScale - 1.0) * 0.5
-                let tx = min(max(lastPanOffset.width + value.translation.width, -maxX), maxX)
-                let ty = min(max(lastPanOffset.height + value.translation.height, -maxY), maxY)
-                panOffset = CGSize(width: tx, height: ty)
+        guard dir != 0 else {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                pagingOffset = 0
             }
-            .onEnded { value in
-                if zoomScale > 1.02 {
-                    lastPanOffset = panOffset
-                } else if zoomScale <= 1.01 && !viewModel.isCroppingPhoto {
-                    let dx = value.translation.width
-                    let dy = value.translation.height
-                    if abs(dx) > 60 && abs(dx) > abs(dy) * 1.5 {
-                        viewModel.navigateRelative(offset: dx < 0 ? 1 : -1)
-                    }
-                }
-            }
+            return
+        }
 
-        return SimultaneousGesture(magnify, drag)
+        let targetOffset = dir > 0
+            ? -(canvasWidth + DevelopPagingPhysics.pageSpacing)
+            : (canvasWidth + DevelopPagingPhysics.pageSpacing)
+        isAnimatingPageCommit = true
+
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.90), completionCriteria: .logicallyComplete) {
+            pagingOffset = targetOffset
+        } completion: {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                viewModel.navigateRelative(offset: dir)
+                pagingOffset = 0
+                zoomScale = 1.0
+                lastZoomScale = 1.0
+                panOffset = .zero
+                lastPanOffset = .zero
+                isAnimatingPageCommit = false
+            }
+        }
     }
 
     private func aspectFitRect(imageSize: CGSize, in container: CGSize, padding: CGFloat) -> CGRect {
@@ -367,166 +567,491 @@ struct PhotoDevelopView: View {
         return VStack(spacing: viewModel.isDevelopDrawerExpanded ? 10 : 0) {
             DevelopDrawerGrabber(
                 isExpanded: viewModel.isDevelopDrawerExpanded,
-                collapsedTitle: "调色 / 裁切 / 遮罩 / 评分",
+                collapsedTitle: "调色 / 裁切 / 遮罩 / 预设 / 评分",
                 onSetExpanded: { expanded in
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                    withAnimation(.developPanelSpring) {
                         viewModel.setDevelopDrawerExpanded(expanded)
                     }
                 }
             )
 
             if viewModel.isDevelopDrawerExpanded {
-                HStack(spacing: 5) {
-                    ForEach(PhotoDeckMode.allCases) { mode in
-                        let selected = activeDeckMode == mode
-                        Button {
-                            selectPhotoDeckMode(mode)
-                        } label: {
-                            Label(mode.title, systemImage: mode.icon)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(selected ? .black : .white.opacity(0.8))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 6)
-                                .background(
-                                    selected ? accent : Color.white.opacity(0.08),
-                                    in: Capsule()
+                VStack(spacing: 10) {
+                    HStack(spacing: 6) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 4) {
+                                ForEach(PhotoDeckMode.allCases) { mode in
+                                    let selected = activeDeckMode == mode
+                                    Button {
+                                        selectPhotoDeckMode(mode)
+                                    } label: {
+                                        Label(mode.title, systemImage: mode.icon)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(selected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 6)
+                                            .background {
+                                                if selected {
+                                                    Capsule()
+                                                        .fill(VeyoTheme.activePill)
+                                                        .matchedGeometryEffect(id: "photoDeckModePill", in: deckModeNamespace)
+                                                } else {
+                                                    Capsule()
+                                                        .fill(VeyoTheme.controlSurface)
+                                                }
+                                            }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(mode != .rating && !isEditingAvailable)
+                                }
+                            }
+                        }
+
+                        if activeDeckMode == .crop {
+                            Button {
+                                viewModel.rotatePhoto90Degrees()
+                            } label: {
+                                Label("旋转 90°", systemImage: "rotate.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(VeyoTheme.textPrimary)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 6)
+                                    .background(VeyoTheme.controlSurface, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!isEditingAvailable)
+
+                            Button("重置") {
+                                viewModel.resetPhotoCrop()
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(viewModel.photoGrade.hasCropOrRotation ? VeyoTheme.accent : VeyoTheme.textMuted)
+                            .disabled(!isEditingAvailable || !viewModel.photoGrade.hasCropOrRotation)
+                        } else if activeDeckMode == .grade && viewModel.selectedGradeSubTab == .basic {
+                            Button("重置调色") {
+                                viewModel.resetPhotoBasicParameters()
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(viewModel.photoGrade.hasBasicAdjustments ? VeyoTheme.destructive : VeyoTheme.textMuted)
+                            .disabled(!isEditingAvailable || !viewModel.photoGrade.hasBasicAdjustments)
+                        } else if activeDeckMode == .mask && viewModel.isGeneratingMask {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(VeyoTheme.accent)
+                        }
+                    }
+
+                    switch activeDeckMode {
+                    case .grade:
+                        VStack(spacing: 10) {
+                            gradeSubTabPicker(
+                                selection: viewModel.selectedGradeSubTab,
+                                namespace: gradeSubTabNamespace
+                            ) { subTab in
+                                withAnimation(.developPanelSpring) {
+                                    viewModel.setGradeSubTab(subTab)
+                                }
+                            }
+
+                            switch viewModel.selectedGradeSubTab {
+                            case .basic:
+                                basicAdjustmentsSection(
+                                    value: Binding(
+                                        get: { viewModel.photoGrade.value(for: viewModel.selectedPhotoParameter) },
+                                        set: { viewModel.updateSelectedPhotoParameterValue($0) }
+                                    ),
+                                    onResetParameter: { viewModel.resetSelectedPhotoParameter() },
+                                    resetLabel: "重置当前参数",
+                                    isModified: { abs(viewModel.photoGrade.value(for: $0)) > 0.001 }
                                 )
+                                .transition(.opacity)
+                            case .curve:
+                                PhotoToneCurvePanelView(
+                                    toneCurve: Binding(
+                                        get: { viewModel.photoGrade.toneCurve },
+                                        set: { viewModel.setGlobalToneCurve($0) }
+                                    ),
+                                    activeChannel: $viewModel.selectedCurveChannel,
+                                    histogram: viewModel.activePhotoHistogram,
+                                    onCommit: { viewModel.commitPhotoParameterEdit() }
+                                )
+                                .transition(.opacity)
+                            case .mixer:
+                                PhotoColorMixerPanelView(
+                                    colorMixer: Binding(
+                                        get: { viewModel.photoGrade.colorMixer },
+                                        set: { viewModel.setGlobalColorMixer($0) }
+                                    ),
+                                    pointColor: Binding(
+                                        get: { viewModel.photoGrade.pointColor },
+                                        set: { viewModel.setGlobalPointColor($0) }
+                                    ),
+                                    selectedHSLBand: $viewModel.selectedHSLBand,
+                                    selectedPointColorID: $viewModel.selectedPointColorID,
+                                    isSamplingPointColor: viewModel.isSamplingPointColor,
+                                    isVisualizingPointColorRange: viewModel.isVisualizingPointColorRange,
+                                    onToggleSamplingPointColor: { viewModel.setSamplingPointColor($0) },
+                                    onToggleVisualizeRange: { viewModel.toggleVisualizePointColorRange() },
+                                    onSelectPointColorSwatch: { viewModel.selectPointColorSwatch(id: $0) },
+                                    onDeletePointColorSwatch: { viewModel.deletePointColorSwatch(id: $0) },
+                                    onResetPointColor: { viewModel.resetAllPointColor() },
+                                    onCommit: { viewModel.commitPhotoParameterEdit() }
+                                )
+                                .transition(.opacity)
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .disabled(mode != .rating && !isEditingAvailable)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    if activeDeckMode == .crop {
-                        Button {
-                            viewModel.rotatePhoto90Degrees()
-                        } label: {
-                            Label("旋转 90°", systemImage: "rotate.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 6)
-                                .background(Color.white.opacity(0.1), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
                         .disabled(!isEditingAvailable)
-
-                        Button("重置") {
-                            viewModel.resetPhotoCrop()
-                        }
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(viewModel.photoGrade.hasCropOrRotation ? accent : .white.opacity(0.35))
-                        .disabled(!isEditingAvailable || !viewModel.photoGrade.hasCropOrRotation)
-                    } else if activeDeckMode == .grade {
-                        Button("重置调色") {
-                            viewModel.resetPhotoBasicParameters()
-                        }
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(viewModel.photoGrade.hasBasicAdjustments ? .red.opacity(0.9) : .white.opacity(0.35))
-                        .disabled(!isEditingAvailable || !viewModel.photoGrade.hasBasicAdjustments)
-                    } else if activeDeckMode == .mask && viewModel.isGeneratingMask {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(.white)
+                        .opacity(isEditingAvailable ? 1.0 : 0.45)
+                        .transition(.opacity)
+                    case .crop:
+                        cropToolbar
+                            .disabled(!isEditingAvailable)
+                            .opacity(isEditingAvailable ? 1.0 : 0.45)
+                            .transition(.opacity)
+                    case .mask:
+                        maskToolbar
+                            .disabled(!isEditingAvailable)
+                            .opacity(isEditingAvailable ? 1.0 : 0.45)
+                            .transition(.opacity)
+                    case .presets:
+                        presetsToolbar
+                            .disabled(!isEditingAvailable)
+                            .opacity(isEditingAvailable ? 1.0 : 0.45)
+                            .transition(.opacity)
+                    case .rating:
+                        DevelopRatingPanelView(
+                            rating: viewModel.activeItemRating,
+                            isEnabled: viewModel.selectedClipID != nil,
+                            onSetRating: { viewModel.setActiveItemRating($0) }
+                        )
+                        .transition(.opacity)
                     }
                 }
-
-                switch activeDeckMode {
-                case .grade:
-                    basicGradingToolbar
-                        .disabled(!isEditingAvailable)
-                        .opacity(isEditingAvailable ? 1.0 : 0.45)
-                case .crop:
-                    cropToolbar
-                        .disabled(!isEditingAvailable)
-                        .opacity(isEditingAvailable ? 1.0 : 0.45)
-                case .mask:
-                    maskToolbar
-                        .disabled(!isEditingAvailable)
-                        .opacity(isEditingAvailable ? 1.0 : 0.45)
-                case .rating:
-                    DevelopRatingPanelView(
-                        rating: viewModel.activeItemRating,
-                        isEnabled: viewModel.selectedClipID != nil,
-                        onSetRating: { viewModel.setActiveItemRating($0) }
-                    )
-                }
+                .clipped()
+                .transition(.opacity)
             }
         }
         .padding(.horizontal, 12)
         .padding(.top, 4)
         .padding(.bottom, viewModel.isDevelopDrawerExpanded ? 12 : 4)
-        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                .stroke(VeyoTheme.border, lineWidth: 1)
         )
     }
 
     private func selectPhotoDeckMode(_ mode: PhotoDeckMode) {
-        activeDeckMode = mode
-        if mode == .crop {
-            withAnimation(.easeInOut(duration: 0.15)) {
+        let didChangeMode = activeDeckMode != mode
+        withAnimation(.developPanelSpring) {
+            activeDeckMode = mode
+            if didChangeMode {
+                if viewModel.isSamplingPointColor {
+                    viewModel.setSamplingPointColor(false)
+                }
+                if viewModel.isVisualizingPointColorRange {
+                    viewModel.toggleVisualizePointColorRange()
+                }
+            }
+            if mode == .crop {
                 zoomScale = 1.0
                 lastZoomScale = 1.0
                 panOffset = .zero
                 lastPanOffset = .zero
+                viewModel.togglePhotoCropMode(true)
+            } else {
+                viewModel.togglePhotoCropMode(false)
             }
-            viewModel.togglePhotoCropMode(true)
-        } else {
-            viewModel.togglePhotoCropMode(false)
+            viewModel.setPhotoMaskEditing(mode == .mask)
         }
-        viewModel.setPhotoMaskEditing(mode == .mask)
     }
 
-    private var basicGradingToolbar: some View {
+    private var presetThumbTaskKey: String {
+        let clipKey = viewModel.selectedClipID?.uuidString ?? "none"
+        let proxyKey = viewModel.activePhotoProxyClipID?.uuidString ?? "loading"
+        let crop = viewModel.photoGrade.crop
+        let userIDs = viewModel.userPresets.map(\.id).joined(separator: ",")
+        return "\(activeDeckMode == .presets)|\(clipKey)|\(proxyKey)|\(viewModel.photoGrade.rotationQuarterTurns)|\(crop.x)|\(crop.y)|\(crop.width)|\(crop.height)|\(userIDs)"
+    }
+
+    private var presetsToolbar: some View {
+        let activeID = viewModel.photoGrade.activePresetID
+        let hasActivePreset = activeID != nil
+        let intensityPercent = Int((viewModel.photoGrade.presetIntensity * 100.0).rounded())
+        let thumbs: [String: UIImage] = (viewModel.presetThumbnailsClipID == viewModel.selectedClipID)
+            ? viewModel.presetThumbnails
+            : [:]
+
+        return VStack(spacing: 10) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    presetCardButton(
+                        title: "原图",
+                        badge: nil,
+                        thumbnail: thumbs[PhotoPreset.originalID],
+                        isSelected: activeID == nil,
+                        systemIcon: nil
+                    ) {
+                        viewModel.applyOriginalPreset()
+                    }
+
+                    presetCardButton(
+                        title: "智能优化",
+                        badge: nil,
+                        thumbnail: thumbs[PhotoPreset.autoEnhanceID],
+                        isSelected: activeID == PhotoPreset.autoEnhanceID,
+                        systemIcon: "bolt.fill",
+                        isBusy: viewModel.isComputingAutoEnhance
+                    ) {
+                        viewModel.applyAutoEnhancePreset()
+                    }
+
+                    ForEach(viewModel.builtInPresets) { preset in
+                        presetCardButton(
+                            title: preset.name,
+                            badge: preset.subtitle,
+                            thumbnail: thumbs[preset.id],
+                            isSelected: activeID == preset.id,
+                            systemIcon: nil
+                        ) {
+                            viewModel.applyPhotoPreset(preset)
+                        }
+                    }
+
+                    ForEach(viewModel.userPresets) { preset in
+                        presetCardButton(
+                            title: preset.name,
+                            badge: "自定",
+                            thumbnail: thumbs[preset.id],
+                            isSelected: activeID == preset.id,
+                            systemIcon: nil
+                        ) {
+                            viewModel.applyPhotoPreset(preset)
+                        }
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                viewModel.deleteUserPreset(id: preset.id)
+                            } label: {
+                                Label("删除预设", systemImage: "trash")
+                            }
+                        }
+                    }
+
+                    Button {
+                        newPresetName = ""
+                        isShowingSavePresetAlert = true
+                    } label: {
+                        VStack(spacing: 4) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(VeyoTheme.controlSurface)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                                            .foregroundStyle(VeyoTheme.textMuted)
+                                    )
+                                Image(systemName: "plus")
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundStyle(VeyoTheme.accent)
+                            }
+                            .frame(width: 58, height: 58)
+
+                            Text("存为预设")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                                .lineLimit(1)
+                        }
+                        .frame(width: 62)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.vertical, 2)
+            }
+
+            HStack(spacing: 10) {
+                Text("强度")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(hasActivePreset ? VeyoTheme.textSecondary : VeyoTheme.textMuted)
+
+                VeyoPrecisionSlider(
+                    value: Binding(
+                        get: { hasActivePreset ? viewModel.photoGrade.presetIntensity : 1.0 },
+                        set: { viewModel.updatePresetIntensity($0) }
+                    ),
+                    range: 0.0...1.0,
+                    step: 0.01,
+                    onEditingChanged: { editing in
+                        if !editing {
+                            viewModel.commitPhotoParameterEdit()
+                        }
+                    }
+                )
+                .disabled(!hasActivePreset)
+
+                Text(hasActivePreset ? "\(intensityPercent)%" : "—")
+                    .font(.system(.caption, design: .monospaced).weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(hasActivePreset ? VeyoTheme.accent : VeyoTheme.textMuted)
+                    .frame(width: 38, alignment: .trailing)
+            }
+            .opacity(hasActivePreset ? 1.0 : 0.45)
+        }
+    }
+
+    private func presetCardButton(
+        title: String,
+        badge: String?,
+        thumbnail: UIImage?,
+        isSelected: Bool,
+        systemIcon: String?,
+        isBusy: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(VeyoTheme.canvas)
+
+                    if let thumbnail {
+                        Image(uiImage: thumbnail)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: 58, height: 58)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    } else {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(VeyoTheme.textMuted)
+                    }
+
+                    if isBusy {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(VeyoTheme.canvas.opacity(0.65))
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(VeyoTheme.accent)
+                    } else if let systemIcon {
+                        Image(systemName: systemIcon)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(VeyoTheme.onAccent)
+                            .padding(5)
+                            .background(VeyoTheme.accent, in: Circle())
+                    } else if let badge, !badge.isEmpty {
+                        VStack {
+                            Spacer()
+                            HStack {
+                                Text(badge)
+                                    .font(.system(size: 8, weight: .bold))
+                                    .foregroundStyle(VeyoTheme.textPrimary)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1.5)
+                                    .background(VeyoTheme.canvas.opacity(0.82), in: Capsule())
+                                Spacer()
+                            }
+                            .padding(3)
+                        }
+                    }
+                }
+                .frame(width: 58, height: 58)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(isSelected ? VeyoTheme.accent : VeyoTheme.border, lineWidth: isSelected ? 2 : 1)
+                )
+
+                Text(title)
+                    .font(.system(size: 10, weight: isSelected ? .bold : .medium))
+                    .foregroundStyle(isSelected ? VeyoTheme.accent : VeyoTheme.textSecondary)
+                    .lineLimit(1)
+            }
+            .frame(width: 62)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func gradeSubTabPicker(
+        selection: PhotoGradeSubTab,
+        namespace: Namespace.ID,
+        onSelect: @escaping (PhotoGradeSubTab) -> Void
+    ) -> some View {
+        HStack(spacing: 4) {
+            ForEach(PhotoGradeSubTab.allCases) { subTab in
+                let selected = selection == subTab
+                Button {
+                    onSelect(subTab)
+                } label: {
+                    Text(subTab.title)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(selected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                        .background {
+                            if selected {
+                                Capsule()
+                                    .fill(VeyoTheme.activePill)
+                                    .matchedGeometryEffect(id: "subTabPill", in: namespace)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2)
+        .background(VeyoTheme.canvas.opacity(0.65), in: Capsule())
+        .overlay(Capsule().stroke(VeyoTheme.border, lineWidth: 1))
+    }
+
+    private func basicAdjustmentsSection(
+        value: Binding<Double>,
+        onResetParameter: @escaping () -> Void,
+        resetLabel: String,
+        onDragStart: (() -> Void)? = nil,
+        isModified: @escaping (PhotoGradeParameter) -> Bool
+    ) -> some View {
         let param = viewModel.selectedPhotoParameter
-        let currentValue = viewModel.photoGrade.value(for: param)
+        let currentValue = value.wrappedValue
 
         return VStack(spacing: 10) {
             HStack {
                 Label(param.title, systemImage: param.systemImage)
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(VeyoTheme.textPrimary)
 
                 Spacer()
 
                 Text(param.formattedValue(currentValue))
                     .font(.system(.subheadline, design: .monospaced).weight(.semibold))
-                    .foregroundStyle(accent)
+                    .monospacedDigit()
+                    .foregroundStyle(VeyoTheme.accent)
 
                 Button {
-                    viewModel.resetSelectedPhotoParameter()
+                    onResetParameter()
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(abs(currentValue) > 0.001 ? .white : .white.opacity(0.3))
+                        .foregroundStyle(abs(currentValue) > 0.001 ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
                         .padding(6)
-                        .background(Color.white.opacity(0.08), in: Circle())
+                        .background(VeyoTheme.controlSurface, in: Circle())
                 }
                 .disabled(abs(currentValue) <= 0.001)
-                .accessibilityLabel("重置当前参数")
+                .accessibilityLabel(resetLabel)
             }
 
-            Slider(
-                value: Binding(
-                    get: { viewModel.photoGrade.value(for: viewModel.selectedPhotoParameter) },
-                    set: { viewModel.updateSelectedPhotoParameterValue($0) }
-                ),
-                in: param.range,
+            VeyoPrecisionSlider(
+                value: value,
+                range: param.range,
                 step: param.step,
                 onEditingChanged: { editing in
-                    if !editing {
+                    if editing {
+                        onDragStart?()
+                    } else {
                         viewModel.commitPhotoParameterEdit()
                     }
                 }
             )
-            .tint(accent)
 
-            photoParameterStrip { item in
-                abs(viewModel.photoGrade.value(for: item)) > 0.001
-            }
+            photoParameterStrip(isModified: isModified)
         }
     }
 
@@ -545,13 +1070,13 @@ struct PhotoDevelopView: View {
                             Text(item.title)
                                 .font(.caption2.weight(isSelected ? .semibold : .regular))
                             Circle()
-                                .fill(modified ? accent : Color.clear)
+                                .fill(modified ? VeyoTheme.accent : Color.clear)
                                 .frame(width: 4, height: 4)
                         }
                         .frame(width: 56, height: 54)
-                        .foregroundStyle(isSelected ? .black : .white.opacity(0.82))
+                        .foregroundStyle(isSelected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
                         .background(
-                            isSelected ? Color.white : Color.white.opacity(0.08),
+                            isSelected ? VeyoTheme.activePill : VeyoTheme.controlSurface,
                             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                         )
                     }
@@ -563,9 +1088,7 @@ struct PhotoDevelopView: View {
     }
 
     private var maskToolbar: some View {
-        let param = viewModel.selectedPhotoParameter
-
-        return VStack(spacing: 10) {
+        VStack(spacing: 10) {
             // Row A: existing mask capsules + Add Mask menu
             HStack(spacing: 8) {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -585,15 +1108,15 @@ struct PhotoDevelopView: View {
                                             .font(.system(size: 9, weight: .bold))
                                             .padding(.horizontal, 4)
                                             .padding(.vertical, 1)
-                                            .background(selected ? Color.black.opacity(0.18) : Color.white.opacity(0.16), in: Capsule())
+                                            .background(selected ? VeyoTheme.onActivePill.opacity(0.16) : VeyoTheme.canvas.opacity(0.55), in: Capsule())
                                     }
                                 }
-                                .foregroundStyle(selected ? .black : .white.opacity(0.88))
+                                .foregroundStyle(selected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
                                 .opacity(layer.isEnabled ? 1.0 : 0.45)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
                                 .background(
-                                    selected ? Color.white : Color.white.opacity(0.09),
+                                    selected ? VeyoTheme.activePill : VeyoTheme.controlSurface,
                                     in: Capsule()
                                 )
                             }
@@ -614,10 +1137,10 @@ struct PhotoDevelopView: View {
                 } label: {
                     Label("添加遮罩", systemImage: "plus")
                         .font(.caption2.weight(.bold))
-                        .foregroundStyle(.black)
+                        .foregroundStyle(VeyoTheme.onAccent)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(accent, in: Capsule())
+                        .background(VeyoTheme.accent, in: Capsule())
                 }
                 .disabled(viewModel.isGeneratingMask)
             }
@@ -625,12 +1148,10 @@ struct PhotoDevelopView: View {
             if viewModel.photoGrade.masks.isEmpty {
                 Text("点击「+ 添加遮罩」，AI 自动识别主体 / 人物 / 背景 / 天空")
                     .font(.caption)
-                    .foregroundStyle(.white.opacity(0.55))
+                    .foregroundStyle(VeyoTheme.textSecondary)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 18)
             } else if let layer = viewModel.selectedMaskLayer {
-                let currentValue = layer.adjustments.value(for: param)
-
                 // Row B: Mask quick actions
                 HStack(spacing: 6) {
                     Button {
@@ -638,10 +1159,10 @@ struct PhotoDevelopView: View {
                     } label: {
                         Label("遮罩预览", systemImage: viewModel.isMaskOverlayVisible ? "eye.fill" : "eye.slash")
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(viewModel.isMaskOverlayVisible ? .black : .white.opacity(0.85))
+                            .foregroundStyle(viewModel.isMaskOverlayVisible ? VeyoTheme.textPrimary : VeyoTheme.textSecondary)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 5)
-                            .background(viewModel.isMaskOverlayVisible ? Color.red.opacity(0.85) : Color.white.opacity(0.08), in: Capsule())
+                            .background(viewModel.isMaskOverlayVisible ? VeyoTheme.maskOverlay : VeyoTheme.controlSurface, in: Capsule())
                     }
                     .buttonStyle(.plain)
 
@@ -650,10 +1171,10 @@ struct PhotoDevelopView: View {
                     } label: {
                         Label("反选", systemImage: "circle.lefthalf.filled")
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(layer.isInverted ? .black : .white.opacity(0.85))
+                            .foregroundStyle(layer.isInverted ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 5)
-                            .background(layer.isInverted ? accent : Color.white.opacity(0.08), in: Capsule())
+                            .background(layer.isInverted ? VeyoTheme.activePill : VeyoTheme.controlSurface, in: Capsule())
                     }
                     .buttonStyle(.plain)
 
@@ -662,75 +1183,302 @@ struct PhotoDevelopView: View {
                     } label: {
                         Label(layer.isEnabled ? "启用" : "已停用", systemImage: "power")
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(layer.isEnabled ? .white : .white.opacity(0.5))
-                            .padding(.horizontal, 9)
+                            .foregroundStyle(layer.isEnabled ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                            .padding(.horizontal, 8)
                             .padding(.vertical, 5)
-                            .background(layer.isEnabled ? Color.white.opacity(0.14) : Color.white.opacity(0.05), in: Capsule())
+                            .background(layer.isEnabled ? VeyoTheme.controlSurface : VeyoTheme.canvas.opacity(0.55), in: Capsule())
                     }
                     .buttonStyle(.plain)
 
-                    Spacer(minLength: 4)
+                    Button {
+                        withAnimation(.developPanelSpring) {
+                            viewModel.setMaskBrushMode(!viewModel.isPaintingMask)
+                        }
+                    } label: {
+                        Label("画笔", systemImage: "paintbrush.pointed.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(viewModel.isPaintingMask ? VeyoTheme.onAccent : VeyoTheme.textSecondary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(viewModel.isPaintingMask ? VeyoTheme.accent : VeyoTheme.controlSurface, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer(minLength: 2)
 
                     Button {
                         viewModel.deleteSelectedMask()
                     } label: {
                         Image(systemName: "trash")
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.red.opacity(0.92))
+                            .foregroundStyle(VeyoTheme.destructive)
                             .padding(6)
-                            .background(Color.red.opacity(0.14), in: Circle())
+                            .background(VeyoTheme.destructive.opacity(0.15), in: Circle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("删除遮罩")
                 }
 
-                // Row C: Local adjustment slider + parameter icons
-                HStack {
-                    Label(param.title, systemImage: param.systemImage)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
+                if viewModel.isPaintingMask {
+                    maskBrushToolbar(layer: layer)
+                        .transition(.opacity)
+                } else {
+                    VStack(spacing: 10) {
+                        // Row C: Local Basic | Curve | Color Mixer sub-tabs
+                        gradeSubTabPicker(
+                            selection: viewModel.selectedMaskSubTab,
+                            namespace: maskSubTabNamespace
+                        ) { subTab in
+                            withAnimation(.developPanelSpring) {
+                                viewModel.setMaskSubTab(subTab)
+                            }
+                        }
 
-                    Spacer()
-
-                    Text(param.formattedValue(currentValue))
-                        .font(.system(.subheadline, design: .monospaced).weight(.semibold))
-                        .foregroundStyle(accent)
-
-                    Button {
-                        viewModel.resetSelectedMaskParameter()
-                    } label: {
-                        Image(systemName: "arrow.counterclockwise")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(abs(currentValue) > 0.001 ? .white : .white.opacity(0.3))
-                            .padding(6)
-                            .background(Color.white.opacity(0.08), in: Circle())
-                    }
-                    .disabled(abs(currentValue) <= 0.001)
-                    .accessibilityLabel("重置当前遮罩参数")
-                }
-
-                Slider(
-                    value: Binding(
-                        get: { viewModel.selectedMaskLayer?.adjustments.value(for: viewModel.selectedPhotoParameter) ?? 0 },
-                        set: { viewModel.updateSelectedMaskParameterValue($0) }
-                    ),
-                    in: param.range,
-                    step: param.step,
-                    onEditingChanged: { editing in
-                        if editing {
-                            viewModel.beginMaskAdjustmentDrag()
-                        } else {
-                            viewModel.commitPhotoParameterEdit()
+                        switch viewModel.selectedMaskSubTab {
+                        case .basic:
+                            basicAdjustmentsSection(
+                                value: Binding(
+                                    get: { viewModel.selectedMaskLayer?.adjustments.value(for: viewModel.selectedPhotoParameter) ?? 0 },
+                                    set: { viewModel.updateSelectedMaskParameterValue($0) }
+                                ),
+                                onResetParameter: { viewModel.resetSelectedMaskParameter() },
+                                resetLabel: "重置当前遮罩参数",
+                                onDragStart: { viewModel.beginMaskAdjustmentDrag() },
+                                isModified: { abs(layer.adjustments.value(for: $0)) > 0.001 }
+                            )
+                            .transition(.opacity)
+                        case .curve:
+                            PhotoToneCurvePanelView(
+                                toneCurve: Binding(
+                                    get: { viewModel.selectedMaskLayer?.adjustments.toneCurve ?? .default },
+                                    set: { viewModel.setSelectedMaskToneCurve($0) }
+                                ),
+                                activeChannel: $viewModel.selectedCurveChannel,
+                                histogram: viewModel.activePhotoHistogram,
+                                onCommit: { viewModel.commitPhotoParameterEdit() }
+                            )
+                            .transition(.opacity)
+                        case .mixer:
+                            PhotoColorMixerPanelView(
+                                colorMixer: Binding(
+                                    get: { viewModel.selectedMaskLayer?.adjustments.colorMixer ?? .default },
+                                    set: { viewModel.setSelectedMaskColorMixer($0) }
+                                ),
+                                pointColor: Binding(
+                                    get: { viewModel.selectedMaskLayer?.adjustments.pointColor ?? .default },
+                                    set: { viewModel.setSelectedMaskPointColor($0) }
+                                ),
+                                selectedHSLBand: $viewModel.selectedHSLBand,
+                                selectedPointColorID: $viewModel.selectedMaskPointColorID,
+                                isSamplingPointColor: viewModel.isSamplingPointColor,
+                                isVisualizingPointColorRange: viewModel.isVisualizingPointColorRange,
+                                onToggleSamplingPointColor: { viewModel.setSamplingPointColor($0) },
+                                onToggleVisualizeRange: { viewModel.toggleVisualizePointColorRange() },
+                                onSelectPointColorSwatch: { viewModel.selectMaskPointColorSwatch(id: $0) },
+                                onDeletePointColorSwatch: { viewModel.deleteMaskPointColorSwatch(id: $0) },
+                                onResetPointColor: { viewModel.resetSelectedMaskPointColor() },
+                                onCommit: { viewModel.commitPhotoParameterEdit() }
+                            )
+                            .transition(.opacity)
                         }
                     }
-                )
-                .tint(accent)
-
-                photoParameterStrip { item in
-                    abs(layer.adjustments.value(for: item)) > 0.001
+                    .transition(.opacity)
                 }
             }
         }
+    }
+
+    private func maskBrushToolbar(layer: PhotoMaskLayer) -> some View {
+        VStack(spacing: 10) {
+            // Row 1: [+ 添加 | - 擦除] + [精细抠 | 智能抠] + 完成
+            HStack(spacing: 6) {
+                HStack(spacing: 2) {
+                    ForEach(MaskBrushMode.allCases) { mode in
+                        let selected = viewModel.brushMode == mode
+                        Button {
+                            viewModel.brushMode = mode
+                        } label: {
+                            Text(mode.title)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(selected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(
+                                    selected ? VeyoTheme.activePill : Color.clear,
+                                    in: Capsule()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(2)
+                .background(VeyoTheme.controlSurface, in: Capsule())
+
+                HStack(spacing: 2) {
+                    ForEach(MaskBrushStyle.allCases) { style in
+                        let selected = viewModel.brushStyle == style
+                        Button {
+                            viewModel.brushStyle = style
+                        } label: {
+                            Text(style.title)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(selected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(selected ? VeyoTheme.activePill : Color.clear, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(2)
+                .background(VeyoTheme.controlSurface, in: Capsule())
+
+                Spacer(minLength: 2)
+
+                Button {
+                    withAnimation(.developPanelSpring) {
+                        viewModel.setMaskBrushMode(false)
+                    }
+                } label: {
+                    Text("完成")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(VeyoTheme.onAccent)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(VeyoTheme.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            // Row 2: Size + Feather / Tolerance
+            VStack(spacing: 6) {
+                HStack(spacing: 8) {
+                    Text("大小")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                        .frame(width: 32, alignment: .leading)
+                    VeyoPrecisionSlider(value: $viewModel.brushRadius, range: 0.01...0.16, step: 0.002)
+                    Text("\(Int((viewModel.brushRadius * 1000).rounded()))")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                        .frame(width: 30, alignment: .trailing)
+                }
+
+                if viewModel.brushStyle == .smart {
+                    HStack(spacing: 8) {
+                        Text("容差")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                            .frame(width: 32, alignment: .leading)
+                        VeyoPrecisionSlider(value: $viewModel.brushTolerance, range: 0.05...1.0, step: 0.01)
+                        Text("\(Int((viewModel.brushTolerance * 100).rounded()))%")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        Text("羽化")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                            .frame(width: 32, alignment: .leading)
+                        VeyoPrecisionSlider(value: $viewModel.brushFeather, range: 0.0...1.0, step: 0.02)
+                        Text("\(Int((viewModel.brushFeather * 100).rounded()))%")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+            }
+
+            // Row 3: Undo + Clear
+            HStack(spacing: 10) {
+                Button {
+                    viewModel.undoLastMaskStroke()
+                } label: {
+                    Label("撤销上一笔", systemImage: "arrow.uturn.backward")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(layer.strokes.isEmpty ? VeyoTheme.textMuted : VeyoTheme.textPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(VeyoTheme.controlSurface, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(layer.strokes.isEmpty)
+
+                Button {
+                    viewModel.clearSelectedMaskStrokes()
+                } label: {
+                    Label("清空笔迹", systemImage: "eraser")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(layer.strokes.isEmpty ? VeyoTheme.textMuted : VeyoTheme.destructive)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(VeyoTheme.controlSurface, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(layer.strokes.isEmpty)
+
+                Spacer()
+
+                Text("\(layer.strokes.count) 笔")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(VeyoTheme.textSecondary)
+            }
+        }
+    }
+
+    private func normalizedSourcePoint(
+        screenPoint: CGPoint,
+        containerSize: CGSize,
+        imageRect: CGRect
+    ) -> MaskNormalizedPoint? {
+        guard imageRect.width > 1, imageRect.height > 1, zoomScale > 0.01 else { return nil }
+        let unpannedX = screenPoint.x - panOffset.width
+        let unpannedY = screenPoint.y - panOffset.height
+        let centerX = containerSize.width * 0.5
+        let centerY = containerSize.height * 0.5
+        let unscaledX = centerX + (unpannedX - centerX) / zoomScale
+        let unscaledY = centerY + (unpannedY - centerY) / zoomScale
+
+        let uCrop = min(max(Double((unscaledX - imageRect.minX) / imageRect.width), 0.0), 1.0)
+        let vCrop = min(max(Double((unscaledY - imageRect.minY) / imageRect.height), 0.0), 1.0)
+
+        let crop = viewModel.photoGrade.crop
+        let uRot = crop.x + uCrop * crop.width
+        let vRot = crop.y + vCrop * crop.height
+
+        let turns = ((viewModel.photoGrade.rotationQuarterTurns % 4) + 4) % 4
+        let sx: Double
+        let sy: Double
+        switch turns {
+        case 1:
+            sx = vRot
+            sy = 1.0 - uRot
+        case 2:
+            sx = 1.0 - uRot
+            sy = 1.0 - vRot
+        case 3:
+            sx = 1.0 - vRot
+            sy = uRot
+        default:
+            sx = uRot
+            sy = vRot
+        }
+        return MaskNormalizedPoint(x: sx, y: sy)
+    }
+
+    private func brushScreenDiameter(imageRect: CGRect) -> CGFloat {
+        guard let dims = viewModel.rotatedPhotoDimensions(), dims.width > 0 else {
+            return max(12, CGFloat(viewModel.brushRadius) * 2.0 * max(imageRect.width, imageRect.height) * zoomScale)
+        }
+        let cropW = max(0.05, CGFloat(viewModel.photoGrade.crop.width))
+        let screenPerPx = imageRect.width / (cropW * CGFloat(dims.width))
+        let radiusPx = CGFloat(viewModel.brushRadius) * CGFloat(max(dims.width, dims.height))
+        return max(10, radiusPx * 2.0 * screenPerPx * zoomScale)
     }
 
     private var cropToolbar: some View {
@@ -740,7 +1488,7 @@ struct PhotoDevelopView: View {
                     let out = viewModel.photoGrade.crop.croppedDimensions(sourceWidth: dims.width, sourceHeight: dims.height)
                     Text("输出尺寸：\(out.width) × \(out.height)")
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.75))
+                        .foregroundStyle(VeyoTheme.textSecondary)
                 }
                 Spacer()
                 Button {
@@ -749,10 +1497,10 @@ struct PhotoDevelopView: View {
                 } label: {
                     Text("完成裁切")
                         .font(.caption.weight(.bold))
-                        .foregroundStyle(.black)
+                        .foregroundStyle(VeyoTheme.onAccent)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 5)
-                        .background(accent, in: Capsule())
+                        .background(VeyoTheme.accent, in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
@@ -765,12 +1513,12 @@ struct PhotoDevelopView: View {
                             viewModel.setPhotoCropAspect(aspect)
                         } label: {
                             Text(aspect.title)
-                                .font(.caption.weight(selected ? .bold : .medium))
-                                .foregroundStyle(selected ? .black : .white.opacity(0.82))
+                                .font(.caption.monospacedDigit().weight(selected ? .bold : .medium))
+                                .foregroundStyle(selected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
                                 .padding(.horizontal, 13)
                                 .padding(.vertical, 8)
                                 .background(
-                                    selected ? Color.white : Color.white.opacity(0.08),
+                                    selected ? VeyoTheme.activePill : VeyoTheme.controlSurface,
                                     in: Capsule()
                                 )
                         }
@@ -847,7 +1595,7 @@ private struct RuleOfThirdsCropOverlay: View {
             Canvas { context, _ in
                 var border = Path()
                 border.addRect(rect)
-                context.stroke(border, with: .color(.white.opacity(0.92)), lineWidth: 1.5)
+                context.stroke(border, with: .color(VeyoTheme.textPrimary.opacity(0.92)), lineWidth: 1.5)
 
                 var grid = Path()
                 for step in [1.0 / 3.0, 2.0 / 3.0] {
@@ -859,7 +1607,7 @@ private struct RuleOfThirdsCropOverlay: View {
                     grid.move(to: CGPoint(x: rect.minX, y: gy))
                     grid.addLine(to: CGPoint(x: rect.maxX, y: gy))
                 }
-                context.stroke(grid, with: .color(.white.opacity(0.38)), lineWidth: 0.8)
+                context.stroke(grid, with: .color(VeyoTheme.textPrimary.opacity(0.38)), lineWidth: 0.8)
             }
             .allowsHitTesting(false)
 
@@ -895,10 +1643,10 @@ private struct RuleOfThirdsCropOverlay: View {
                 RoundedRectangle(cornerRadius: 3, style: .continuous)
                     .fill(accent)
                     .frame(width: 12, height: 12)
-                    .overlay(RoundedRectangle(cornerRadius: 3).stroke(.white, lineWidth: 1.5))
+                    .overlay(RoundedRectangle(cornerRadius: 3).stroke(VeyoTheme.textPrimary, lineWidth: 1.5))
             } else {
                 Capsule()
-                    .fill(Color.white.opacity(0.9))
+                    .fill(VeyoTheme.textPrimary.opacity(0.9))
                     .frame(width: 10, height: 10)
             }
         }
@@ -993,5 +1741,521 @@ private struct RuleOfThirdsCropOverlay: View {
         }
 
         return NormalizedCropRect(x: left, y: top, width: w, height: h)
+    }
+}
+
+// MARK: - Dual-Touch Brush Canvas Overlay (1-Finger Paint, 2-Finger Zoom/Pan)
+
+private struct BrushCanvasGestureView: UIViewRepresentable {
+    @Binding var zoomScale: CGFloat
+    @Binding var lastZoomScale: CGFloat
+    @Binding var panOffset: CGSize
+    @Binding var lastPanOffset: CGSize
+    let containerSize: CGSize
+    let onBrushBegan: (CGPoint) -> Void
+    let onBrushMoved: (CGPoint) -> Void
+    let onBrushEnded: () -> Void
+    let onBrushTapped: (CGPoint) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.backgroundColor = .clear
+        view.isMultipleTouchEnabled = true
+
+        let singlePan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSinglePan(_:)))
+        singlePan.minimumNumberOfTouches = 1
+        singlePan.maximumNumberOfTouches = 1
+        singlePan.delegate = context.coordinator
+
+        let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap(_:)))
+        singleTap.numberOfTouchesRequired = 1
+        singleTap.numberOfTapsRequired = 1
+        singleTap.require(toFail: singlePan)
+
+        let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
+        pinch.delegate = context.coordinator
+
+        let twoFingerPan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTwoFingerPan(_:)))
+        twoFingerPan.minimumNumberOfTouches = 2
+        twoFingerPan.maximumNumberOfTouches = 2
+        twoFingerPan.delegate = context.coordinator
+
+        context.coordinator.singlePan = singlePan
+        context.coordinator.pinch = pinch
+        context.coordinator.twoFingerPan = twoFingerPan
+
+        view.addGestureRecognizer(singlePan)
+        view.addGestureRecognizer(singleTap)
+        view.addGestureRecognizer(pinch)
+        view.addGestureRecognizer(twoFingerPan)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.parent = self
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: BrushCanvasGestureView
+        weak var singlePan: UIPanGestureRecognizer?
+        weak var pinch: UIPinchGestureRecognizer?
+        weak var twoFingerPan: UIPanGestureRecognizer?
+        private var isStrokeActive = false
+
+        init(_ parent: BrushCanvasGestureView) {
+            self.parent = parent
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            let isNavA = (gestureRecognizer === pinch || gestureRecognizer === twoFingerPan)
+            let isNavB = (otherGestureRecognizer === pinch || otherGestureRecognizer === twoFingerPan)
+            return isNavA && isNavB
+        }
+
+        @objc func handleSingleTap(_ gesture: UITapGestureRecognizer) {
+            guard gesture.state == .ended, let view = gesture.view else { return }
+            parent.onBrushTapped(gesture.location(in: view))
+        }
+
+        @objc func handleSinglePan(_ gesture: UIPanGestureRecognizer) {
+            guard let view = gesture.view else { return }
+            switch gesture.state {
+            case .began:
+                guard gesture.numberOfTouches == 1 else { return }
+                isStrokeActive = true
+                parent.onBrushBegan(gesture.location(in: view))
+            case .changed:
+                guard isStrokeActive else { return }
+                if gesture.numberOfTouches != 1 {
+                    isStrokeActive = false
+                    parent.onBrushEnded()
+                    return
+                }
+                parent.onBrushMoved(gesture.location(in: view))
+            case .ended, .cancelled, .failed:
+                if isStrokeActive {
+                    isStrokeActive = false
+                    parent.onBrushEnded()
+                }
+            default:
+                break
+            }
+        }
+
+        @objc func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+            switch gesture.state {
+            case .began:
+                if isStrokeActive {
+                    isStrokeActive = false
+                    parent.onBrushEnded()
+                }
+            case .changed:
+                let next = min(max(parent.lastZoomScale * gesture.scale, 1.0), 5.0)
+                parent.zoomScale = next
+                if next <= 1.01 {
+                    parent.panOffset = .zero
+                } else {
+                    parent.panOffset = clampedPan(parent.panOffset, for: next)
+                }
+            case .ended, .cancelled, .failed:
+                if parent.zoomScale <= 1.02 {
+                    parent.zoomScale = 1.0
+                    parent.lastZoomScale = 1.0
+                    parent.panOffset = .zero
+                    parent.lastPanOffset = .zero
+                } else {
+                    parent.lastZoomScale = parent.zoomScale
+                    parent.lastPanOffset = parent.panOffset
+                }
+            default:
+                break
+            }
+        }
+
+        @objc func handleTwoFingerPan(_ gesture: UIPanGestureRecognizer) {
+            guard let view = gesture.view else { return }
+            switch gesture.state {
+            case .began:
+                if isStrokeActive {
+                    isStrokeActive = false
+                    parent.onBrushEnded()
+                }
+            case .changed:
+                guard parent.zoomScale > 1.02 else { return }
+                let delta = gesture.translation(in: view)
+                let next = CGSize(
+                    width: parent.lastPanOffset.width + delta.x,
+                    height: parent.lastPanOffset.height + delta.y
+                )
+                parent.panOffset = clampedPan(next, for: parent.zoomScale)
+            case .ended, .cancelled, .failed:
+                parent.lastPanOffset = parent.panOffset
+            default:
+                break
+            }
+        }
+
+        private func clampedPan(_ offset: CGSize, for zoom: CGFloat) -> CGSize {
+            let maxX = max(0, parent.containerSize.width * (zoom - 1.0) * 0.5)
+            let maxY = max(0, parent.containerSize.height * (zoom - 1.0) * 0.5)
+            return CGSize(
+                width: min(max(offset.width, -maxX), maxX),
+                height: min(max(offset.height, -maxY), maxY)
+            )
+        }
+    }
+}
+
+// MARK: - Shared 3-Slot Paging Physics & Neighbor Preview Card
+
+enum DevelopPagingPhysics {
+    static let pageSpacing: CGFloat = 16
+    static let edgeDamping: CGFloat = 0.28
+    static let commitThresholdFraction: CGFloat = 0.28
+    static let flickLookaheadSeconds: CGFloat = 0.20
+
+    static func dampedOffset(rawX: CGFloat, hasPrevious: Bool, hasNext: Bool) -> CGFloat {
+        if rawX > 0 && !hasPrevious {
+            return rawX * edgeDamping
+        }
+        if rawX < 0 && !hasNext {
+            return rawX * edgeDamping
+        }
+        return rawX
+    }
+
+    static func commitDirection(
+        rawX: CGFloat,
+        predictedX: CGFloat,
+        canvasWidth: CGFloat,
+        hasPrevious: Bool,
+        hasNext: Bool
+    ) -> Int {
+        let threshold = max(48, canvasWidth * commitThresholdFraction)
+        if (rawX < -threshold || predictedX < -threshold) && hasNext {
+            return 1
+        }
+        if (rawX > threshold || predictedX > threshold) && hasPrevious {
+            return -1
+        }
+        return 0
+    }
+}
+
+struct DevelopNeighborPreviewCard: View {
+    let item: MediaBinItem
+    let image: UIImage?
+    let padding: CGFloat
+    var backgroundColor: Color = VeyoTheme.canvas
+
+    var body: some View {
+        ZStack {
+            backgroundColor
+
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .padding(padding)
+            } else {
+                ProgressView()
+                    .tint(VeyoTheme.accent)
+            }
+
+            if item.assetType == .video {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(VeyoTheme.textPrimary)
+                    .frame(width: 52, height: 52)
+                    .background(VeyoTheme.surface.opacity(0.75), in: Circle())
+                    .overlay(Circle().stroke(VeyoTheme.border, lineWidth: 1))
+            }
+        }
+        .clipped()
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - Photo Canvas Gesture Overlay (1/2-Finger Pan, Anchor Pinch-Zoom, Interactive 1:1 Paging)
+
+struct PhotoCanvasGestureView: UIViewRepresentable {
+    @Binding var zoomScale: CGFloat
+    @Binding var lastZoomScale: CGFloat
+    @Binding var panOffset: CGSize
+    @Binding var lastPanOffset: CGSize
+    let containerSize: CGSize
+    let imageRect: CGRect
+    let hasPrevious: Bool
+    let hasNext: Bool
+    let isPagingDisabled: Bool
+    let onPagingChanged: (CGFloat) -> Void
+    let onPagingEnded: (CGFloat, CGFloat) -> Void
+    var onSingleTap: (() -> Void)? = nil
+    var onSwipeDownDismiss: (() -> Void)? = nil
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.backgroundColor = .clear
+        view.isMultipleTouchEnabled = true
+
+        let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
+        pinch.delegate = context.coordinator
+
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
+        pan.minimumNumberOfTouches = 1
+        pan.maximumNumberOfTouches = 2
+        pan.delegate = context.coordinator
+
+        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        doubleTap.numberOfTouchesRequired = 1
+
+        context.coordinator.pinch = pinch
+        context.coordinator.pan = pan
+
+        view.addGestureRecognizer(pinch)
+        view.addGestureRecognizer(pan)
+        view.addGestureRecognizer(doubleTap)
+
+        if onSingleTap != nil {
+            let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap(_:)))
+            singleTap.numberOfTapsRequired = 1
+            singleTap.numberOfTouchesRequired = 1
+            singleTap.require(toFail: doubleTap)
+            view.addGestureRecognizer(singleTap)
+        }
+
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.parent = self
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: PhotoCanvasGestureView
+        weak var pinch: UIPinchGestureRecognizer?
+        weak var pan: UIPanGestureRecognizer?
+
+        private var lastPanTouchCount = 0
+        private var panStartedUnzoomedSingleFinger = false
+        private var pagingAxisLocked = false
+        private var verticalDismissCandidate = false
+        private var unzoomedSwipeTranslation: CGSize = .zero
+
+        init(_ parent: PhotoCanvasGestureView) {
+            self.parent = parent
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            let isA = (gestureRecognizer === pinch || gestureRecognizer === pan)
+            let isB = (otherGestureRecognizer === pinch || otherGestureRecognizer === pan)
+            return isA && isB
+        }
+
+        @objc func handleSingleTap(_ gesture: UITapGestureRecognizer) {
+            guard gesture.state == .ended else { return }
+            parent.onSingleTap?()
+        }
+
+        @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+            guard gesture.state == .ended, parent.zoomScale > 1.01 else { return }
+            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                parent.zoomScale = 1.0
+                parent.lastZoomScale = 1.0
+                parent.panOffset = .zero
+                parent.lastPanOffset = .zero
+            }
+        }
+
+        @objc func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+            guard let view = gesture.view else { return }
+            switch gesture.state {
+            case .began:
+                panStartedUnzoomedSingleFinger = false
+                if pagingAxisLocked {
+                    pagingAxisLocked = false
+                    parent.onPagingEnded(0, 0)
+                }
+                verticalDismissCandidate = false
+                gesture.scale = 1.0
+            case .changed:
+                guard gesture.numberOfTouches >= 2 else {
+                    gesture.scale = 1.0
+                    return
+                }
+                let scaleDelta = gesture.scale
+                gesture.scale = 1.0
+
+                let oldScale = parent.zoomScale
+                let nextScale = min(max(oldScale * scaleDelta, 1.0), 5.0)
+                let ratio = oldScale > 0.001 ? nextScale / oldScale : 1.0
+
+                parent.zoomScale = nextScale
+                parent.lastZoomScale = nextScale
+
+                if nextScale <= 1.01 {
+                    parent.panOffset = .zero
+                    parent.lastPanOffset = .zero
+                } else {
+                    let center = CGPoint(x: parent.containerSize.width * 0.5, y: parent.containerSize.height * 0.5)
+                    let anchor = gesture.location(in: view)
+                    let relX = anchor.x - center.x
+                    let relY = anchor.y - center.y
+                    let nextOffset = CGSize(
+                        width: parent.panOffset.width * ratio + relX * (1.0 - ratio),
+                        height: parent.panOffset.height * ratio + relY * (1.0 - ratio)
+                    )
+                    let clamped = clampedPan(nextOffset, for: nextScale)
+                    parent.panOffset = clamped
+                    parent.lastPanOffset = clamped
+                }
+            case .ended, .cancelled, .failed:
+                if parent.zoomScale <= 1.01 {
+                    parent.zoomScale = 1.0
+                    parent.lastZoomScale = 1.0
+                    parent.panOffset = .zero
+                    parent.lastPanOffset = .zero
+                } else {
+                    let clamped = clampedPan(parent.panOffset, for: parent.zoomScale)
+                    parent.panOffset = clamped
+                    parent.lastPanOffset = clamped
+                    parent.lastZoomScale = parent.zoomScale
+                }
+            default:
+                break
+            }
+        }
+
+        @objc func handlePan(_ gesture: UIPanGestureRecognizer) {
+            guard let view = gesture.view else { return }
+            switch gesture.state {
+            case .began:
+                lastPanTouchCount = gesture.numberOfTouches
+                panStartedUnzoomedSingleFinger = (
+                    parent.zoomScale <= 1.01 &&
+                    gesture.numberOfTouches == 1 &&
+                    !parent.isPagingDisabled
+                )
+                pagingAxisLocked = false
+                verticalDismissCandidate = false
+                unzoomedSwipeTranslation = .zero
+                gesture.setTranslation(.zero, in: view)
+            case .changed:
+                let touchCount = gesture.numberOfTouches
+                let delta = gesture.translation(in: view)
+                gesture.setTranslation(.zero, in: view)
+
+                if touchCount != lastPanTouchCount {
+                    lastPanTouchCount = touchCount
+                    if touchCount != 1 {
+                        panStartedUnzoomedSingleFinger = false
+                        if pagingAxisLocked {
+                            pagingAxisLocked = false
+                            parent.onPagingEnded(0, 0)
+                        }
+                        verticalDismissCandidate = false
+                    }
+                    return
+                }
+
+                if parent.zoomScale > 1.01 {
+                    panStartedUnzoomedSingleFinger = false
+                    if pagingAxisLocked {
+                        pagingAxisLocked = false
+                        parent.onPagingEnded(0, 0)
+                    }
+                    let next = CGSize(
+                        width: parent.panOffset.width + delta.x,
+                        height: parent.panOffset.height + delta.y
+                    )
+                    let clamped = clampedPan(next, for: parent.zoomScale)
+                    parent.panOffset = clamped
+                    parent.lastPanOffset = clamped
+                } else if panStartedUnzoomedSingleFinger && touchCount == 1 {
+                    unzoomedSwipeTranslation.width += delta.x
+                    unzoomedSwipeTranslation.height += delta.y
+
+                    if !pagingAxisLocked && !verticalDismissCandidate {
+                        let dist = hypot(unzoomedSwipeTranslation.width, unzoomedSwipeTranslation.height)
+                        if dist > 8 {
+                            if abs(unzoomedSwipeTranslation.width) > abs(unzoomedSwipeTranslation.height) * 1.15 {
+                                pagingAxisLocked = true
+                            } else if parent.onSwipeDownDismiss != nil,
+                                      unzoomedSwipeTranslation.height > 0,
+                                      abs(unzoomedSwipeTranslation.height) > abs(unzoomedSwipeTranslation.width) * 1.15 {
+                                verticalDismissCandidate = true
+                            } else {
+                                panStartedUnzoomedSingleFinger = false
+                            }
+                        }
+                    }
+
+                    if pagingAxisLocked {
+                        let damped = DevelopPagingPhysics.dampedOffset(
+                            rawX: unzoomedSwipeTranslation.width,
+                            hasPrevious: parent.hasPrevious,
+                            hasNext: parent.hasNext
+                        )
+                        parent.onPagingChanged(damped)
+                    }
+                } else {
+                    panStartedUnzoomedSingleFinger = false
+                }
+            case .ended:
+                if pagingAxisLocked && parent.zoomScale <= 1.01 {
+                    let velocityX = gesture.velocity(in: view).x
+                    parent.onPagingEnded(unzoomedSwipeTranslation.width, velocityX)
+                } else if verticalDismissCandidate &&
+                            parent.zoomScale <= 1.01 &&
+                            unzoomedSwipeTranslation.height > 90 &&
+                            abs(unzoomedSwipeTranslation.height) > abs(unzoomedSwipeTranslation.width) * 1.4 {
+                    parent.onSwipeDownDismiss?()
+                }
+                lastPanTouchCount = 0
+                panStartedUnzoomedSingleFinger = false
+                pagingAxisLocked = false
+                verticalDismissCandidate = false
+                unzoomedSwipeTranslation = .zero
+                parent.lastPanOffset = parent.panOffset
+            case .cancelled, .failed:
+                if pagingAxisLocked {
+                    parent.onPagingEnded(0, 0)
+                }
+                lastPanTouchCount = 0
+                panStartedUnzoomedSingleFinger = false
+                pagingAxisLocked = false
+                verticalDismissCandidate = false
+                unzoomedSwipeTranslation = .zero
+                parent.lastPanOffset = parent.panOffset
+            default:
+                break
+            }
+        }
+
+        private func clampedPan(_ offset: CGSize, for zoom: CGFloat) -> CGSize {
+            let maxX = max(0, (parent.imageRect.width * zoom - parent.containerSize.width) * 0.5)
+            let maxY = max(0, (parent.imageRect.height * zoom - parent.containerSize.height) * 0.5)
+            return CGSize(
+                width: min(max(offset.width, -maxX), maxX),
+                height: min(max(offset.height, -maxY), maxY)
+            )
+        }
     }
 }

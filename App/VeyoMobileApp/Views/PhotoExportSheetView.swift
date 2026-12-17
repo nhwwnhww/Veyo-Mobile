@@ -4,49 +4,99 @@ import VeyoMobileCore
 struct PhotoExportSheetView: View {
     @Bindable var viewModel: DarkroomViewModel
     @State private var isShowingShareSheet = false
-
-    private let accent = Color(red: 0.96, green: 0.56, blue: 0.22)
+    @State private var isShowingExportSettings = false
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("照片格式") {
-                    Picker("导出格式", selection: $viewModel.photoExportFormat) {
-                        ForEach(PhotoExportFormat.allCases) { fmt in
-                            Text(fmt.title).tag(fmt)
+                Section("快捷预设") {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(ExportPresetKind.builtInPresets) { kind in
+                                let active = viewModel.exportConfig.presetKind == kind
+                                Button {
+                                    withAnimation(.developPanelSpring) {
+                                        viewModel.selectExportPresetKind(kind)
+                                    }
+                                } label: {
+                                    Text(kind.shortTitle)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(active ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(active ? VeyoTheme.activePill : VeyoTheme.controlSurface, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            if viewModel.exportConfig.presetKind == .custom {
+                                Text("自定义")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(VeyoTheme.onActivePill)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(VeyoTheme.activePill, in: Capsule())
+                            }
                         }
+                        .padding(.vertical, 2)
                     }
-                    .pickerStyle(.segmented)
                     .disabled(viewModel.isExporting)
 
-                    Text(viewModel.photoExportFormat.subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Button {
+                        isShowingExportSettings = true
+                    } label: {
+                        HStack {
+                            Label("自定义导出设置", systemImage: "gearshape")
+                            Spacer()
+                            Text("格式 / 尺寸 / 色彩 / EXIF")
+                                .font(.caption)
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                        }
+                    }
+                    .disabled(viewModel.isExporting)
                 }
+                .listRowBackground(VeyoTheme.surface)
 
                 Section("输出规格") {
+                    HStack {
+                        Text("格式与画质")
+                        Spacer()
+                        Text(viewModel.exportConfig.photoFormat.supportsCompressionQuality
+                             ? "\(viewModel.exportConfig.photoFormat.shortTitle) · \(viewModel.exportConfig.photoQualityPercent)%"
+                             : viewModel.exportConfig.photoFormat.title)
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                            .monospacedDigit()
+                    }
                     HStack {
                         Text("预计分辨率")
                         Spacer()
                         Text(expectedDimensionsLabel)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(VeyoTheme.textSecondary)
                             .monospacedDigit()
+                    }
+                    HStack {
+                        Text("色彩与元数据")
+                        Spacer()
+                        Text("\(viewModel.exportConfig.photoColorSpace.displayName) · \(viewModel.exportConfig.preserveEXIF ? "保留 EXIF" : "已去 EXIF")")
+                            .foregroundStyle(VeyoTheme.textSecondary)
                     }
                     if viewModel.activePhotoProxy?.decodeMode == .embeddedPreviewFallback {
                         Label("当前机身格式暂由内嵌预览导出", systemImage: "info.circle")
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(VeyoTheme.warningAmber)
                     }
                 }
+                .listRowBackground(VeyoTheme.surface)
 
                 if viewModel.isExporting {
                     Section("渲染进度") {
                         HStack(spacing: 12) {
                             ProgressView()
-                            Text("正在 GPU 全分辨率渲染并保留 EXIF...")
+                                .tint(VeyoTheme.accent)
+                            Text("正在 GPU 渲染输出照片...")
                                 .font(.subheadline)
                         }
                     }
+                    .listRowBackground(VeyoTheme.surface)
                 }
 
                 if let exportedURL = viewModel.exportedPhotoURL {
@@ -54,8 +104,8 @@ struct PhotoExportSheetView: View {
                         if let dims = viewModel.exportedPhotoDimensions {
                             let sizeStr = ByteCountFormatter.string(fromByteCount: viewModel.exportedPhotoSizeBytes, countStyle: .file)
                             Label("\(dims) · \(sizeStr)", systemImage: "checkmark.seal.fill")
-                                .foregroundStyle(.green)
-                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(VeyoTheme.success)
+                                .font(.subheadline.monospacedDigit().weight(.medium))
                         }
 
                         Button {
@@ -76,19 +126,23 @@ struct PhotoExportSheetView: View {
 
                         Text(exportedURL.lastPathComponent)
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(VeyoTheme.textSecondary)
                     }
+                    .listRowBackground(VeyoTheme.surface)
                 }
 
                 if let err = viewModel.exportErrorMessage {
                     Section {
                         Text(err)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(VeyoTheme.destructive)
                             .font(.caption)
                     }
+                    .listRowBackground(VeyoTheme.surface)
                 }
             }
-            .navigationTitle("导出全分辨率照片")
+            .scrollContentBackground(.hidden)
+            .background(VeyoTheme.canvas)
+            .navigationTitle("导出照片")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -103,7 +157,7 @@ struct PhotoExportSheetView: View {
                             viewModel.startPhotoExport()
                         }
                         .disabled(viewModel.isExporting)
-                        .tint(accent)
+                        .tint(VeyoTheme.accent)
                     }
                 }
             }
@@ -112,12 +166,19 @@ struct PhotoExportSheetView: View {
                     ShareSheetView(items: [url])
                 }
             }
+            .sheet(isPresented: $isShowingExportSettings) {
+                ExportSettingsSheetView(viewModel: viewModel)
+            }
         }
     }
 
     private var expectedDimensionsLabel: String {
         guard let dims = viewModel.rotatedPhotoDimensions() else { return "--" }
-        let out = viewModel.photoGrade.crop.croppedDimensions(sourceWidth: dims.width, sourceHeight: dims.height)
-        return "\(out.width) × \(out.height)"
+        let cropped = viewModel.photoGrade.crop.croppedDimensions(sourceWidth: dims.width, sourceHeight: dims.height)
+        let resized = viewModel.exportConfig.photoDimensionLimit.resolvedDimensions(
+            sourceWidth: cropped.width,
+            sourceHeight: cropped.height
+        )
+        return "\(resized.width) × \(resized.height)"
     }
 }

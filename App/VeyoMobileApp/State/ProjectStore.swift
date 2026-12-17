@@ -72,12 +72,26 @@ public enum ProjectStore {
         return project
     }
 
+    private static let persistQueue = DispatchQueue(label: "com.veyo.mobile.projectPersist", qos: .utility)
+
     public static func saveProject(_ project: VeyoProject) {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
         if let data = try? encoder.encode(project) {
             try? data.write(to: projectFileURL(for: project.id), options: [.atomic])
+        }
+    }
+
+    public static func saveProjectAsync(_ project: VeyoProject) {
+        let url = projectFileURL(for: project.id)
+        persistQueue.async {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.sortedKeys]
+            if let data = try? encoder.encode(project) {
+                try? data.write(to: url, options: [.atomic])
+            }
         }
     }
 

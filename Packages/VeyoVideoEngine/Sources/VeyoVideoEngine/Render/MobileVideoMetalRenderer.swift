@@ -1,3 +1,4 @@
+import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
@@ -28,7 +29,19 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         public static let applySoftRollOff  = GradingFlags(rawValue: 1 << 4)
         public static let hasBasicGrade     = GradingFlags(rawValue: 1 << 5)
         public static let clampUnormOutput  = GradingFlags(rawValue: 1 << 6)
+        public static let inputIsAppleLog   = GradingFlags(rawValue: 1 << 7)
+        public static let hasCustomLUT               = GradingFlags(rawValue: 1 << 8)
+        public static let hasBuiltInLook             = GradingFlags(rawValue: 1 << 9)
+        public static let hasToneCurve               = GradingFlags(rawValue: 1 << 10)
+        public static let hasColorMixer              = GradingFlags(rawValue: 1 << 11)
+        public static let hasPointColor              = GradingFlags(rawValue: 1 << 12)
+        public static let visualizePointColorRange = GradingFlags(rawValue: 1 << 13)
     }
+
+    private typealias Float4x8Tuple = (
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>
+    )
 
     private struct MobileGradingUniforms {
         var ycbcrToRGB: simd_float3x3
@@ -37,10 +50,23 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         var ycbcrParams1: SIMD4<Float>
         var primaryBasic0: SIMD4<Float>
         var primaryBasic1: SIMD4<Float>
+        var lutDomainMin: SIMD4<Float>
+        var lutDomainMax: SIMD4<Float>
         var flags: UInt32
         var rotationQuarterTurns: UInt32
         var isMirrored: UInt32
         var bypassGrading: UInt32
+        var builtInLookIndex: UInt32
+        var lutSize: UInt32
+        var lutIntensity: Float
+        var toneCurveRefineSat: Float
+        var pointColorCount: UInt32
+        var selectedPointColorIndex: Int32
+        var reserved0: UInt32
+        var reserved1: UInt32
+        var hslBands: Float4x8Tuple
+        var pointColorSamples: Float4x8Tuple
+        var pointColorShifts: Float4x8Tuple
     }
 
     private struct MobileViewportDisplayUniforms {
@@ -53,9 +79,163 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         var orientation: VideoDisplayOrientation = .upright
         var grade: MobileGradeConfiguration = .default
         var isBypassingGrading: Bool = false
+        var isVisualizingPointColorRange: Bool = false
+        var selectedPointColorIndex: Int32 = -1
         var backgroundGray: Float = MobileVideoMetalRenderer.defaultBackgroundGray
         var lastPixelBuffer: CVPixelBuffer?
         var lastPresentationTime: CMTime = .invalid
+    }
+
+    private final class ToneCurveTextureCache: @unchecked Sendable {
+        private let device: MTLDevice
+        private let lock = OSAllocatedUnfairLock<(settings: ToneCurveSettings?, texture: MTLTexture?)>(initialState: (nil, nil))
+        let dummyTexture: MTLTexture
+
+        init(device: MTLDevice) throws {
+            self.device = device
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba32Float,
+                width: 1,
+                height: 1,
+                mipmapped: false
+            )
+            desc.usage = [.shaderRead]
+            guard let dummy = device.makeTexture(descriptor: desc) else {
+                throw VideoEngineError.pipelineCreationFailed("Failed to allocate dummy tone curve texture.")
+            }
+            var identity: [Float] = [0, 0, 0, 0]
+            dummy.replace(
+                region: MTLRegionMake2D(0, 0, 1, 1),
+                mipmapLevel: 0,
+                withBytes: &identity,
+                bytesPerRow: MemoryLayout<Float>.stride * 4
+            )
+            self.dummyTexture = dummy
+        }
+
+        func texture(for settings: ToneCurveSettings) -> MTLTexture {
+            lock.withLockUnchecked { state in
+                if let existing = state.texture, state.settings == settings {
+                    return existing
+                }
+                let tex: MTLTexture
+                if let existing = state.texture {
+                    tex = existing
+                } else {
+                    let desc = MTLTextureDescriptor.texture2DDescriptor(
+                        pixelFormat: .rgba32Float,
+                        width: 256,
+                        height: 1,
+                        mipmapped: false
+                    )
+                    desc.usage = [.shaderRead]
+                    guard let created = device.makeTexture(descriptor: desc) else {
+                        return dummyTexture
+                    }
+                    created.label = "VeyoMobile.ToneCurveLUT"
+                    tex = created
+                }
+
+                let redSamples = Self.sampleChannel(settings.red)
+                let greenSamples = Self.sampleChannel(settings.green)
+                let blueSamples = Self.sampleChannel(settings.blue)
+                let rgbSamples = Self.sampleChannel(settings.rgb)
+
+                var buffer = [Float](repeating: 0, count: 256 * 4)
+                for i in 0..<256 {
+                    let base = i * 4
+                    buffer[base + 0] = redSamples[i]
+                    buffer[base + 1] = greenSamples[i]
+                    buffer[base + 2] = blueSamples[i]
+                    buffer[base + 3] = rgbSamples[i]
+                }
+                buffer.withUnsafeBytes { rawPtr in
+                    if let baseAddress = rawPtr.baseAddress {
+                        tex.replace(
+                            region: MTLRegionMake2D(0, 0, 256, 1),
+                            mipmapLevel: 0,
+                            withBytes: baseAddress,
+                            bytesPerRow: MemoryLayout<Float>.stride * 4 * 256
+                        )
+                    }
+                }
+                state.settings = settings
+                state.texture = tex
+                return tex
+            }
+        }
+
+        private static func sampleChannel(_ rawPoints: [ToneCurvePoint]) -> [Float] {
+            let pts = rawPoints.sorted { $0.x < $1.x }
+            let n = pts.count
+            guard n >= 2 else {
+                return (0..<256).map { Float($0) / 255.0 }
+            }
+
+            var secants = [Double](repeating: 0, count: n - 1)
+            for i in 0..<(n - 1) {
+                let dx = max(pts[i + 1].x - pts[i].x, 1e-6)
+                secants[i] = (pts[i + 1].y - pts[i].y) / dx
+            }
+
+            var tangents = [Double](repeating: 0, count: n)
+            tangents[0] = secants[0]
+            tangents[n - 1] = secants[n - 2]
+            if n > 2 {
+                for i in 1..<(n - 1) {
+                    if secants[i - 1] * secants[i] <= 0 {
+                        tangents[i] = 0
+                    } else {
+                        tangents[i] = 0.5 * (secants[i - 1] + secants[i])
+                    }
+                }
+            }
+
+            for i in 0..<(n - 1) {
+                let d = secants[i]
+                if abs(d) < 1e-7 {
+                    tangents[i] = 0
+                    tangents[i + 1] = 0
+                } else {
+                    let a = tangents[i] / d
+                    let b = tangents[i + 1] / d
+                    let r2 = a * a + b * b
+                    if r2 > 9.0 {
+                        let tau = 3.0 / sqrt(r2)
+                        tangents[i] = tau * a * d
+                        tangents[i + 1] = tau * b * d
+                    }
+                }
+            }
+
+            var result = [Float](repeating: 0, count: 256)
+            var seg = 0
+            for idx in 0..<256 {
+                let x = Double(idx) / 255.0
+                if x <= pts[0].x {
+                    result[idx] = Float(min(max(pts[0].y, 0.0), 1.0))
+                    continue
+                }
+                if x >= pts[n - 1].x {
+                    result[idx] = Float(min(max(pts[n - 1].y, 0.0), 1.0))
+                    continue
+                }
+                while seg + 1 < n - 1 && x > pts[seg + 1].x {
+                    seg += 1
+                }
+                let h = max(pts[seg + 1].x - pts[seg].x, 1e-6)
+                let t = min(max((x - pts[seg].x) / h, 0.0), 1.0)
+                let t2 = t * t
+                let t3 = t2 * t
+                let h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+                let h10 = t3 - 2.0 * t2 + t
+                let h01 = -2.0 * t3 + 3.0 * t2
+                let h11 = t3 - t2
+                let y = h00 * pts[seg].y + h10 * h * tangents[seg] + h01 * pts[seg + 1].y + h11 * h * tangents[seg + 1]
+                result[idx] = Float(min(max(y, 0.0), 1.0))
+            }
+            return result
+        }
     }
 
     private final class RetainedFrameObjects: @unchecked Sendable {
@@ -71,10 +251,14 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
     private let renderQueue = DispatchQueue(label: "com.veyo.mobile.metal", qos: .userInteractive)
     private var textureCache: CVMetalTextureCache?
     private let dummyChromaTexture: MTLTexture
+    private let lutCache: MetalLUTTextureCache
+    private let liveToneCurveCache: ToneCurveTextureCache
+    private let exportToneCurveCache: ToneCurveTextureCache
 
     /// Owned by main thread (`MTKViewDelegate` `draw(in:)`).
     private var gradedTexture: MTLTexture?
     private var drawFrameCounter: Int = 0
+    private var customLUTRetryCount: Int = 0
     private weak var attachedView: MTKView?
     private let stateLock = OSAllocatedUnfairLock<RenderState>(initialState: RenderState())
 
@@ -86,6 +270,9 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         self.commandQueue = queue
         self.shaderLibrary = try MobileShaderLibrary.shared(for: device)
         self.dummyChromaTexture = try Self.makeDummyChromaTexture(device: device)
+        self.lutCache = try MetalLUTTextureCache(device: device)
+        self.liveToneCurveCache = try ToneCurveTextureCache(device: device)
+        self.exportToneCurveCache = try ToneCurveTextureCache(device: device)
 
         var cache: CVMetalTextureCache?
         let status = CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
@@ -110,7 +297,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         view.colorPixelFormat = .rgba16Float
         view.framebufferOnly = false
         view.isPaused = true
-        view.enableSetNeedsDisplay = false
+        view.enableSetNeedsDisplay = true
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         if let metalLayer = view.layer as? CAMetalLayer {
             metalLayer.pixelFormat = .rgba16Float
@@ -132,12 +319,14 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
     }
 
     public func updateGrade(_ grade: MobileGradeConfiguration) {
-        let changed = stateLock.withLockUnchecked { state -> Bool in
-            guard state.grade != grade else { return false }
+        stateLock.withLockUnchecked { state in
             state.grade = grade
-            return true
         }
-        if changed { requestRedraw() }
+        requestRedraw()
+    }
+
+    public func forceRedraw() {
+        requestRedraw()
     }
 
     public func updateBypassGrading(_ bypass: Bool) {
@@ -147,6 +336,96 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
             return true
         }
         if changed { requestRedraw() }
+    }
+
+    public func updatePointColorVisualization(enabled: Bool, selectedIndex: Int) {
+        let clampedIdx: Int32 = (selectedIndex >= 0 && selectedIndex < PhotoPointColorSettings.maxSwatches)
+            ? Int32(selectedIndex)
+            : -1
+        let changed = stateLock.withLockUnchecked { state -> Bool in
+            guard state.isVisualizingPointColorRange != enabled || state.selectedPointColorIndex != clampedIdx else {
+                return false
+            }
+            state.isVisualizingPointColorRange = enabled
+            state.selectedPointColorIndex = clampedIdx
+            return true
+        }
+        if changed { requestRedraw() }
+    }
+
+    /// Captures the currently paused/active video frame as a graded sRGB `CGImage` for Point Color eyedropper sampling.
+    public func captureCurrentFrameForColorSampling() -> (cgImage: CGImage, aspect: CGFloat)? {
+        let snapshot = stateLock.withLockUnchecked { $0 }
+        guard let pixelBuffer = snapshot.lastPixelBuffer else { return nil }
+        let srcW = CVPixelBufferGetWidth(pixelBuffer)
+        let srcH = CVPixelBufferGetHeight(pixelBuffer)
+        let outDims = snapshot.orientation.displayDimensions(forWidth: srcW, height: srcH)
+        let width = max(1, outDims.width)
+        let height = max(1, outDims.height)
+
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferMetalCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+        ]
+        var outPB: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            attrs as CFDictionary,
+            &outPB
+        )
+        guard status == kCVReturnSuccess, let outPB else { return nil }
+
+        do {
+            try renderPixelBuffer(
+                pixelBuffer,
+                into: outPB,
+                outputMetalFormat: .bgra8Unorm,
+                grade: snapshot.grade,
+                orientation: snapshot.orientation,
+                clampUnormOutput: true
+            )
+        } catch {
+            return nil
+        }
+
+        CVPixelBufferLockBaseAddress(outPB, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(outPB, .readOnly) }
+        guard let baseAddress = CVPixelBufferGetBaseAddress(outPB) else { return nil }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(outPB)
+        let totalBytes = bytesPerRow * height
+        let copiedData = Data(bytes: baseAddress, count: totalBytes) as CFData
+        guard let provider = CGDataProvider(data: copiedData) else { return nil }
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue)
+        guard let cgImage = CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        ) else {
+            return nil
+        }
+        let aspect = CGFloat(width) / CGFloat(height)
+        return (cgImage, aspect)
+    }
+
+    public func preloadCustomLUT(id: String) {
+        lutCache.preload(presetID: id)
+        requestRedraw()
+    }
+
+    public func evictCachedLUT(id: String) {
+        lutCache.evict(presetID: id)
     }
 
     public func submitPixelBuffer(_ pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
@@ -184,7 +463,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
     private func markViewNeedsDisplay(_ view: MTKView?) {
         guard let view else { return }
         #if canImport(UIKit)
-        view.draw()
+        view.setNeedsDisplay()
         #else
         view.needsDisplay = true
         #endif
@@ -202,6 +481,9 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
             return
         }
         guard inFlightSemaphore.wait(timeout: .now()) == .success else {
+            DispatchQueue.main.async { [weak self, weak view] in
+                self?.markViewNeedsDisplay(view)
+            }
             return
         }
 
@@ -222,20 +504,38 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
             retainedObjects = bound.retained
             let outDims = snapshot.orientation.displayDimensions(forWidth: bound.srcWidth, height: bound.srcHeight)
             if let graded = ensureGradedTexture(width: outDims.width, height: outDims.height) {
-                var uniforms = makeGradingUniforms(
+                var prepared = makeGradingUniforms(
                     pixelBuffer: pixelBuffer,
                     descriptor: descriptor,
                     grade: snapshot.grade,
                     orientation: snapshot.orientation,
                     bypassGrading: snapshot.isBypassingGrading,
-                    clampUnormOutput: false
+                    clampUnormOutput: false,
+                    visualizePointColorRange: snapshot.isVisualizingPointColorRange,
+                    selectedPointColorIndex: snapshot.selectedPointColorIndex,
+                    toneCurveCache: liveToneCurveCache
                 )
+                let expectsCustomLUT = snapshot.grade.hasActiveLook
+                    && VideoBuiltInLook.from(presetID: snapshot.grade.lookPresetID) == nil
+                    && !snapshot.isBypassingGrading
+                if expectsCustomLUT && (prepared.uniforms.flags & GradingFlags.hasCustomLUT.rawValue) == 0 {
+                    if customLUTRetryCount < 10 {
+                        customLUTRetryCount += 1
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                            self?.requestRedraw()
+                        }
+                    }
+                } else {
+                    customLUTRetryCount = 0
+                }
                 encodeGradingPass(
                     commandBuffer: commandBuffer,
                     lumaTexture: bound.lumaTexture,
                     chromaTexture: bound.chromaTexture,
+                    lutTexture: prepared.lutTexture,
+                    toneCurveTexture: prepared.toneCurveTexture,
                     outputTexture: graded,
-                    uniforms: &uniforms
+                    uniforms: &prepared.uniforms
                 )
                 let aspect = CGFloat(outDims.width) / CGFloat(max(1, outDims.height))
                 encodeDisplayPass(
@@ -305,20 +605,25 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
                 throw VideoEngineError.metalUnavailable
             }
 
-            var uniforms = makeGradingUniforms(
+            var prepared = makeGradingUniforms(
                 pixelBuffer: pixelBuffer,
                 descriptor: descriptor,
                 grade: grade,
                 orientation: orientation,
                 bypassGrading: false,
-                clampUnormOutput: clampUnormOutput
+                clampUnormOutput: clampUnormOutput,
+                visualizePointColorRange: false,
+                selectedPointColorIndex: -1,
+                toneCurveCache: exportToneCurveCache
             )
             encodeGradingPass(
                 commandBuffer: commandBuffer,
                 lumaTexture: bound.lumaTexture,
                 chromaTexture: bound.chromaTexture,
+                lutTexture: prepared.lutTexture,
+                toneCurveTexture: prepared.toneCurveTexture,
                 outputTexture: outTexture,
-                uniforms: &uniforms
+                uniforms: &prepared.uniforms
             )
 
             commandBuffer.commit()
@@ -379,21 +684,26 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
             }
             commandBuffer.label = "VeyoMobile.ExportGrade"
 
-            var uniforms = self.makeGradingUniforms(
+            var prepared = self.makeGradingUniforms(
                 pixelBuffer: inputPixelBuffer,
                 descriptor: descriptor,
                 grade: grade,
                 orientation: orientation,
                 bypassGrading: false,
-                clampUnormOutput: clampUnormOutput
+                clampUnormOutput: clampUnormOutput,
+                visualizePointColorRange: false,
+                selectedPointColorIndex: -1,
+                toneCurveCache: self.exportToneCurveCache
             )
 
             self.encodeGradingPass(
                 commandBuffer: commandBuffer,
                 lumaTexture: bound.lumaTexture,
                 chromaTexture: bound.chromaTexture,
+                lutTexture: prepared.lutTexture,
+                toneCurveTexture: prepared.toneCurveTexture,
                 outputTexture: outMTL,
-                uniforms: &uniforms
+                uniforms: &prepared.uniforms
             )
 
             commandBuffer.commit()
@@ -519,14 +829,29 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         grade: MobileGradeConfiguration,
         orientation: VideoDisplayOrientation,
         bypassGrading: Bool,
-        clampUnormOutput: Bool
-    ) -> MobileGradingUniforms {
+        clampUnormOutput: Bool,
+        visualizePointColorRange: Bool,
+        selectedPointColorIndex: Int32,
+        toneCurveCache: ToneCurveTextureCache
+    ) -> (uniforms: MobileGradingUniforms, lutTexture: MTLTexture, toneCurveTexture: MTLTexture) {
         let hasBasic = !grade.basic.isDefault
+        let activeBuiltInLook = grade.hasActiveLook ? VideoBuiltInLook.from(presetID: grade.lookPresetID) : nil
+        let resolvedCustomLUT: MetalLUTTextureCache.ResolvedLUT3D? = (grade.hasActiveLook && activeBuiltInLook == nil && !bypassGrading)
+            ? lutCache.resolve(presetID: grade.lookPresetID)
+            : nil
+        let hasActiveLook = (activeBuiltInLook != nil || resolvedCustomLUT != nil)
+        let hasToneCurve = grade.toneCurve.isEnabled && !grade.toneCurve.isDefault
+        let hasColorMixer = grade.colorMixer.isEnabled && !grade.colorMixer.isDefault
+        let activeSwatches = Array(grade.pointColor.swatches.prefix(PhotoPointColorSettings.maxSwatches))
+        let hasPointColor = grade.pointColor.isEnabled && !activeSwatches.isEmpty && !grade.pointColor.isDefault
+        let shouldVisualizeRange = visualizePointColorRange && !activeSwatches.isEmpty && !bypassGrading
+        let hasAnyColorOp = hasBasic || hasActiveLook || hasToneCurve || hasColorMixer || hasPointColor || shouldVisualizeRange
+
         var flags: GradingFlags = []
         if descriptor.isRGBA {
             flags.insert(.inputIsRGBA)
         }
-        if grade.inputProfile == .off && (!hasBasic || bypassGrading) {
+        if grade.inputProfile == .off && (!hasAnyColorOp || bypassGrading) {
             flags.insert(.bypassCST)
         }
         if hasBasic {
@@ -537,6 +862,8 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
             flags.insert(.inputIsCLog3)
         case .canonLog2ToRec709:
             flags.insert(.inputIsCLog2)
+        case .appleLogToRec709:
+            flags.insert(.inputIsAppleLog)
         case .off:
             break
         }
@@ -545,6 +872,23 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         }
         if clampUnormOutput {
             flags.insert(.clampUnormOutput)
+        }
+        if resolvedCustomLUT != nil {
+            flags.insert(.hasCustomLUT)
+        } else if activeBuiltInLook != nil {
+            flags.insert(.hasBuiltInLook)
+        }
+        if hasToneCurve {
+            flags.insert(.hasToneCurve)
+        }
+        if hasColorMixer {
+            flags.insert(.hasColorMixer)
+        }
+        if hasPointColor {
+            flags.insert(.hasPointColor)
+        }
+        if shouldVisualizeRange {
+            flags.insert(.visualizePointColorRange)
         }
 
         let ycbcrToRGB: simd_float3x3
@@ -597,24 +941,94 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
             0
         )
 
-        return MobileGradingUniforms(
+        let intensity = Float(min(max(grade.lutIntensity, 0.0), 1.0))
+        let domainMin = resolvedCustomLUT?.domainMin ?? SIMD3<Float>(repeating: 0)
+        let domainMax = resolvedCustomLUT?.domainMax ?? SIMD3<Float>(repeating: 1)
+
+        func makeBandVec(_ band: HSLColorBand) -> SIMD4<Float> {
+            let adj = grade.colorMixer[band]
+            return SIMD4<Float>(
+                Float(adj.hue / 100.0),
+                Float(adj.saturation / 100.0),
+                Float(adj.luminance / 100.0),
+                0
+            )
+        }
+        let hslBands: Float4x8Tuple = (
+            makeBandVec(.red),
+            makeBandVec(.orange),
+            makeBandVec(.yellow),
+            makeBandVec(.green),
+            makeBandVec(.aqua),
+            makeBandVec(.blue),
+            makeBandVec(.purple),
+            makeBandVec(.magenta)
+        )
+
+        func sampleVec(at idx: Int) -> SIMD4<Float> {
+            guard idx < activeSwatches.count else { return .zero }
+            let sw = activeSwatches[idx]
+            return SIMD4<Float>(
+                Float(sw.sampledColorHSL.h),
+                Float(sw.sampledColorHSL.s),
+                Float(sw.sampledColorHSL.l),
+                Float(sw.range / 100.0)
+            )
+        }
+        func shiftVec(at idx: Int) -> SIMD4<Float> {
+            guard idx < activeSwatches.count else { return .zero }
+            let sw = activeSwatches[idx]
+            return SIMD4<Float>(
+                Float(sw.hueShift / 100.0),
+                Float(sw.saturationShift / 100.0),
+                Float(sw.luminanceShift / 100.0),
+                0
+            )
+        }
+        let pointColorSamples: Float4x8Tuple = (
+            sampleVec(at: 0), sampleVec(at: 1), sampleVec(at: 2), sampleVec(at: 3),
+            sampleVec(at: 4), sampleVec(at: 5), sampleVec(at: 6), sampleVec(at: 7)
+        )
+        let pointColorShifts: Float4x8Tuple = (
+            shiftVec(at: 0), shiftVec(at: 1), shiftVec(at: 2), shiftVec(at: 3),
+            shiftVec(at: 4), shiftVec(at: 5), shiftVec(at: 6), shiftVec(at: 7)
+        )
+
+        let uniforms = MobileGradingUniforms(
             ycbcrToRGB: ycbcrToRGB,
             gamutMatrix: gamutMatrix,
             ycbcrParams0: ycbcrParams0,
             ycbcrParams1: ycbcrParams1,
             primaryBasic0: primaryBasic0,
             primaryBasic1: primaryBasic1,
+            lutDomainMin: SIMD4<Float>(domainMin.x, domainMin.y, domainMin.z, intensity),
+            lutDomainMax: SIMD4<Float>(domainMax.x, domainMax.y, domainMax.z, 0),
             flags: flags.rawValue,
             rotationQuarterTurns: UInt32(orientation.quarterTurns),
             isMirrored: orientation.isMirrored ? 1 : 0,
-            bypassGrading: bypassGrading ? 1 : 0
+            bypassGrading: bypassGrading ? 1 : 0,
+            builtInLookIndex: activeBuiltInLook?.shaderIndex ?? 0,
+            lutSize: resolvedCustomLUT?.size ?? 0,
+            lutIntensity: intensity,
+            toneCurveRefineSat: Float(min(max(grade.toneCurve.refineSaturation / 100.0, 0.0), 1.0)),
+            pointColorCount: UInt32(activeSwatches.count),
+            selectedPointColorIndex: selectedPointColorIndex,
+            reserved0: 0,
+            reserved1: 0,
+            hslBands: hslBands,
+            pointColorSamples: pointColorSamples,
+            pointColorShifts: pointColorShifts
         )
+        let curveTexture = hasToneCurve ? toneCurveCache.texture(for: grade.toneCurve) : toneCurveCache.dummyTexture
+        return (uniforms, resolvedCustomLUT?.texture ?? lutCache.dummyTexture, curveTexture)
     }
 
     private func encodeGradingPass(
         commandBuffer: MTLCommandBuffer,
         lumaTexture: MTLTexture,
         chromaTexture: MTLTexture,
+        lutTexture: MTLTexture,
+        toneCurveTexture: MTLTexture,
         outputTexture: MTLTexture,
         uniforms: inout MobileGradingUniforms
     ) {
@@ -624,6 +1038,8 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         encoder.setTexture(lumaTexture, index: 0)
         encoder.setTexture(chromaTexture, index: 1)
         encoder.setTexture(outputTexture, index: 2)
+        encoder.setTexture(lutTexture, index: 3)
+        encoder.setTexture(toneCurveTexture, index: 4)
         encoder.setBytes(&uniforms, length: MemoryLayout<MobileGradingUniforms>.stride, index: 0)
 
         let threadsPerGroup = MTLSize(

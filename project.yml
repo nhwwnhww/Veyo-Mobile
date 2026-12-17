@@ -5,6 +5,7 @@ options:
     iOS: "18.0"
   xcodeVersion: "16.0"
   createIntermediateGroups: true
+  postGenCommand: python3 scripts/fix_local_packages.py
 
 settings:
   base:

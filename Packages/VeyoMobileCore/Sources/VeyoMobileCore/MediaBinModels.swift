@@ -1,9 +1,10 @@
 import Foundation
 
-/// Top-level workspace tab matching macOS Veyo (`Media Bin` | `Develop`).
+/// Top-level workspace tab (`Media Bin` | `Develop` | `Export`).
 public enum WorkspaceTab: String, CaseIterable, Identifiable, Sendable {
     case mediaBin
     case develop
+    case export
 
     public var id: String { rawValue }
 
@@ -11,6 +12,22 @@ public enum WorkspaceTab: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .mediaBin: "Media Bin"
         case .develop: "Develop"
+        case .export: "Export"
+        }
+    }
+}
+
+/// Filter options for the `Export` workspace tab.
+public enum ExportEditFilter: String, CaseIterable, Identifiable, Codable, Sendable {
+    case edited
+    case all
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .edited: "已修改"
+        case .all: "全部"
         }
     }
 }
@@ -177,6 +194,16 @@ public struct MediaBinItem: Identifiable, Equatable, Sendable {
         self.folderBookmarkKey = folderBookmarkKey
         self.photoLocalIdentifier = photoLocalIdentifier
         self.photoFormatBadge = photoFormatBadge
+    }
+
+    /// Unified edited status across photo and video assets.
+    public func isEdited(photoGrade: PhotoGradeSettings?, videoGrade: MobileGradeConfiguration?) -> Bool {
+        switch assetType {
+        case .photo:
+            return photoGrade?.isEdited ?? false
+        case .video:
+            return videoGrade?.isEdited ?? false
+        }
     }
 }
 

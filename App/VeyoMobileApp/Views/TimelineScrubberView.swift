@@ -27,13 +27,13 @@ struct TimelineScrubberView: View {
                 } label: {
                     Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(canPlay ? .white : .white.opacity(0.3))
+                        .foregroundStyle(canPlay ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
                         .frame(width: 36, height: 36)
-                        .background(Color.white.opacity(0.1), in: Circle())
+                        .background(VeyoTheme.controlSurface, in: Circle())
                 }
                 .disabled(!canPlay)
 
-                Slider(
+                VeyoPrecisionSlider(
                     value: Binding(
                         get: { isDragging ? localValue : min(currentTime, sliderMax) },
                         set: { newVal in
@@ -41,7 +41,8 @@ struct TimelineScrubberView: View {
                             onScrubChange(newVal)
                         }
                     ),
-                    in: 0...sliderMax,
+                    range: 0...sliderMax,
+                    showsTicks: false,
                     onEditingChanged: { editing in
                         if editing {
                             isDragging = true
@@ -53,7 +54,6 @@ struct TimelineScrubberView: View {
                         }
                     }
                 )
-                .tint(Color(red: 0.96, green: 0.56, blue: 0.22))
                 .disabled(!canPlay || duration <= 0)
 
                 VStack(alignment: .trailing, spacing: 1) {
@@ -62,11 +62,13 @@ struct TimelineScrubberView: View {
                         fps: fps
                     ))
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.white)
+                    .monospacedDigit()
+                    .foregroundStyle(VeyoTheme.textPrimary)
 
                     Text(VideoClipMetadata.formatDuration(duration))
                         .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.45))
+                        .monospacedDigit()
+                        .foregroundStyle(VeyoTheme.textSecondary.opacity(0.75))
                 }
                 .frame(minWidth: 74, alignment: .trailing)
             }

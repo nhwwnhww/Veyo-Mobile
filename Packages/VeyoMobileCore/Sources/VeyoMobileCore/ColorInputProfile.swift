@@ -4,6 +4,7 @@ import Foundation
 public enum ColorInputProfile: String, Codable, CaseIterable, Identifiable, Sendable {
     case canonLog3ToRec709
     case canonLog2ToRec709
+    case appleLogToRec709
     case off
 
     public var id: String { rawValue }
@@ -12,7 +13,17 @@ public enum ColorInputProfile: String, Codable, CaseIterable, Identifiable, Send
         switch self {
         case .canonLog3ToRec709: "C-Log3 → Rec.709"
         case .canonLog2ToRec709: "C-Log2 → Rec.709"
+        case .appleLogToRec709: "Apple Log → Rec.709"
         case .off: "关闭（原片）"
+        }
+    }
+
+    public var pillLabel: String {
+        switch self {
+        case .canonLog3ToRec709: "C-Log3"
+        case .canonLog2ToRec709: "C-Log2"
+        case .appleLogToRec709: "Apple Log"
+        case .off: "关闭"
         }
     }
 
@@ -20,13 +31,14 @@ public enum ColorInputProfile: String, Codable, CaseIterable, Identifiable, Send
         switch self {
         case .canonLog3ToRec709: "Canon Log 3 / Cinema Gamut → Rec.709"
         case .canonLog2ToRec709: "Canon Log 2 / Cinema Gamut → Rec.709"
+        case .appleLogToRec709: "Apple Log / Rec.2020 → Rec.709"
         case .off: "Rec.709 原片直通"
         }
     }
 
     public var isLog: Bool {
         switch self {
-        case .canonLog3ToRec709, .canonLog2ToRec709: true
+        case .canonLog3ToRec709, .canonLog2ToRec709, .appleLogToRec709: true
         case .off: false
         }
     }
@@ -49,25 +61,86 @@ public enum MobileToneMapping: String, Codable, CaseIterable, Identifiable, Send
     }
 }
 
+public typealias VideoGradeSettings = MobileGradeConfiguration
+
 /// Complete grading state for a clip in Veyo Mobile Phase 1.
 public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
     public var inputProfile: ColorInputProfile
     public var toneMapping: MobileToneMapping
     public var basic: BasicGradeSettings
+    public var lookPresetID: String?
+    public var lutIntensity: Double
+    public var toneCurve: ToneCurveSettings
+    public var colorMixer: PhotoColorMixerSettings
+    public var pointColor: PhotoPointColorSettings
 
     public static let `default` = MobileGradeConfiguration()
 
+    public var hasActiveLook: Bool {
+        guard let lookPresetID, !lookPresetID.isEmpty else { return false }
+        return lutIntensity > 1e-4
+    }
+
     public var isDefault: Bool {
-        inputProfile == .off && basic.isDefault
+        inputProfile == .off
+            && basic.isDefault
+            && !hasActiveLook
+            && (!toneCurve.isEnabled || toneCurve.isDefault)
+            && (!colorMixer.isEnabled || colorMixer.isDefault)
+            && (!pointColor.isEnabled || pointColor.isDefault)
+    }
+
+    public var isEdited: Bool {
+        !isDefault
     }
 
     public init(
         inputProfile: ColorInputProfile = .off,
         toneMapping: MobileToneMapping = .softRollOff,
-        basic: BasicGradeSettings = .default
+        basic: BasicGradeSettings = .default,
+        lookPresetID: String? = nil,
+        lutIntensity: Double = 1.0,
+        toneCurve: ToneCurveSettings = .default,
+        colorMixer: PhotoColorMixerSettings = .default,
+        pointColor: PhotoPointColorSettings = .default
     ) {
         self.inputProfile = inputProfile
         self.toneMapping = toneMapping
         self.basic = basic
+        self.lookPresetID = (lookPresetID?.isEmpty == true) ? nil : lookPresetID
+        self.lutIntensity = Self.clampIntensity(lutIntensity)
+        self.toneCurve = toneCurve
+        self.colorMixer = colorMixer
+        self.pointColor = pointColor
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case inputProfile
+        case toneMapping
+        case basic
+        case lookPresetID
+        case lutIntensity
+        case toneCurve
+        case colorMixer
+        case pointColor
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.inputProfile = try container.decodeIfPresent(ColorInputProfile.self, forKey: .inputProfile) ?? .off
+        self.toneMapping = try container.decodeIfPresent(MobileToneMapping.self, forKey: .toneMapping) ?? .softRollOff
+        self.basic = try container.decodeIfPresent(BasicGradeSettings.self, forKey: .basic) ?? .default
+        let rawLookID = try container.decodeIfPresent(String.self, forKey: .lookPresetID)
+        self.lookPresetID = (rawLookID?.isEmpty == true) ? nil : rawLookID
+        let rawIntensity = try container.decodeIfPresent(Double.self, forKey: .lutIntensity) ?? 1.0
+        self.lutIntensity = Self.clampIntensity(rawIntensity)
+        self.toneCurve = try container.decodeIfPresent(ToneCurveSettings.self, forKey: .toneCurve) ?? .default
+        self.colorMixer = try container.decodeIfPresent(PhotoColorMixerSettings.self, forKey: .colorMixer) ?? .default
+        self.pointColor = try container.decodeIfPresent(PhotoPointColorSettings.self, forKey: .pointColor) ?? .default
+    }
+
+    private static func clampIntensity(_ value: Double) -> Double {
+        guard value.isFinite else { return 1.0 }
+        return min(max(value, 0.0), 1.0)
     }
 }

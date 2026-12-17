@@ -164,6 +164,7 @@ public enum PhotoMaskKind: String, CaseIterable, Identifiable, Codable, Sendable
     case people
     case background
     case sky
+    case brush
 
     public var id: String { rawValue }
 
@@ -173,6 +174,7 @@ public enum PhotoMaskKind: String, CaseIterable, Identifiable, Codable, Sendable
         case .people: return "人物"
         case .background: return "背景"
         case .sky: return "天空"
+        case .brush: return "画笔"
         }
     }
 
@@ -182,6 +184,7 @@ public enum PhotoMaskKind: String, CaseIterable, Identifiable, Codable, Sendable
         case .people: return "person.2.fill"
         case .background: return "rectangle.dashed"
         case .sky: return "cloud.sun.fill"
+        case .brush: return "paintbrush.pointed.fill"
         }
     }
 
@@ -191,7 +194,115 @@ public enum PhotoMaskKind: String, CaseIterable, Identifiable, Codable, Sendable
         case .people: return "未检测到人物"
         case .background: return "未检测到主体，无法生成背景"
         case .sky: return "未检测到天空区域"
+        case .brush: return "画笔遮罩已就绪"
         }
+    }
+}
+
+/// Resolution-independent normalized point in unrotated source image coordinates (`0...1`, top-left origin).
+public struct MaskNormalizedPoint: Codable, Equatable, Hashable, Sendable {
+    public var x: Double
+    public var y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = min(max(x, 0.0), 1.0)
+        self.y = min(max(y, 0.0), 1.0)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case x, y
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawX = try container.decodeIfPresent(Double.self, forKey: .x) ?? 0.5
+        let rawY = try container.decodeIfPresent(Double.self, forKey: .y) ?? 0.5
+        self.init(x: rawX, y: rawY)
+    }
+}
+
+/// Brush additive or subtractive mode on a mask layer.
+public enum MaskBrushMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case add
+    case subtract
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .add: return "+ 添加"
+        case .subtract: return "− 擦除"
+        }
+    }
+}
+
+/// Dual-mode mask brush behavior: pure soft manual vs. color-aware edge-stopping smart brush.
+public enum MaskBrushStyle: String, CaseIterable, Identifiable, Codable, Sendable {
+    case precision
+    case smart
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .precision: return "精细抠"
+        case .smart: return "智能抠"
+        }
+    }
+}
+
+/// Single resolution-independent vector brush stroke persisted inside `PhotoMaskLayer.strokes`.
+public struct PhotoMaskStroke: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public let id: UUID
+    public var mode: MaskBrushMode
+    public var style: MaskBrushStyle
+    public var points: [MaskNormalizedPoint]
+    /// Normalized brush radius relative to the source image's longer edge (`0.008...0.18`).
+    public var radius: Double
+    /// Soft edge feathering (`0...1`).
+    public var feather: Double
+    /// Color tolerance for `.smart` auto-masking (`0...1`).
+    public var tolerance: Double
+    /// Linear/DisplayP3 RGB sampled at stroke start for `.smart` mode (`[r, g, b]` in `0...1`).
+    public var seedColorRGB: [Float]?
+
+    public init(
+        id: UUID = UUID(),
+        mode: MaskBrushMode = .add,
+        style: MaskBrushStyle = .precision,
+        points: [MaskNormalizedPoint] = [],
+        radius: Double = 0.045,
+        feather: Double = 0.45,
+        tolerance: Double = 0.35,
+        seedColorRGB: [Float]? = nil
+    ) {
+        self.id = id
+        self.mode = mode
+        self.style = style
+        self.points = points
+        self.radius = min(max(radius, 0.008), 0.18)
+        self.feather = min(max(feather, 0.0), 1.0)
+        self.tolerance = min(max(tolerance, 0.0), 1.0)
+        self.seedColorRGB = seedColorRGB
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, mode, style, points, radius, feather, tolerance, seedColorRGB
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.mode = try container.decodeIfPresent(MaskBrushMode.self, forKey: .mode) ?? .add
+        self.style = try container.decodeIfPresent(MaskBrushStyle.self, forKey: .style) ?? .precision
+        self.points = try container.decodeIfPresent([MaskNormalizedPoint].self, forKey: .points) ?? []
+        let r = try container.decodeIfPresent(Double.self, forKey: .radius) ?? 0.045
+        self.radius = min(max(r, 0.008), 0.18)
+        let f = try container.decodeIfPresent(Double.self, forKey: .feather) ?? 0.45
+        self.feather = min(max(f, 0.0), 1.0)
+        let tol = try container.decodeIfPresent(Double.self, forKey: .tolerance) ?? 0.35
+        self.tolerance = min(max(tol, 0.0), 1.0)
+        self.seedColorRGB = try container.decodeIfPresent([Float].self, forKey: .seedColorRGB)
     }
 }
 
@@ -203,6 +314,9 @@ public struct PhotoMaskAdjustments: Codable, Equatable, Hashable, Sendable {
     public var shadows: Double
     public var temperature: Double
     public var saturation: Double
+    public var toneCurve: ToneCurveSettings
+    public var colorMixer: PhotoColorMixerSettings
+    public var pointColor: PhotoPointColorSettings
 
     public static let zero = PhotoMaskAdjustments()
 
@@ -212,7 +326,10 @@ public struct PhotoMaskAdjustments: Codable, Equatable, Hashable, Sendable {
         highlights: Double = 0,
         shadows: Double = 0,
         temperature: Double = 0,
-        saturation: Double = 0
+        saturation: Double = 0,
+        toneCurve: ToneCurveSettings = .default,
+        colorMixer: PhotoColorMixerSettings = .default,
+        pointColor: PhotoPointColorSettings = .default
     ) {
         self.exposure = exposure
         self.contrast = contrast
@@ -220,10 +337,14 @@ public struct PhotoMaskAdjustments: Codable, Equatable, Hashable, Sendable {
         self.shadows = shadows
         self.temperature = temperature
         self.saturation = saturation
+        self.toneCurve = toneCurve
+        self.colorMixer = colorMixer
+        self.pointColor = pointColor
     }
 
     private enum CodingKeys: String, CodingKey {
         case exposure, contrast, highlights, shadows, temperature, saturation
+        case toneCurve, colorMixer, pointColor
     }
 
     public init(from decoder: Decoder) throws {
@@ -234,15 +355,37 @@ public struct PhotoMaskAdjustments: Codable, Equatable, Hashable, Sendable {
         self.shadows = try container.decodeIfPresent(Double.self, forKey: .shadows) ?? 0
         self.temperature = try container.decodeIfPresent(Double.self, forKey: .temperature) ?? 0
         self.saturation = try container.decodeIfPresent(Double.self, forKey: .saturation) ?? 0
+        self.toneCurve = try container.decodeIfPresent(ToneCurveSettings.self, forKey: .toneCurve) ?? .default
+        self.colorMixer = try container.decodeIfPresent(PhotoColorMixerSettings.self, forKey: .colorMixer) ?? .default
+        self.pointColor = try container.decodeIfPresent(PhotoPointColorSettings.self, forKey: .pointColor) ?? .default
+    }
+
+    public var hasBasicAdjustments: Bool {
+        abs(exposure) > 0.001 ||
+        abs(contrast) > 0.001 ||
+        abs(highlights) > 0.001 ||
+        abs(shadows) > 0.001 ||
+        abs(temperature) > 0.001 ||
+        abs(saturation) > 0.001
+    }
+
+    public var hasToneCurveAdjustments: Bool {
+        toneCurve.isEnabled && !toneCurve.isDefault
+    }
+
+    public var hasColorMixerAdjustments: Bool {
+        colorMixer.isEnabled && !colorMixer.isDefault
+    }
+
+    public var hasPointColorAdjustments: Bool {
+        pointColor.isEnabled && !pointColor.isDefault
     }
 
     public var isDefault: Bool {
-        abs(exposure) <= 0.001 &&
-        abs(contrast) <= 0.001 &&
-        abs(highlights) <= 0.001 &&
-        abs(shadows) <= 0.001 &&
-        abs(temperature) <= 0.001 &&
-        abs(saturation) <= 0.001
+        !hasBasicAdjustments &&
+        !hasToneCurveAdjustments &&
+        !hasColorMixerAdjustments &&
+        !hasPointColorAdjustments
     }
 
     public func value(for parameter: PhotoGradeParameter) -> Double {
@@ -270,7 +413,7 @@ public struct PhotoMaskAdjustments: Codable, Equatable, Hashable, Sendable {
     }
 }
 
-/// A single AI mask layer stored in project JSON (lightweight params only; mask pixels cached on demand).
+/// A single AI or manual brush mask layer stored in project JSON (lightweight params + vector strokes).
 public struct PhotoMaskLayer: Identifiable, Codable, Equatable, Hashable, Sendable {
     public let id: UUID
     public var kind: PhotoMaskKind
@@ -278,6 +421,7 @@ public struct PhotoMaskLayer: Identifiable, Codable, Equatable, Hashable, Sendab
     public var isEnabled: Bool
     public var isInverted: Bool
     public var adjustments: PhotoMaskAdjustments
+    public var strokes: [PhotoMaskStroke]
 
     public init(
         id: UUID = UUID(),
@@ -285,7 +429,8 @@ public struct PhotoMaskLayer: Identifiable, Codable, Equatable, Hashable, Sendab
         name: String? = nil,
         isEnabled: Bool = true,
         isInverted: Bool = false,
-        adjustments: PhotoMaskAdjustments = .zero
+        adjustments: PhotoMaskAdjustments = .zero,
+        strokes: [PhotoMaskStroke] = []
     ) {
         self.id = id
         self.kind = kind
@@ -293,10 +438,11 @@ public struct PhotoMaskLayer: Identifiable, Codable, Equatable, Hashable, Sendab
         self.isEnabled = isEnabled
         self.isInverted = isInverted
         self.adjustments = adjustments
+        self.strokes = strokes
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, name, isEnabled, isInverted, adjustments
+        case id, kind, name, isEnabled, isInverted, adjustments, strokes
     }
 
     public init(from decoder: Decoder) throws {
@@ -307,6 +453,7 @@ public struct PhotoMaskLayer: Identifiable, Codable, Equatable, Hashable, Sendab
         self.isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
         self.isInverted = try container.decodeIfPresent(Bool.self, forKey: .isInverted) ?? false
         self.adjustments = try container.decodeIfPresent(PhotoMaskAdjustments.self, forKey: .adjustments) ?? .zero
+        self.strokes = try container.decodeIfPresent([PhotoMaskStroke].self, forKey: .strokes) ?? []
     }
 }
 
@@ -323,6 +470,14 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
     /// Clockwise 90-degree increments in `[0, 1, 2, 3]`.
     public var rotationQuarterTurns: Int
     public var masks: [PhotoMaskLayer]
+    public var toneCurve: ToneCurveSettings
+    public var colorMixer: PhotoColorMixerSettings
+    public var pointColor: PhotoPointColorSettings
+    public var bloom: Double
+    public var grain: Double
+    public var isMonochrome: Bool
+    public var activePresetID: String?
+    public var presetIntensity: Double
 
     public static let `default` = PhotoGradeSettings()
 
@@ -336,7 +491,15 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         crop: NormalizedCropRect = .full,
         cropAspect: PhotoCropAspectRatio = .free,
         rotationQuarterTurns: Int = 0,
-        masks: [PhotoMaskLayer] = []
+        masks: [PhotoMaskLayer] = [],
+        toneCurve: ToneCurveSettings = .default,
+        colorMixer: PhotoColorMixerSettings = .default,
+        pointColor: PhotoPointColorSettings = .default,
+        bloom: Double = 0.0,
+        grain: Double = 0.0,
+        isMonochrome: Bool = false,
+        activePresetID: String? = nil,
+        presetIntensity: Double = 1.0
     ) {
         self.exposure = exposure
         self.contrast = contrast
@@ -348,6 +511,14 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         self.cropAspect = cropAspect
         self.rotationQuarterTurns = ((rotationQuarterTurns % 4) + 4) % 4
         self.masks = masks
+        self.toneCurve = toneCurve
+        self.colorMixer = colorMixer
+        self.pointColor = pointColor
+        self.bloom = min(max(bloom, 0.0), 100.0)
+        self.grain = min(max(grain, 0.0), 100.0)
+        self.isMonochrome = isMonochrome
+        self.activePresetID = activePresetID
+        self.presetIntensity = min(max(presetIntensity, 0.0), 1.0)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -361,6 +532,14 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         case cropAspect
         case rotationQuarterTurns
         case masks
+        case toneCurve
+        case colorMixer
+        case pointColor
+        case bloom
+        case grain
+        case isMonochrome
+        case activePresetID
+        case presetIntensity
     }
 
     public init(from decoder: Decoder) throws {
@@ -376,6 +555,17 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         let turns = try container.decodeIfPresent(Int.self, forKey: .rotationQuarterTurns) ?? 0
         self.rotationQuarterTurns = ((turns % 4) + 4) % 4
         self.masks = try container.decodeIfPresent([PhotoMaskLayer].self, forKey: .masks) ?? []
+        self.toneCurve = try container.decodeIfPresent(ToneCurveSettings.self, forKey: .toneCurve) ?? .default
+        self.colorMixer = try container.decodeIfPresent(PhotoColorMixerSettings.self, forKey: .colorMixer) ?? .default
+        self.pointColor = try container.decodeIfPresent(PhotoPointColorSettings.self, forKey: .pointColor) ?? .default
+        let rawBloom = try container.decodeIfPresent(Double.self, forKey: .bloom) ?? 0.0
+        self.bloom = min(max(rawBloom, 0.0), 100.0)
+        let rawGrain = try container.decodeIfPresent(Double.self, forKey: .grain) ?? 0.0
+        self.grain = min(max(rawGrain, 0.0), 100.0)
+        self.isMonochrome = try container.decodeIfPresent(Bool.self, forKey: .isMonochrome) ?? false
+        self.activePresetID = try container.decodeIfPresent(String.self, forKey: .activePresetID)
+        let rawIntensity = try container.decodeIfPresent(Double.self, forKey: .presetIntensity) ?? 1.0
+        self.presetIntensity = min(max(rawIntensity, 0.0), 1.0)
     }
 
     public var hasBasicAdjustments: Bool {
@@ -395,8 +585,34 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         masks.contains { $0.isEnabled && !$0.adjustments.isDefault }
     }
 
+    public var hasToneCurveAdjustments: Bool {
+        toneCurve.isEnabled && !toneCurve.isDefault
+    }
+
+    public var hasColorMixerAdjustments: Bool {
+        colorMixer.isEnabled && !colorMixer.isDefault
+    }
+
+    public var hasPointColorAdjustments: Bool {
+        pointColor.isEnabled && !pointColor.isDefault
+    }
+
+    public var hasAtmosphereAdjustments: Bool {
+        bloom > 0.001 || grain > 0.001 || isMonochrome
+    }
+
     public var isDefault: Bool {
-        !hasBasicAdjustments && !hasCropOrRotation && masks.isEmpty
+        !hasBasicAdjustments &&
+        !hasCropOrRotation &&
+        masks.isEmpty &&
+        toneCurve.isDefault &&
+        colorMixer.isDefault &&
+        pointColor.isDefault &&
+        !hasAtmosphereAdjustments
+    }
+
+    public var isEdited: Bool {
+        !isDefault || activePresetID != nil
     }
 
     public func value(for parameter: PhotoGradeParameter) -> Double {
@@ -442,38 +658,78 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         masks.removeAll()
     }
 
-    public mutating func resetAll() {
+    public mutating func resetToneCurve() {
+        toneCurve.resetAll()
+    }
+
+    public mutating func resetColorMixer() {
+        colorMixer.resetAll()
+    }
+
+    public mutating func resetPointColor() {
+        pointColor.resetAll()
+    }
+
+    public mutating func resetColorAndAtmosphere() {
         resetBasic()
+        resetToneCurve()
+        resetColorMixer()
+        resetPointColor()
+        bloom = 0.0
+        grain = 0.0
+        isMonochrome = false
+        activePresetID = nil
+        presetIntensity = 1.0
+    }
+
+    public mutating func resetAll() {
+        resetColorAndAtmosphere()
         resetCrop()
         resetMasks()
     }
 }
 
 /// Output image container formats supported by Photo Export.
-public enum PhotoExportFormat: String, CaseIterable, Identifiable, Codable, Sendable {
+public enum PhotoExportFormat: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
     case jpeg
     case heic
+    case png
 
     public var id: String { rawValue }
 
+    public var shortTitle: String {
+        switch self {
+        case .jpeg: return "JPEG"
+        case .heic: return "HEIC"
+        case .png: return "PNG"
+        }
+    }
+
     public var title: String {
         switch self {
-        case .jpeg: return "JPEG (95%)"
-        case .heic: return "HEIC (10-bit 兼容)"
+        case .jpeg: return "JPEG"
+        case .heic: return "HEIC"
+        case .png: return "PNG (无损)"
         }
+    }
+
+    public var supportsCompressionQuality: Bool {
+        self != .png
     }
 
     public var fileExtension: String {
         switch self {
         case .jpeg: return "jpg"
         case .heic: return "heic"
+        case .png: return "png"
         }
     }
 
     public var subtitle: String {
         switch self {
-        case .jpeg: return "通用分享與微信/相冊最佳相容"
-        case .heic: return "高畫質、檔案更小、保留 Display P3"
+        case .jpeg: return "通用分享与微信/相册最佳兼容"
+        case .heic: return "高画质、体积更小、原生支持 Display P3"
+        case .png: return "无损静态图像，保留完整细节但文件较大"
         }
     }
 }

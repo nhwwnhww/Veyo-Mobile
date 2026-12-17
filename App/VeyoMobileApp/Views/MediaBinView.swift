@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 import VeyoMobileCore
 
-private enum MediaBinColumnDensity: Int, CaseIterable, Identifiable {
+enum MediaBinColumnDensity: Int, CaseIterable, Identifiable {
     case one = 1
     case two = 2
     case four = 4
@@ -165,8 +165,8 @@ struct MediaBinView: View {
     private var multiSelectHeaderBar: some View {
         HStack(spacing: 10) {
             Text("已选 \(selectedIDs.count) 项")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.white)
+                .font(.subheadline.monospacedDigit().weight(.semibold))
+                .foregroundStyle(VeyoTheme.textPrimary)
 
             Spacer()
 
@@ -179,10 +179,10 @@ struct MediaBinView: View {
             } label: {
                 Text(areAllVisibleSelected ? "取消全选" : "全选")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.9))
+                    .foregroundStyle(VeyoTheme.textPrimary)
                     .padding(.horizontal, 11)
                     .padding(.vertical, 6)
-                    .background(Color.white.opacity(0.1), in: Capsule())
+                    .background(VeyoTheme.controlSurface, in: Capsule())
             }
             .buttonStyle(.plain)
 
@@ -191,16 +191,20 @@ struct MediaBinView: View {
             } label: {
                 Text("完成")
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(.black)
+                    .foregroundStyle(VeyoTheme.onAccent)
                     .padding(.horizontal, 13)
                     .padding(.vertical, 6)
-                    .background(Color(red: 0.96, green: 0.56, blue: 0.22), in: Capsule())
+                    .background(VeyoTheme.accent, in: Capsule())
             }
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(VeyoTheme.border, lineWidth: 1)
+        )
     }
 
     private var filterAndSortToolbar: some View {
@@ -214,11 +218,11 @@ struct MediaBinView: View {
                     } label: {
                         Text(typeFilter.displayName)
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(active ? .black : .white.opacity(0.78))
+                            .foregroundStyle(active ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
                             .background(
-                                active ? Color.white : Color.white.opacity(0.08),
+                                active ? VeyoTheme.activePill : VeyoTheme.controlSurface,
                                 in: Capsule()
                             )
                     }
@@ -231,10 +235,10 @@ struct MediaBinView: View {
                     Button(action: onRelinkFolder) {
                         Label("重新定位", systemImage: "link.badge.plus")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(VeyoTheme.onAccent)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 5)
-                            .background(Color.red.opacity(0.75), in: Capsule())
+                            .background(VeyoTheme.warningAmber, in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -244,19 +248,26 @@ struct MediaBinView: View {
             HStack(spacing: 6) {
                 ForEach(MediaAvailabilityFilter.allCases) { filter in
                     let active = viewModel.filterState.availabilityFilter == filter
-                    let label = (filter == .missing && viewModel.missingItemCount > 0)
+                    let hasMissingWarning = filter == .missing && viewModel.missingItemCount > 0
+                    let label = hasMissingWarning
                         ? "\(filter.displayName) (\(viewModel.missingItemCount))"
                         : filter.displayName
                     Button {
                         viewModel.filterState.availabilityFilter = filter
                     } label: {
                         Text(label)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(active ? .black : (filter == .missing && viewModel.missingItemCount > 0 ? Color.red.opacity(0.95) : .white.opacity(0.78)))
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(
+                                active
+                                    ? (filter == .missing ? VeyoTheme.onAccent : VeyoTheme.onActivePill)
+                                    : (hasMissingWarning ? VeyoTheme.warningAmber : VeyoTheme.textSecondary)
+                            )
                             .padding(.horizontal, 9)
                             .padding(.vertical, 5)
                             .background(
-                                active ? (filter == .missing ? Color.red.opacity(0.9) : Color(red: 0.96, green: 0.56, blue: 0.22)) : Color.white.opacity(0.08),
+                                active
+                                    ? (filter == .missing ? VeyoTheme.warningAmber : VeyoTheme.activePill)
+                                    : VeyoTheme.controlSurface,
                                 in: Capsule()
                             )
                     }
@@ -275,11 +286,12 @@ struct MediaBinView: View {
                         } label: {
                             Text(density.label)
                                 .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(selected ? .black : .white.opacity(0.75))
+                                .monospacedDigit()
+                                .foregroundStyle(selected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
                                 .background(
-                                    selected ? Color.white : Color.clear,
+                                    selected ? VeyoTheme.activePill : Color.clear,
                                     in: Capsule()
                                 )
                         }
@@ -287,7 +299,8 @@ struct MediaBinView: View {
                     }
                 }
                 .padding(2)
-                .background(Color.white.opacity(0.08), in: Capsule())
+                .background(VeyoTheme.surface, in: Capsule())
+                .overlay(Capsule().stroke(VeyoTheme.border, lineWidth: 1))
             }
 
             // Rating filter row + Sort controls
@@ -297,9 +310,9 @@ struct MediaBinView: View {
                 } label: {
                     Text(viewModel.filterState.comparison.symbol)
                         .font(.system(size: 13, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(VeyoTheme.textPrimary)
                         .frame(width: 26, height: 26)
-                        .background(Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
 
                 HStack(spacing: 4) {
@@ -310,7 +323,7 @@ struct MediaBinView: View {
                         } label: {
                             Image(systemName: isHighlighted ? "star.fill" : "star")
                                 .font(.system(size: 13))
-                                .foregroundStyle(isHighlighted ? Color(red: 0.96, green: 0.56, blue: 0.22) : .white.opacity(0.45))
+                                .foregroundStyle(isHighlighted ? VeyoTheme.ratingStar : VeyoTheme.textMuted)
                                 .frame(width: 24, height: 26)
                         }
                     }
@@ -322,7 +335,7 @@ struct MediaBinView: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.caption)
-                            .foregroundStyle(.white.opacity(0.6))
+                            .foregroundStyle(VeyoTheme.textSecondary)
                     }
                 }
 
@@ -337,11 +350,11 @@ struct MediaBinView: View {
                         } label: {
                             Text(field.displayName)
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(active ? .black : .white.opacity(0.75))
+                                .foregroundStyle(active ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 5)
                                 .background(
-                                    active ? Color(red: 0.96, green: 0.56, blue: 0.22) : Color.white.opacity(0.08),
+                                    active ? VeyoTheme.activePill : VeyoTheme.controlSurface,
                                     in: Capsule()
                                 )
                         }
@@ -352,15 +365,19 @@ struct MediaBinView: View {
                     } label: {
                         Image(systemName: viewModel.filterState.ascending ? "arrow.up" : "arrow.down")
                             .font(.caption.weight(.bold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(VeyoTheme.textPrimary)
                             .frame(width: 26, height: 26)
-                            .background(Color.white.opacity(0.1), in: Circle())
+                            .background(VeyoTheme.controlSurface, in: Circle())
                     }
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
-            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(VeyoTheme.border, lineWidth: 1)
+            )
         }
     }
 
@@ -385,13 +402,14 @@ struct MediaBinView: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "star.fill")
+                        .foregroundStyle(selectedIDs.isEmpty ? VeyoTheme.textMuted : VeyoTheme.ratingStar)
                     Text("批量评分")
                 }
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(selectedIDs.isEmpty ? .white.opacity(0.35) : .white)
+                .foregroundStyle(selectedIDs.isEmpty ? VeyoTheme.textMuted : VeyoTheme.textPrimary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 11)
-                .background(Color.white.opacity(0.12), in: Capsule())
+                .background(VeyoTheme.controlSurface, in: Capsule())
             }
             .disabled(selectedIDs.isEmpty || isPerformingBatchDelete)
 
@@ -401,19 +419,20 @@ struct MediaBinView: View {
                 HStack(spacing: 6) {
                     if isPerformingBatchDelete {
                         ProgressView()
-                            .tint(.white)
+                            .tint(VeyoTheme.textPrimary)
                             .scaleEffect(0.85)
                     } else {
                         Image(systemName: "trash")
                     }
                     Text(selectedIDs.isEmpty ? "删除" : "删除 (\(selectedIDs.count))")
+                        .monospacedDigit()
                 }
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(selectedIDs.isEmpty ? VeyoTheme.textMuted : VeyoTheme.textPrimary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 11)
                 .background(
-                    selectedIDs.isEmpty ? Color.red.opacity(0.3) : Color.red.opacity(0.86),
+                    selectedIDs.isEmpty ? VeyoTheme.destructive.opacity(0.28) : VeyoTheme.destructive,
                     in: Capsule()
                 )
             }
@@ -421,10 +440,10 @@ struct MediaBinView: View {
             .disabled(selectedIDs.isEmpty || isPerformingBatchDelete)
         }
         .padding(10)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                .stroke(VeyoTheme.border, lineWidth: 1)
         )
     }
 
@@ -473,15 +492,14 @@ struct MediaBinView: View {
                 .scaledToFit()
                 .frame(width: 68, height: 68)
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .shadow(color: .black.opacity(0.4), radius: 10, y: 4)
 
             VStack(spacing: 6) {
                 Text("微影 · Veyo Mobile")
                     .font(.headline)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(VeyoTheme.textPrimary)
                 Text("支持导入整个 USB-C 读卡器文件夹、单张 RAW/照片或视频\n原地零拷贝直读 CR3 / DNG / HEIC / 4K 10-bit / .CRM")
                     .font(.caption)
-                    .foregroundStyle(.white.opacity(0.6))
+                    .foregroundStyle(VeyoTheme.textSecondary)
                     .multilineTextAlignment(.center)
             }
 
@@ -489,20 +507,22 @@ struct MediaBinView: View {
                 Button(action: onImportFolderOrFiles) {
                     Label("导入文件夹 / 素材", systemImage: "folder.badge.plus")
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.onAccent)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(Color(red: 0.92, green: 0.42, blue: 0.16))
+                .tint(VeyoTheme.accent)
 
                 Button(action: onImportPhotos) {
                     Label("相册", systemImage: "photo.on.rectangle")
                         .font(.subheadline.weight(.medium))
+                        .foregroundStyle(VeyoTheme.textPrimary)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
                 }
                 .buttonStyle(.bordered)
-                .tint(.white.opacity(0.85))
+                .tint(VeyoTheme.controlSurface)
             }
         }
         .padding(24)
@@ -512,17 +532,17 @@ struct MediaBinView: View {
         VStack(spacing: 12) {
             Image(systemName: "line.3.horizontal.decrease.circle")
                 .font(.system(size: 36))
-                .foregroundStyle(.white.opacity(0.45))
+                .foregroundStyle(VeyoTheme.textMuted)
             Text("当前筛选条件下暂无匹配素材")
                 .font(.subheadline)
-                .foregroundStyle(.white.opacity(0.7))
+                .foregroundStyle(VeyoTheme.textSecondary)
             Button("清除筛选") {
                 viewModel.filterState.mediaTypeFilter = .all
                 viewModel.filterState.availabilityFilter = .all
                 viewModel.filterState.ratingFilter = nil
             }
             .buttonStyle(.bordered)
-            .tint(.orange)
+            .tint(VeyoTheme.accent)
         }
     }
 }
@@ -540,8 +560,6 @@ private struct MediaBinCardView: View {
     let onTap: () -> Void
     let onLongPress: () -> Void
     let onSetRating: (Int) -> Void
-
-    private let accent = Color(red: 0.96, green: 0.56, blue: 0.22)
 
     var body: some View {
         Group {
@@ -561,7 +579,7 @@ private struct MediaBinCardView: View {
     }
 
     private var compactSquareCard: some View {
-        Color.black
+        VeyoTheme.canvas
             .aspectRatio(1.0, contentMode: .fit)
             .overlay {
                 thumbnailContent
@@ -572,7 +590,7 @@ private struct MediaBinCardView: View {
                         if let badge = compactBadge {
                             Text(badge)
                                 .font(.system(size: 8, weight: .bold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(VeyoTheme.textPrimary)
                                 .padding(.horizontal, 4)
                                 .padding(.vertical, 1.5)
                                 .background(badgeBackground.opacity(0.85), in: Capsule())
@@ -583,9 +601,9 @@ private struct MediaBinCardView: View {
                             selectionIndicator(size: 18)
                         } else if item.availability == .missing {
                             Circle()
-                                .fill(Color.red)
+                                .fill(VeyoTheme.warningAmber)
                                 .frame(width: 8, height: 8)
-                                .overlay(Circle().stroke(.black.opacity(0.7), lineWidth: 1))
+                                .overlay(Circle().stroke(VeyoTheme.canvas, lineWidth: 1))
                         }
                     }
                     Spacer()
@@ -593,18 +611,19 @@ private struct MediaBinCardView: View {
                         if item.assetType == .video {
                             Image(systemName: "play.fill")
                                 .font(.system(size: 8, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.9))
+                                .foregroundStyle(VeyoTheme.textPrimary)
                                 .padding(3)
-                                .background(.black.opacity(0.55), in: Circle())
+                                .background(VeyoTheme.canvas.opacity(0.72), in: Circle())
                         }
                         Spacer(minLength: 2)
                         if item.rating > 0 {
                             Text("★\(item.rating)")
                                 .font(.system(size: 8, weight: .bold, design: .rounded))
-                                .foregroundStyle(accent)
+                                .monospacedDigit()
+                                .foregroundStyle(VeyoTheme.ratingStar)
                                 .padding(.horizontal, 4)
                                 .padding(.vertical, 1.5)
-                                .background(.black.opacity(0.75), in: Capsule())
+                                .background(VeyoTheme.canvas.opacity(0.82), in: Capsule())
                         }
                     }
                 }
@@ -613,7 +632,7 @@ private struct MediaBinCardView: View {
             .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .stroke(cardStrokeColor, lineWidth: isMultiSelected ? 2 : 1)
+                    .stroke(cardStrokeColor, lineWidth: cardStrokeWidth)
             )
     }
 
@@ -622,7 +641,7 @@ private struct MediaBinCardView: View {
         let corner: CGFloat = isLarge ? 12 : 10
 
         return VStack(alignment: .leading, spacing: isLarge ? 8 : 6) {
-            Color.black
+            VeyoTheme.canvas
                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
                 .overlay {
                     thumbnailContent
@@ -634,17 +653,18 @@ private struct MediaBinCardView: View {
                                 let badge = item.photoFormatBadge ?? "PHOTO"
                                 Text(badge)
                                     .font(.system(size: isLarge ? 10 : 9, weight: .bold))
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(VeyoTheme.textPrimary)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
-                                    .background(Color(red: 0.22, green: 0.48, blue: 0.85).opacity(0.85), in: Capsule())
+                                    .background(VeyoTheme.canvas.opacity(0.8), in: Capsule())
                             } else if let badge = item.metadata?.compactBadgeText {
                                 Text(badge)
                                     .font(.system(size: isLarge ? 10 : 9, weight: .semibold))
-                                    .foregroundStyle(.white)
+                                    .monospacedDigit()
+                                    .foregroundStyle(VeyoTheme.textPrimary)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
-                                    .background(.black.opacity(0.72), in: Capsule())
+                                    .background(VeyoTheme.canvas.opacity(0.8), in: Capsule())
                             }
                             Spacer()
                             if isSelectionMode {
@@ -652,10 +672,10 @@ private struct MediaBinCardView: View {
                             } else if item.availability == .missing {
                                 Text("離線 Missing")
                                     .font(.system(size: isLarge ? 10 : 9, weight: .bold))
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(VeyoTheme.onAccent)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
-                                    .background(Color.red.opacity(0.88), in: Capsule())
+                                    .background(VeyoTheme.warningAmber, in: Capsule())
                             }
                         }
                         Spacer()
@@ -664,10 +684,11 @@ private struct MediaBinCardView: View {
                             if let dur = item.metadata?.durationSeconds, dur > 0 {
                                 Text(VideoClipMetadata.formatDuration(dur))
                                     .font(.system(size: isLarge ? 11 : 10, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(.white)
+                                    .monospacedDigit()
+                                    .foregroundStyle(VeyoTheme.textPrimary)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
-                                    .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                    .background(VeyoTheme.canvas.opacity(0.8), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                             }
                         }
                     }
@@ -678,19 +699,21 @@ private struct MediaBinCardView: View {
             VStack(alignment: .leading, spacing: isLarge ? 5 : 3) {
                 Text(item.filename)
                     .font(isLarge ? .subheadline.weight(.semibold) : .caption.weight(.semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(VeyoTheme.textPrimary)
                     .lineLimit(isLarge ? 2 : 1)
                     .truncationMode(.middle)
 
                 HStack {
                     Text(formattedDate)
                         .font(.system(size: isLarge ? 11 : 10))
-                        .foregroundStyle(.white.opacity(0.55))
+                        .monospacedDigit()
+                        .foregroundStyle(VeyoTheme.textSecondary)
                     Spacer()
                     if let sizeStr = item.fileSizeBytes.map({ ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }) {
                         Text(sizeStr)
                             .font(.system(size: isLarge ? 11 : 10))
-                            .foregroundStyle(.white.opacity(0.5))
+                            .monospacedDigit()
+                            .foregroundStyle(VeyoTheme.textSecondary.opacity(0.8))
                     }
                 }
 
@@ -702,7 +725,7 @@ private struct MediaBinCardView: View {
                         } label: {
                             Image(systemName: item.rating >= star ? "star.fill" : "star")
                                 .font(.system(size: isLarge ? 15 : 12))
-                                .foregroundStyle(item.rating >= star ? accent : .white.opacity(0.32))
+                                .foregroundStyle(item.rating >= star ? VeyoTheme.ratingStar : VeyoTheme.textMuted)
                                 .padding(.vertical, 2)
                         }
                         .buttonStyle(.plain)
@@ -715,12 +738,12 @@ private struct MediaBinCardView: View {
         }
         .padding(isLarge ? 10 : 8)
         .background(
-            Color.white.opacity(isMultiSelected || isSelected ? 0.10 : 0.05),
+            (isMultiSelected || isSelected) ? VeyoTheme.controlSurface.opacity(0.55) : VeyoTheme.surface,
             in: RoundedRectangle(cornerRadius: isLarge ? 14 : 12, style: .continuous)
         )
         .overlay(
             RoundedRectangle(cornerRadius: isLarge ? 14 : 12, style: .continuous)
-                .stroke(cardStrokeColor, lineWidth: isMultiSelected ? 2 : 1)
+                .stroke(cardStrokeColor, lineWidth: cardStrokeWidth)
         )
     }
 
@@ -735,32 +758,32 @@ private struct MediaBinCardView: View {
             VStack(spacing: 4) {
                 Image(systemName: "camera.aperture")
                     .font(density == .four ? .body : .title2)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(VeyoTheme.accent)
                 if density != .four {
                     Text(".CRM RAW")
                         .font(.caption2.weight(.bold))
-                        .foregroundStyle(.white.opacity(0.7))
+                        .foregroundStyle(VeyoTheme.textSecondary)
                 }
             }
             .opacity(item.availability == .missing ? 0.45 : 1.0)
         } else {
             ProgressView()
-                .tint(.white.opacity(0.5))
+                .tint(VeyoTheme.textMuted)
         }
     }
 
     private func selectionIndicator(size: CGFloat) -> some View {
         ZStack {
             Circle()
-                .fill(isMultiSelected ? accent : Color.black.opacity(0.55))
+                .fill(isMultiSelected ? VeyoTheme.accent : VeyoTheme.canvas.opacity(0.65))
                 .frame(width: size, height: size)
                 .overlay(
-                    Circle().stroke(isMultiSelected ? Color.white : Color.white.opacity(0.75), lineWidth: 1.5)
+                    Circle().stroke(isMultiSelected ? VeyoTheme.textPrimary : VeyoTheme.textSecondary.opacity(0.75), lineWidth: 1.5)
                 )
             if isMultiSelected {
                 Image(systemName: "checkmark")
                     .font(.system(size: size * 0.5, weight: .bold))
-                    .foregroundStyle(.black)
+                    .foregroundStyle(VeyoTheme.onAccent)
             }
         }
     }
@@ -777,19 +800,25 @@ private struct MediaBinCardView: View {
     }
 
     private var badgeBackground: Color {
-        item.assetType == .photo ? Color(red: 0.22, green: 0.48, blue: 0.85) : Color.black
+        VeyoTheme.canvas
+    }
+
+    private var cardStrokeWidth: CGFloat {
+        if isMultiSelected { return 2 }
+        if isSelected { return 1.5 }
+        return 1
     }
 
     private var cardStrokeColor: Color {
         if isMultiSelected {
-            return accent
+            return VeyoTheme.accent
         }
         if item.availability == .missing {
-            return Color.red.opacity(0.7)
+            return VeyoTheme.warningAmber.opacity(0.75)
         }
         if isSelected {
-            return accent.opacity(0.75)
+            return VeyoTheme.accent.opacity(0.8)
         }
-        return Color.white.opacity(0.06)
+        return VeyoTheme.border
     }
 }

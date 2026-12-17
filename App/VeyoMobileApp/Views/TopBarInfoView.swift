@@ -11,6 +11,8 @@ struct TopBarInfoView: View {
     let onImportPhotos: () -> Void
     let onExport: () -> Void
 
+    @Namespace private var workspaceTabNamespace
+
     var body: some View {
         VStack(spacing: 8) {
             // Row 1: ← 项目 + Project Name | 导入 + 导出
@@ -22,16 +24,16 @@ struct TopBarInfoView: View {
                         Text("项目")
                             .font(.caption.weight(.semibold))
                     }
-                    .foregroundStyle(.white.opacity(0.9))
+                    .foregroundStyle(VeyoTheme.textPrimary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(Color.white.opacity(0.11), in: Capsule())
+                    .background(VeyoTheme.controlSurface, in: Capsule())
                 }
                 .buttonStyle(.plain)
 
                 Text(projectName)
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(VeyoTheme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
 
@@ -50,10 +52,10 @@ struct TopBarInfoView: View {
                         Text("导入")
                     }
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(VeyoTheme.textPrimary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(Color.white.opacity(0.12), in: Capsule())
+                    .background(VeyoTheme.controlSurface, in: Capsule())
                 }
 
                 if activeTab == .develop {
@@ -63,11 +65,11 @@ struct TopBarInfoView: View {
                             Text("导出")
                         }
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(canExport ? .black : .white.opacity(0.35))
+                        .foregroundStyle(canExport ? VeyoTheme.onAccent : VeyoTheme.textMuted)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 6)
                         .background(
-                            canExport ? Color(red: 0.96, green: 0.56, blue: 0.22) : Color.white.opacity(0.08),
+                            canExport ? VeyoTheme.accent : VeyoTheme.controlSurface,
                             in: Capsule()
                         )
                     }
@@ -75,38 +77,51 @@ struct TopBarInfoView: View {
                 }
             }
 
-            // Row 2: Media Bin | Develop Switcher + Clip Count
+            // Row 2: Media Bin | Develop | Export Switcher + Clip Count
             HStack(spacing: 8) {
                 HStack(spacing: 2) {
                     ForEach(WorkspaceTab.allCases) { tab in
                         let isSelected = activeTab == tab
                         Button {
-                            activeTab = tab
+                            withAnimation(.developPanelSpring) {
+                                activeTab = tab
+                            }
                         } label: {
                             Text(tab.displayName)
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(isSelected ? .black : .white.opacity(0.75))
-                                .padding(.horizontal, 14)
+                                .foregroundStyle(isSelected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+                                .padding(.horizontal, 12)
                                 .padding(.vertical, 5)
-                                .background(
-                                    isSelected ? Color(red: 0.96, green: 0.56, blue: 0.22) : Color.clear,
-                                    in: Capsule()
-                                )
+                                .background {
+                                    if isSelected {
+                                        Capsule()
+                                            .fill(VeyoTheme.activePill)
+                                            .matchedGeometryEffect(id: "workspaceTabPill", in: workspaceTabNamespace)
+                                    }
+                                }
                         }
                         .buttonStyle(.plain)
                     }
                 }
                 .padding(3)
-                .background(Color.white.opacity(0.09), in: Capsule())
+                .background(VeyoTheme.surface, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(VeyoTheme.border, lineWidth: 1)
+                )
 
                 Spacer()
 
                 Text("\(itemCount) 个素材")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.6))
+                    .font(.caption2.monospacedDigit().weight(.medium))
+                    .foregroundStyle(VeyoTheme.textSecondary)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
-                    .background(Color.white.opacity(0.06), in: Capsule())
+                    .background(VeyoTheme.surface, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(VeyoTheme.border, lineWidth: 1)
+                    )
             }
         }
     }

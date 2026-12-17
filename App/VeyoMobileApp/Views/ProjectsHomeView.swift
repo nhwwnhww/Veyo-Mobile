@@ -82,7 +82,7 @@ struct ProjectsHomeView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 Text("微影 · 项目")
                     .font(.headline.weight(.bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(VeyoTheme.textPrimary)
             }
 
             Spacer()
@@ -92,10 +92,10 @@ struct ProjectsHomeView: View {
             } label: {
                 Label("新建项目", systemImage: "plus")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.black)
+                    .foregroundStyle(VeyoTheme.onAccent)
                     .padding(.horizontal, 13)
                     .padding(.vertical, 7)
-                    .background(Color(red: 0.96, green: 0.56, blue: 0.22), in: Capsule())
+                    .background(VeyoTheme.accent, in: Capsule())
             }
             .buttonStyle(.plain)
         }
@@ -109,15 +109,14 @@ struct ProjectsHomeView: View {
                 .scaledToFit()
                 .frame(width: 72, height: 72)
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
 
             VStack(spacing: 6) {
                 Text("请先新建项目再导入素材")
                     .font(.headline)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(VeyoTheme.textPrimary)
                 Text("Veyo Mobile 采用零拷贝纯索引架构，不复制原始视频到手机沙盒，不占用额外存储空间。")
                     .font(.caption)
-                    .foregroundStyle(.white.opacity(0.62))
+                    .foregroundStyle(VeyoTheme.textSecondary)
                     .multilineTextAlignment(.center)
             }
 
@@ -126,12 +125,12 @@ struct ProjectsHomeView: View {
             } label: {
                 Label("新建项目", systemImage: "folder.badge.plus")
                     .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.onAccent)
                     .padding(.horizontal, 18)
                     .padding(.vertical, 11)
             }
             .buttonStyle(.borderedProminent)
-            .tint(Color(red: 0.96, green: 0.56, blue: 0.22))
-            .foregroundStyle(.black)
+            .tint(VeyoTheme.accent)
         }
         .padding(28)
     }
@@ -144,7 +143,7 @@ struct ProjectsHomeView: View {
                 HStack(spacing: 12) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color.black)
+                            .fill(VeyoTheme.canvas)
                         if let cover = viewModel.projectCoverThumbnails[project.id] {
                             Image(uiImage: cover)
                                 .resizable()
@@ -152,7 +151,7 @@ struct ProjectsHomeView: View {
                         } else {
                             Image(systemName: "film.stack")
                                 .font(.title3)
-                                .foregroundStyle(.white.opacity(0.4))
+                                .foregroundStyle(VeyoTheme.textMuted)
                         }
                     }
                     .frame(width: 88, height: 54)
@@ -161,15 +160,15 @@ struct ProjectsHomeView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(project.name)
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(VeyoTheme.textPrimary)
                             .lineLimit(1)
                         HStack(spacing: 8) {
                             Text("\(project.entries.count) 个素材")
                             Text("·")
                             Text(Self.dateFormatter.localizedString(for: project.updatedAt, relativeTo: Date()))
                         }
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.55))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(VeyoTheme.textSecondary)
                     }
                     Spacer()
                 }
@@ -191,15 +190,15 @@ struct ProjectsHomeView: View {
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .font(.title3)
-                    .foregroundStyle(.white.opacity(0.6))
+                    .foregroundStyle(VeyoTheme.textSecondary)
                     .frame(width: 34, height: 34)
             }
         }
         .padding(10)
-        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.white.opacity(0.07), lineWidth: 1)
+                .stroke(VeyoTheme.border, lineWidth: 1)
         )
     }
 }
@@ -229,7 +228,7 @@ private struct ProjectNameSheet: View {
             VStack(alignment: .leading, spacing: 14) {
                 Text("项目仅保存零拷贝来源索引与调色参数，不复制原片。")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(VeyoTheme.textSecondary)
 
                 TextField("请输入项目名称（必填）", text: $draftName)
                     .textFieldStyle(.roundedBorder)
@@ -244,17 +243,18 @@ private struct ProjectNameSheet: View {
                 } label: {
                     Text(confirmLabel)
                         .font(.headline)
+                        .foregroundStyle(validatedName == nil ? VeyoTheme.textMuted : VeyoTheme.onAccent)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(Color(red: 0.96, green: 0.56, blue: 0.22))
-                .foregroundStyle(.black)
+                .tint(VeyoTheme.accent)
                 .disabled(validatedName == nil)
 
                 Spacer(minLength: 0)
             }
             .padding(20)
+            .background(VeyoTheme.canvas.ignoresSafeArea())
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

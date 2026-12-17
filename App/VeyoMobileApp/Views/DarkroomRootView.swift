@@ -10,8 +10,12 @@ struct DarkroomRootView: View {
     @State private var isShowingFileImporter = false
     @State private var isPickingCompanionProxy = false
     @State private var isRelinkingFolder = false
+    @State private var isImportingCubeLUT = false
     @State private var isShowingPhotosPicker = false
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    @State private var videoPagingOffset: CGFloat = 0
+    @State private var isAnimatingVideoPageCommit: Bool = false
+    @State private var videoDragAxisLocked: Bool = false
 
     private static let importContentTypes: [UTType] = {
         var types: [UTType] = [.folder, .movie, .mpeg4Movie, .quickTimeMovie]
@@ -23,6 +27,16 @@ struct DarkroomRootView: View {
         for photoType in PhotoSupportedFormats.importUTTypes where !types.contains(photoType) {
             types.append(photoType)
         }
+        return types
+    }()
+
+    private static let cubeLUTContentTypes: [UTType] = {
+        var types: [UTType] = []
+        if let cubeType = UTType(filenameExtension: "cube") {
+            types.append(cubeType)
+        }
+        types.append(.plainText)
+        types.append(.data)
         return types
     }()
 
@@ -38,24 +52,28 @@ struct DarkroomRootView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
-            Color(red: 0.043, green: 0.043, blue: 0.05)
+            VeyoTheme.canvas
                 .ignoresSafeArea()
         }
         .overlay {
             if viewModel.isImporting || viewModel.isScanningFolder {
                 ZStack {
-                    Color.black.opacity(0.55)
+                    VeyoTheme.canvas.opacity(0.68)
                         .ignoresSafeArea()
                     VStack(spacing: 12) {
                         ProgressView()
-                            .tint(.white)
+                            .tint(VeyoTheme.accent)
                             .scaleEffect(1.2)
                         Text(viewModel.isScanningFolder ? "正在扫描文件夹索引…" : "正在加载...")
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(VeyoTheme.textPrimary)
                     }
                     .padding(24)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(VeyoTheme.border, lineWidth: 1)
+                    )
                 }
             }
 
@@ -63,12 +81,11 @@ struct DarkroomRootView: View {
                 VStack {
                     Text(toast)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(VeyoTheme.textPrimary)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(Color.black.opacity(0.84), in: Capsule())
-                        .overlay(Capsule().stroke(Color.green.opacity(0.65), lineWidth: 1))
-                        .shadow(color: .black.opacity(0.4), radius: 8, y: 3)
+                        .background(VeyoTheme.surface, in: Capsule())
+                        .overlay(Capsule().stroke(VeyoTheme.accent.opacity(0.7), lineWidth: 1))
                         .padding(.top, 56)
                     Spacer()
                 }
@@ -79,13 +96,21 @@ struct DarkroomRootView: View {
         .onChange(of: scenePhase) { _, newPhase in
             viewModel.handleScenePhaseChange(newPhase)
         }
+        .onChange(of: viewModel.selectedClipID) { _, _ in
+            if !isAnimatingVideoPageCommit {
+                videoPagingOffset = 0
+            }
+            videoDragAxisLocked = false
+        }
         .fileImporter(
             isPresented: $isShowingFileImporter,
             allowedContentTypes: isRelinkingFolder
                 ? [.folder]
                 : (isPickingCompanionProxy
                     ? [.movie, .mpeg4Movie, .quickTimeMovie]
-                    : Self.importContentTypes),
+                    : (isImportingCubeLUT
+                        ? Self.cubeLUTContentTypes
+                        : Self.importContentTypes)),
             allowsMultipleSelection: !isPickingCompanionProxy && !isRelinkingFolder
         ) { result in
             switch result {
@@ -98,6 +123,8 @@ struct DarkroomRootView: View {
                     if let url = urls.first {
                         viewModel.importCompanionProxyFromFilePicker(url: url)
                     }
+                } else if isImportingCubeLUT {
+                    viewModel.importCubeLUTs(from: urls)
                 } else {
                     viewModel.importFromFilePicker(urls: urls)
                 }
@@ -106,6 +133,7 @@ struct DarkroomRootView: View {
             }
             isPickingCompanionProxy = false
             isRelinkingFolder = false
+            isImportingCubeLUT = false
         }
         .photosPicker(
             isPresented: $isShowingPhotosPicker,
@@ -155,6 +183,7 @@ struct DarkroomRootView: View {
                 onImportFiles: {
                     isPickingCompanionProxy = false
                     isRelinkingFolder = false
+                    isImportingCubeLUT = false
                     isShowingFileImporter = true
                 },
                 onImportPhotos: {
@@ -167,12 +196,14 @@ struct DarkroomRootView: View {
             .padding(.horizontal, 14)
             .padding(.top, 6)
 
-            if viewModel.activeTab == .mediaBin {
+            switch viewModel.activeTab {
+            case .mediaBin:
                 MediaBinView(
                     viewModel: viewModel,
                     onImportFolderOrFiles: {
                         isPickingCompanionProxy = false
                         isRelinkingFolder = false
+                        isImportingCubeLUT = false
                         isShowingFileImporter = true
                     },
                     onImportPhotos: {
@@ -181,13 +212,30 @@ struct DarkroomRootView: View {
                     onRelinkFolder: {
                         isPickingCompanionProxy = false
                         isRelinkingFolder = true
+                        isImportingCubeLUT = false
                         isShowingFileImporter = true
                     }
                 )
-            } else if viewModel.activeAssetType == .photo {
-                PhotoDevelopView(viewModel: viewModel, offlineOverlay: AnyView(offlineOverlayCard))
-            } else {
-                developWorkspace
+                .transition(.opacity)
+            case .develop:
+                if viewModel.activeAssetType == .photo {
+                    PhotoDevelopView(viewModel: viewModel, offlineOverlay: AnyView(offlineOverlayCard))
+                        .transition(.opacity)
+                } else {
+                    developWorkspace
+                        .transition(.opacity)
+                }
+            case .export:
+                ExportHubView(
+                    viewModel: viewModel,
+                    onRelinkFolder: {
+                        isPickingCompanionProxy = false
+                        isRelinkingFolder = true
+                        isImportingCubeLUT = false
+                        isShowingFileImporter = true
+                    }
+                )
+                .transition(.opacity)
             }
         }
     }
@@ -220,20 +268,47 @@ struct DarkroomRootView: View {
             GradingControlsDeckView(
                 grade: viewModel.grade,
                 selectedParameter: $viewModel.selectedParameter,
+                selectedGradeSubTab: $viewModel.selectedVideoGradeSubTab,
+                selectedCurveChannel: $viewModel.selectedVideoCurveChannel,
+                selectedHSLBand: $viewModel.selectedVideoHSLBand,
+                selectedPointColorID: $viewModel.selectedVideoPointColorID,
+                importedLUTs: viewModel.importedVideoLUTs,
                 rating: viewModel.activeItemRating,
                 isDrawerExpanded: viewModel.isDevelopDrawerExpanded,
                 isEnabled: viewModel.hasPlayableVideo,
                 hasSelectedItem: viewModel.selectedClipID != nil,
+                isSamplingPointColor: viewModel.isSamplingVideoPointColor,
+                isVisualizingPointColorRange: viewModel.isVisualizingVideoPointColorRange,
                 onToggleDrawer: { expanded in
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                    withAnimation(.developPanelSpring) {
                         viewModel.setDevelopDrawerExpanded(expanded)
                     }
                 },
                 onSetRating: { viewModel.setActiveItemRating($0) },
                 onSelectProfile: { viewModel.setInputProfile($0) },
+                onSelectLookPreset: { viewModel.setVideoLookPreset($0) },
+                onChangeLUTIntensity: { viewModel.updateVideoLUTIntensity($0) },
+                onResetLUT: { viewModel.resetVideoLUT() },
+                onImportCubeLUT: {
+                    isPickingCompanionProxy = false
+                    isRelinkingFolder = false
+                    isImportingCubeLUT = true
+                    isShowingFileImporter = true
+                },
+                onDeleteCustomLUT: { viewModel.deleteImportedVideoLUT($0) },
                 onChangeValue: { viewModel.updateSelectedParameterValue($0) },
                 onResetSelected: { viewModel.resetSelectedParameter() },
-                onResetAll: { viewModel.resetAllParameters() }
+                onResetAll: { viewModel.resetAllParameters() },
+                onSelectGradeSubTab: { viewModel.setVideoGradeSubTab($0) },
+                onChangeToneCurve: { viewModel.setVideoToneCurve($0) },
+                onChangeColorMixer: { viewModel.setVideoColorMixer($0) },
+                onChangePointColor: { viewModel.setVideoPointColor($0) },
+                onToggleSamplingPointColor: { viewModel.setSamplingVideoPointColor($0) },
+                onToggleVisualizePointColorRange: { viewModel.toggleVisualizeVideoPointColorRange() },
+                onSelectPointColorSwatch: { viewModel.selectVideoPointColorSwatch(id: $0) },
+                onDeletePointColorSwatch: { viewModel.deleteVideoPointColorSwatch(id: $0) },
+                onResetPointColor: { viewModel.resetAllVideoPointColor() },
+                onCommitColorTools: { viewModel.commitVideoColorTools() }
             )
             .padding(.horizontal, 12)
             .padding(.bottom, 6)
@@ -247,15 +322,15 @@ struct DarkroomRootView: View {
             } label: {
                 Label("Media Bin", systemImage: "chevron.left")
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(VeyoTheme.textSecondary)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(Color.white.opacity(0.08), in: Capsule())
+                    .background(VeyoTheme.controlSurface, in: Capsule())
             }
 
             Text(meta.filename)
                 .font(.caption2.weight(.medium))
-                .foregroundStyle(.white.opacity(0.75))
+                .foregroundStyle(VeyoTheme.textSecondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
 
@@ -264,18 +339,18 @@ struct DarkroomRootView: View {
             if let posText = viewModel.currentMediaPositionText {
                 Text(posText)
                     .font(.caption2.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.82))
+                    .foregroundStyle(VeyoTheme.textSecondary)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(Color.white.opacity(0.08), in: Capsule())
+                    .background(VeyoTheme.controlSurface, in: Capsule())
             }
 
             Text(viewModel.crmStatus?.metadata.compactBadgeText ?? meta.compactBadgeText)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(Color(red: 0.96, green: 0.56, blue: 0.22))
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .foregroundStyle(VeyoTheme.accent)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
-                .background(Color.orange.opacity(0.14), in: Capsule())
+                .background(VeyoTheme.accent.opacity(0.14), in: Capsule())
                 .lineLimit(1)
         }
     }
@@ -284,62 +359,103 @@ struct DarkroomRootView: View {
     private var viewportArea: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color.black)
+                .fill(VeyoTheme.canvas)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(VeyoTheme.border, lineWidth: 1)
+                )
 
-            if viewModel.activeClipAvailability == .missing {
-                offlineOverlayCard
-            } else if viewModel.hasPlayableVideo, let renderer = viewModel.renderer {
-                MetalPreviewView(
-                    renderer: renderer,
-                    isBeforeAfterHeld: viewModel.isBeforeAfterHeld,
-                    onBeforeAfterChanged: { held in
-                        viewModel.setBeforeAfterHeld(held)
+            GeometryReader { proxy in
+                let pageStep = proxy.size.width + DevelopPagingPhysics.pageSpacing
+
+                ZStack {
+                    if let prevItem = viewModel.previousMediaItem, videoPagingOffset > 0.5 {
+                        DevelopNeighborPreviewCard(
+                            item: prevItem,
+                            image: viewModel.developPreviewImage(for: prevItem.id),
+                            padding: 0
+                        )
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .offset(x: videoPagingOffset - pageStep)
                     }
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            } else if let crm = viewModel.crmStatus {
-                CRMStatusCardView(
-                    status: crm,
-                    onLoadDetectedProxy: { proxyURL in
-                        viewModel.loadDetectedCompanionProxy(proxyURL)
-                    },
-                    onPickCompanionProxy: {
-                        isPickingCompanionProxy = true
-                        isRelinkingFolder = false
-                        isShowingFileImporter = true
+
+                    currentVideoViewportContent
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .offset(x: videoPagingOffset)
+
+                    if let nextItem = viewModel.nextMediaItem, videoPagingOffset < -0.5 {
+                        DevelopNeighborPreviewCard(
+                            item: nextItem,
+                            image: viewModel.developPreviewImage(for: nextItem.id),
+                            padding: 0
+                        )
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .offset(x: videoPagingOffset + pageStep)
                     }
-                )
-            } else {
-                VStack(spacing: 14) {
-                    Image("VeyoLogo")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 56, height: 56)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    Text("尚未选择调色片段")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                    Button {
-                        viewModel.switchTab(to: .mediaBin)
-                    } label: {
-                        Label("前往 Media Bin 选择或导入素材", systemImage: "rectangle.grid.2x2")
-                            .font(.caption.weight(.semibold))
+
+                    if viewModel.isSamplingVideoPointColor,
+                       let samplingImage = viewModel.videoSamplingPreviewImage {
+                        let imageRect = aspectFitRect(
+                            aspect: viewModel.videoSamplingContentAspect,
+                            in: proxy.size
+                        )
+                        PointColorLoupeOverlay(
+                            previewImage: samplingImage,
+                            imageRect: imageRect,
+                            containerSize: proxy.size,
+                            onSampled: { hsl in
+                                viewModel.addVideoPointColorSwatch(hsl: hsl)
+                            }
+                        )
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color(red: 0.92, green: 0.42, blue: 0.16))
                 }
-                .padding(24)
+                .frame(width: proxy.size.width, height: proxy.size.height)
+                .clipped()
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 12)
+                        .onChanged { value in
+                            guard !isAnimatingVideoPageCommit, !viewModel.isSamplingVideoPointColor else { return }
+                            let dx = value.translation.width
+                            let dy = value.translation.height
+                            if !videoDragAxisLocked {
+                                let dist = hypot(dx, dy)
+                                guard dist > 8 else { return }
+                                if abs(dx) > abs(dy) * 1.15 {
+                                    videoDragAxisLocked = true
+                                } else {
+                                    return
+                                }
+                            }
+                            videoPagingOffset = DevelopPagingPhysics.dampedOffset(
+                                rawX: dx,
+                                hasPrevious: viewModel.hasPreviousMediaItem,
+                                hasNext: viewModel.hasNextMediaItem
+                            )
+                        }
+                        .onEnded { value in
+                            guard videoDragAxisLocked else { return }
+                            videoDragAxisLocked = false
+                            commitVideoPaging(
+                                rawX: value.translation.width,
+                                predictedX: value.predictedEndTranslation.width,
+                                canvasWidth: proxy.size.width
+                            )
+                        }
+                )
             }
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
             if let crm = viewModel.crmStatus, crm.activeProxyFilename != nil {
                 VStack {
                     HStack {
                         Label("代理调色：\(crm.activeProxyFilename ?? "")", systemImage: "film.stack")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(VeyoTheme.textPrimary)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(.black.opacity(0.68), in: Capsule())
+                            .background(VeyoTheme.surface.opacity(0.9), in: Capsule())
+                            .overlay(Capsule().stroke(VeyoTheme.border, lineWidth: 1))
                         Spacer()
                     }
                     .padding(12)
@@ -348,19 +464,57 @@ struct DarkroomRootView: View {
             }
 
             if viewModel.hasPlayableVideo && viewModel.activeClipAvailability == .available {
+                if viewModel.isBeforeAfterHeld {
+                    VStack {
+                        Text("原图")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(VeyoTheme.surface.opacity(0.92), in: Capsule())
+                            .overlay(Capsule().stroke(VeyoTheme.accent, lineWidth: 1))
+                            .padding(.top, 10)
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                }
+
                 VStack {
                     Spacer()
-                    HStack {
+                    HStack(spacing: 8) {
                         Spacer()
+                        Button {
+                            viewModel.toggleBeforeAfter()
+                        } label: {
+                            Image(systemName: "rectangle.lefthalf.inset.filled")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(viewModel.isBeforeAfterHeld ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                                .frame(width: 32, height: 32)
+                                .background(
+                                    viewModel.isBeforeAfterHeld
+                                        ? VeyoTheme.accent
+                                        : VeyoTheme.surface.opacity(0.88),
+                                    in: Circle()
+                                )
+                                .overlay(
+                                    Circle().stroke(
+                                        viewModel.isBeforeAfterHeld ? VeyoTheme.accent : VeyoTheme.border,
+                                        lineWidth: 1
+                                    )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(viewModel.isBeforeAfterHeld ? "退出原图对比" : "对比原图")
+
                         Button {
                             viewModel.enterFullscreenPreview()
                         } label: {
                             Image(systemName: "arrow.up.left.and.arrow.down.right")
                                 .font(.caption.weight(.bold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(VeyoTheme.textPrimary)
                                 .frame(width: 32, height: 32)
-                                .background(.black.opacity(0.58), in: Circle())
-                                .overlay(Circle().stroke(.white.opacity(0.18), lineWidth: 1))
+                                .background(VeyoTheme.surface.opacity(0.88), in: Circle())
+                                .overlay(Circle().stroke(VeyoTheme.border, lineWidth: 1))
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("全屏预览")
@@ -369,31 +523,130 @@ struct DarkroomRootView: View {
                 }
             }
         }
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 24)
-                .onEnded { value in
-                    let dx = value.translation.width
-                    let dy = value.translation.height
-                    if abs(dx) > 60 && abs(dx) > abs(dy) * 1.5 {
-                        viewModel.navigateRelative(offset: dx < 0 ? 1 : -1)
-                    }
+    }
+
+    @ViewBuilder
+    private var currentVideoViewportContent: some View {
+        if viewModel.activeClipAvailability == .missing {
+            offlineOverlayCard
+        } else if viewModel.isTransitioningVideoFrame {
+            ZStack {
+                VeyoTheme.canvas
+                if let clipID = viewModel.selectedClipID,
+                   let poster = viewModel.developPreviewImage(for: clipID) {
+                    Image(uiImage: poster)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                } else {
+                    ProgressView()
+                        .tint(VeyoTheme.accent)
                 }
+            }
+        } else if viewModel.hasPlayableVideo, let renderer = viewModel.renderer {
+            MetalPreviewView(renderer: renderer)
+        } else if let crm = viewModel.crmStatus {
+            CRMStatusCardView(
+                status: crm,
+                onLoadDetectedProxy: { proxyURL in
+                    viewModel.loadDetectedCompanionProxy(proxyURL)
+                },
+                onPickCompanionProxy: {
+                    isPickingCompanionProxy = true
+                    isRelinkingFolder = false
+                    isImportingCubeLUT = false
+                    isShowingFileImporter = true
+                }
+            )
+        } else {
+            VStack(spacing: 14) {
+                Image("VeyoLogo")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 56, height: 56)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                Text("尚未选择调色片段")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.textPrimary)
+                Button {
+                    viewModel.switchTab(to: .mediaBin)
+                } label: {
+                    Label("前往 Media Bin 选择或导入素材", systemImage: "rectangle.grid.2x2")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.onAccent)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(VeyoTheme.accent)
+            }
+            .padding(24)
+        }
+    }
+
+    private func aspectFitRect(aspect: CGFloat, in container: CGSize) -> CGRect {
+        let safeAspect = max(0.01, aspect)
+        let containerAspect = container.width / max(1, container.height)
+        let drawSize: CGSize
+        if containerAspect > safeAspect {
+            let h = container.height
+            drawSize = CGSize(width: h * safeAspect, height: h)
+        } else {
+            let w = container.width
+            drawSize = CGSize(width: w, height: w / safeAspect)
+        }
+        return CGRect(
+            x: (container.width - drawSize.width) * 0.5,
+            y: (container.height - drawSize.height) * 0.5,
+            width: drawSize.width,
+            height: drawSize.height
         )
+    }
+
+    private func commitVideoPaging(rawX: CGFloat, predictedX: CGFloat, canvasWidth: CGFloat) {
+        let dir = DevelopPagingPhysics.commitDirection(
+            rawX: rawX,
+            predictedX: predictedX,
+            canvasWidth: canvasWidth,
+            hasPrevious: viewModel.hasPreviousMediaItem,
+            hasNext: viewModel.hasNextMediaItem
+        )
+
+        guard dir != 0 else {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                videoPagingOffset = 0
+            }
+            return
+        }
+
+        let targetOffset = dir > 0
+            ? -(canvasWidth + DevelopPagingPhysics.pageSpacing)
+            : (canvasWidth + DevelopPagingPhysics.pageSpacing)
+        isAnimatingVideoPageCommit = true
+
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.90), completionCriteria: .logicallyComplete) {
+            videoPagingOffset = targetOffset
+        } completion: {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                viewModel.navigateRelative(offset: dir)
+                videoPagingOffset = 0
+                isAnimatingVideoPageCommit = false
+            }
+        }
     }
 
     private var offlineOverlayCard: some View {
         VStack(spacing: 14) {
             Image(systemName: "externaldrive.badge.exclamationmark")
                 .font(.system(size: 40))
-                .foregroundStyle(.red)
+                .foregroundStyle(VeyoTheme.warningAmber)
 
             VStack(spacing: 6) {
                 Text("外接储存已断开 / 媒体离线")
                     .font(.headline)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(VeyoTheme.textPrimary)
                 Text(viewModel.activeOfflineReason ?? "请重新连接 USB-C 读卡器，目前的调色参数、时间码与星级已完整保留。")
                     .font(.caption)
-                    .foregroundStyle(.white.opacity(0.68))
+                    .foregroundStyle(VeyoTheme.textSecondary)
                     .multilineTextAlignment(.center)
             }
 
@@ -405,28 +658,35 @@ struct DarkroomRootView: View {
                 } label: {
                     Label("重新检测", systemImage: "arrow.clockwise")
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.onAccent)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(Color(red: 0.96, green: 0.56, blue: 0.22))
+                .tint(VeyoTheme.accent)
 
                 Button {
                     isPickingCompanionProxy = false
                     isRelinkingFolder = true
+                    isImportingCubeLUT = false
                     isShowingFileImporter = true
                 } label: {
                     Label("重新定位文件夹", systemImage: "folder.badge.questionmark")
                         .font(.subheadline.weight(.medium))
+                        .foregroundStyle(VeyoTheme.textPrimary)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                 }
                 .buttonStyle(.bordered)
-                .tint(.white.opacity(0.85))
+                .tint(VeyoTheme.controlSurface)
             }
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(VeyoTheme.surface.opacity(0.95), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(VeyoTheme.border, lineWidth: 1)
+        )
     }
 }

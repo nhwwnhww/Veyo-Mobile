@@ -1,0 +1,26 @@
+# macOS
+.DS_Store
+._*
+
+# SwiftPM & Xcode Build
+.build/
+.swiftpm/
+DerivedData/
+build/
+VeyoMobile.xcodeproj/
+
+# Xcode User State & Archives
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Temp & Local Caches
+*.tmp
+*.log
+Caches/

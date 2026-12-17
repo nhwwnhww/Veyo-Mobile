@@ -1,0 +1,86 @@
+name: VeyoMobile
+options:
+  bundleIdPrefix: com.weiweng
+  deploymentTarget:
+    iOS: "18.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+
+packages:
+  VeyoMobileCore:
+    path: Packages/VeyoMobileCore
+  VeyoVideoEngine:
+    path: Packages/VeyoVideoEngine
+  VeyoPhotoEngine:
+    path: Packages/VeyoPhotoEngine
+  VeyoPhotoCore:
+    path: Packages/VeyoPhotoCore
+
+targets:
+  VeyoMobile:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: App/VeyoMobileApp
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+        PRODUCT_BUNDLE_IDENTIFIER: com.weiweng.veyomobile
+        DEVELOPMENT_TEAM: H2L5HNRFZ9
+        INFOPLIST_FILE: App/VeyoMobileApp/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1"
+        ARCHS: arm64
+        SUPPORTED_PLATFORMS: iphoneos iphonesimulator
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        CODE_SIGN_STYLE: Automatic
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+    dependencies:
+      - package: VeyoMobileCore
+      - package: VeyoVideoEngine
+      - package: VeyoPhotoEngine
+      - package: VeyoPhotoCore
+
+  VeyoMobileDeviceTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: Tests/VeyoMobileDeviceTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.weiweng.veyomobile.tests
+        DEVELOPMENT_TEAM: H2L5HNRFZ9
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: YES
+        TARGETED_DEVICE_FAMILY: "1"
+        ARCHS: arm64
+        SUPPORTED_PLATFORMS: iphoneos iphonesimulator
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/VeyoMobile.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/VeyoMobile"
+    dependencies:
+      - target: VeyoMobile
+      - package: VeyoMobileCore
+      - package: VeyoVideoEngine
+
+schemes:
+  VeyoMobile:
+    build:
+      targets:
+        VeyoMobile: all
+        VeyoMobileDeviceTests: [test]
+    test:
+      targets:
+        - VeyoMobileDeviceTests

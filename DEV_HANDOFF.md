@@ -27,6 +27,16 @@
 - **视频导出升级「快捷预设 + 完整自定义参数」（已纳入 `v1.1.0` 稳定版）**：`ExportPreset.swift` 新增 `ExportVideoFrameRate`（`原帧率 / 30 fps / 24 fps`）、`videoIncludeAudio` 与 4K/1080p 分档码率计算及大小预估；`MobileVideoExporter.swift` 真实落地编码、等比分辨率、目标码率、限帧与静音跳过音轨；`ExportSheetView.swift` 与 `ExportSettingsSheetView` 统一提供 `原片高画质 | 社交直出 | 快速分享` 快捷预设、完整参数面板及实时预估输出大小。
 - **全站 UI 视觉主题（VEYO 微影专业深色主题）**：已抽取统一 `VeyoTheme` 集中式设计系统（深空石墨 `#181B1D` 画布、雾面炭灰 `#24292D` 抽屉卡片、深邃板岩 `#32393F` 控制项与滑轨、Tiffany Blue `#0ABAB5` 主操作强调色、轻霧薄荷 `#D9F2F0` 激活胶囊、柔和云白 `#F8FAFA` / 雾面鋁灰 `#D8DFE2` / 理性岩灰 `#4E5D66` 文字层级，以及独立琥珀金评分星 `#F5B731`、琥珀黄离线提示、珊瑚红 `#E55353` 危险操作与洋红遮罩高亮），全面替换旧橙色与纯黑背景（仅全屏预览保留 `#000000`），并统一 `VeyoPrecisionSlider` 精密刻度滑桿与 `.monospacedDigit()` 数值排版（预留 `VeyoColorPalette.light` 浅色扩展结构）。
 
-## 3. 后续开发约束（强规则）
-- **禁止**自动运行任何 `xcodebuild`、Simulator 或真机安装/启动命令。
-- 每次迭代**仅做最小范围代码修改**，由用户自行用 Xcode **`⌘R`** 在 **Wei's 16 Pro Max** 验证。
+## 3. AI 协作与开发约束（强规则）
+- **目标装置与模拟器红线**：唯一目标装置为真机 **`Wei's 16 Pro Max`**（iOS 18+ `arm64`）；**严禁**启动任何 Simulator，**严禁**自动执行真机安装或启动命令。
+- **低 Token 自动验证闭环（`check.sh`）**：
+  - 每次改完代码**必须**运行 `./scripts/check.sh`（默认以 `generic/platform=iOS` + `CODE_SIGNING_ALLOWED=NO` 纯编译校验，只输出最多 25 行去重 `error:`，绝不启动模拟器；若环境受限可退回 `./scripts/check.sh --parse-only`）。
+  - **严禁**直接裸跑未过滤的 `xcodebuild` 打印全量日志。
+  - 若 `check.sh` 报错，**最多自动修复 2 轮**；超过 2 轮仍未通过必须立即停下来汇报根因与卡点，由用户拍板，防止死循环烧 Token。
+- **最小改动与可审阅交付**：
+  - 每次迭代仅做最小范围、单模块的精准改动；通过 `check.sh` 后，输出 **3 行核心改动逻辑摘要**（方便用户理解并把关）以及 **1 行规范 `git commit` 建议**（`feat(scope): ...` / `fix(scope): ...` / `task(scope): ...`，便于后续查看历史与自动生成更新日志），再由用户自己在 Xcode 按 **`⌘R`** 真机体验。
+- **0-Token 发版规范**：
+  - 版本号更新、README 同步、打 tag 与推送统一由 `./scripts/release.sh <version> [--note "..."] [--push]` 完成，AI 不必手改多处版本字符串或生成跨窗口 push 指令。
+- **产品方向护栏（防跑偏）**：
+  - 保持 Project-First 零拷贝与轻量化定位，优先保证管线稳定、手感流畅与未来批量 AI 修图/剪辑接口的可扩展性，不盲目堆砌重型传统 UI。
+

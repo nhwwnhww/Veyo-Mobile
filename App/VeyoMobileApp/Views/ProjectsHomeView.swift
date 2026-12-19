@@ -266,6 +266,13 @@ struct ProjectsHomeView: View {
 
     private func projectCard(_ project: VeyoProject) -> some View {
         let mode = project.workflowMode
+        let isLiveOnMac = lanSync.discoveredPeers.contains { peer in
+            peer.platform == .macOS && peer.projects.contains {
+                $0.id == project.id || $0.name.caseInsensitiveCompare(project.name) == .orderedSame
+            }
+        }
+        let isImportedToMac = (project.lastSyncedToMacAt != nil) || isLiveOnMac
+
         return HStack(spacing: 0) {
             Button {
                 viewModel.openProject(project)
@@ -314,7 +321,37 @@ struct ProjectsHomeView: View {
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(VeyoTheme.textSecondary)
                     }
-                    Spacer(minLength: 0)
+
+                    Spacer(minLength: 6)
+
+                    if isImportedToMac {
+                        HStack(spacing: 4) {
+                            if isLiveOnMac {
+                                Circle()
+                                    .fill(Color.green)
+                                    .frame(width: 5, height: 5)
+                            } else {
+                                Image(systemName: "laptopcomputer")
+                                    .font(.system(size: 9, weight: .semibold))
+                            }
+                            Text("已导入电脑")
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .foregroundStyle(isLiveOnMac ? Color.green : VeyoTheme.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            (isLiveOnMac ? Color.green.opacity(0.14) : VeyoTheme.accent.opacity(0.12)),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule()
+                                .stroke(
+                                    isLiveOnMac ? Color.green.opacity(0.32) : VeyoTheme.accent.opacity(0.24),
+                                    lineWidth: 0.75
+                                )
+                        )
+                    }
                 }
                 .padding(.vertical, 10)
                 .padding(.leading, 10)

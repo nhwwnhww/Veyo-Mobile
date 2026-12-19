@@ -182,6 +182,7 @@ final class MobileLANSyncManager: ObservableObject {
                                 handoffPack: pack
                             )
                             try await LANSyncFramer.send(header: reply, over: connection)
+                            self.markProjectSyncedToMac(id: project.id, macName: header.deviceName)
                         } else {
                             let err = LANSyncFrameHeader(
                                 kind: .error,
@@ -221,7 +222,7 @@ final class MobileLANSyncManager: ObservableObject {
 
                     case .projectPack:
                         if let pack = header.handoffPack {
-                            let msg = self.applyIncomingPackFromMac(pack)
+                            let msg = self.applyIncomingPackFromMac(pack, macName: header.deviceName)
                             let ack = LANSyncFrameHeader(
                                 kind: .ack,
                                 deviceID: self.deviceID,
@@ -330,6 +331,7 @@ final class MobileLANSyncManager: ObservableObject {
             try await LANSyncFramer.send(header: frame, over: connection)
             let (reply, _) = try await LANSyncFramer.receiveFrame(from: connection)
             if reply.kind == .ack {
+                markProjectSyncedToMac(id: project.id, macName: peer.name)
                 statusMessage = reply.message ?? "已推送到 \(peer.name)，请在 Mac 上确认同步"
             } else {
                 errorMessage = reply.message ?? "推送未完成"
@@ -407,6 +409,7 @@ final class MobileLANSyncManager: ObservableObject {
             try await LANSyncFramer.send(header: frame, over: pushConn)
             let (reply, _) = try await LANSyncFramer.receiveFrame(from: pushConn)
             if reply.kind == .ack {
+                markProjectSyncedToMac(id: latestProject.id, macName: peer.name)
                 if phoneUpdatedCount > 0 {
                     statusMessage = "双向同步完成：手机更新 \(phoneUpdatedCount) 项，已同步到 \(peer.name)"
                 } else {
@@ -461,7 +464,9 @@ final class MobileLANSyncManager: ObservableObject {
                     handoffPack: pack
                 )
                 try await LANSyncFramer.send(header: frame, over: connection)
-                _ = try? await LANSyncFramer.receiveFrame(from: connection)
+                if let (reply, _) = try? await LANSyncFramer.receiveFrame(from: connection), reply.kind == .ack {
+                    self.markProjectSyncedToMac(id: latestProject.id, macName: peer.name)
+                }
             } catch {
                 // Silent failure when peer closes or leaves LAN
             }
@@ -748,7 +753,19 @@ final class MobileLANSyncManager: ObservableObject {
         }
     }
 
-    private func applyIncomingPackFromMac(_ pack: VeyoHandoffPack) -> String {
+    private func markProjectSyncedToMac(id: UUID, macName: String?) {
+        var projects = ProjectStore.loadProjects()
+        guard let idx = projects.firstIndex(where: { $0.id == id }) else { return }
+        let cleanName = macName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        projects[idx].lastSyncedToMacAt = Date()
+        if let cleanName, !cleanName.isEmpty {
+            projects[idx].lastSyncedMacName = cleanName
+        }
+        ProjectStore.saveProject(projects[idx])
+        onProjectsDidUpdate?()
+    }
+
+    private func applyIncomingPackFromMac(_ pack: VeyoHandoffPack, macName: String? = nil) -> String {
         var projects = ProjectStore.loadProjects()
         let packNames = Set(pack.items.map { $0.filename.lowercased() })
 
@@ -766,6 +783,11 @@ final class MobileLANSyncManager: ObservableObject {
         }
 
         let summary = VeyoHandoffPack.apply(pack, to: &projects[idx], newestWins: true)
+        let wasMarkedSynced = projects[idx].lastSyncedToMacAt != nil
+        projects[idx].lastSyncedToMacAt = Date()
+        if let macName, !macName.isEmpty {
+            projects[idx].lastSyncedMacName = macName
+        }
         if summary.totalUpdated > 0 {
             suppressAutoPushUntil = Date().addingTimeInterval(2.0)
             ProjectStore.saveProject(projects[idx])
@@ -773,6 +795,10 @@ final class MobileLANSyncManager: ObservableObject {
             statusMessage = "已同步 Mac「\(pack.projectName)」：更新 \(summary.updatedPhotos) 照片、\(summary.updatedVideos) 视频"
             return "手机更新 \(summary.updatedPhotos) 张照片、\(summary.updatedVideos) 段视频"
         } else {
+            if !wasMarkedSynced {
+                ProjectStore.saveProject(projects[idx])
+                onProjectsDidUpdate?()
+            }
             return "手机端已是最新"
         }
     }

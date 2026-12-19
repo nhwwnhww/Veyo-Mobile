@@ -292,6 +292,8 @@ public struct VeyoProject: Identifiable, Codable, Equatable, Sendable {
     public var entries: [ProjectMediaEntry]
     public var coverEntryID: UUID?
     public var workspaceTimeline: WorkspaceTimelineSequence
+    public var lastSyncedToMacAt: Date?
+    public var lastSyncedMacName: String?
 
     public init(
         id: UUID = UUID(),
@@ -302,7 +304,9 @@ public struct VeyoProject: Identifiable, Codable, Equatable, Sendable {
         folderBookmarks: [String: Data] = [:],
         entries: [ProjectMediaEntry] = [],
         coverEntryID: UUID? = nil,
-        workspaceTimeline: WorkspaceTimelineSequence = .empty
+        workspaceTimeline: WorkspaceTimelineSequence = .empty,
+        lastSyncedToMacAt: Date? = nil,
+        lastSyncedMacName: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -313,6 +317,8 @@ public struct VeyoProject: Identifiable, Codable, Equatable, Sendable {
         self.entries = entries
         self.coverEntryID = coverEntryID
         self.workspaceTimeline = workspaceTimeline
+        self.lastSyncedToMacAt = lastSyncedToMacAt
+        self.lastSyncedMacName = lastSyncedMacName
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -325,6 +331,8 @@ public struct VeyoProject: Identifiable, Codable, Equatable, Sendable {
         case entries
         case coverEntryID
         case workspaceTimeline
+        case lastSyncedToMacAt
+        case lastSyncedMacName
     }
 
     public init(from decoder: Decoder) throws {
@@ -339,6 +347,8 @@ public struct VeyoProject: Identifiable, Codable, Equatable, Sendable {
         self.coverEntryID = try container.decodeIfPresent(UUID.self, forKey: .coverEntryID)
         let decodedTimeline = try container.decodeIfPresent(WorkspaceTimelineSequence.self, forKey: .workspaceTimeline) ?? .empty
         self.workspaceTimeline = decodedTimeline
+        self.lastSyncedToMacAt = try container.decodeIfPresent(Date.self, forKey: .lastSyncedToMacAt)
+        self.lastSyncedMacName = try container.decodeIfPresent(String.self, forKey: .lastSyncedMacName)
         if let explicitMode = try container.decodeIfPresent(ProjectWorkflowMode.self, forKey: .workflowMode) {
             self.workflowMode = explicitMode
         } else if !decodedEntries.isEmpty && decodedEntries.allSatisfy({ $0.assetType == .photo }) && decodedTimeline.clips.isEmpty {

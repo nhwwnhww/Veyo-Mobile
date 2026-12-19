@@ -429,7 +429,7 @@ final class MobileLANSyncManager: ObservableObject {
     }
 
     nonisolated private static func loadOriginalMediaData(projectID: UUID, filename: String) async -> Data? {
-        let projects = ProjectStore.loadProjects()
+        let projects = await MainActor.run { ProjectStore.loadProjects() }
         guard let project = projects.first(where: { $0.id == projectID }),
               let entry = project.entries.first(where: {
                   $0.source.filename.caseInsensitiveCompare(filename) == .orderedSame

@@ -52,6 +52,31 @@ public enum LANSyncFrameKind: String, Codable, Sendable {
     case mediaFileData
     case ack
     case error
+    case requestPreviewImage
+    case previewImageData
+    case syncPresets
+}
+
+public struct LANSyncPhotoPreset: Codable, Identifiable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var category: String
+    public var updatedAt: Date
+    public var grade: HandoffPhotoGrade
+
+    public init(
+        id: String,
+        name: String,
+        category: String,
+        updatedAt: Date,
+        grade: HandoffPhotoGrade
+    ) {
+        self.id = id
+        self.name = name
+        self.category = category
+        self.updatedAt = updatedAt
+        self.grade = grade
+    }
 }
 
 public struct LANSyncFrameHeader: Codable, Sendable {
@@ -65,6 +90,7 @@ public struct LANSyncFrameHeader: Codable, Sendable {
     public var projectName: String?
     public var filename: String?
     public var handoffPack: VeyoHandoffPack?
+    public var presets: [LANSyncPhotoPreset]? = nil
     public var message: String?
     public var payloadByteCount: Int
 
@@ -79,6 +105,7 @@ public struct LANSyncFrameHeader: Codable, Sendable {
         projectName: String? = nil,
         filename: String? = nil,
         handoffPack: VeyoHandoffPack? = nil,
+        presets: [LANSyncPhotoPreset]? = nil,
         message: String? = nil,
         payloadByteCount: Int = 0
     ) {
@@ -92,6 +119,7 @@ public struct LANSyncFrameHeader: Codable, Sendable {
         self.projectName = projectName
         self.filename = filename
         self.handoffPack = handoffPack
+        self.presets = presets
         self.message = message
         self.payloadByteCount = payloadByteCount
     }

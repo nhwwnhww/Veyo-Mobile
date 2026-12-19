@@ -234,6 +234,7 @@ public struct PhotoPreset: Identifiable, Codable, Equatable, Hashable, Sendable 
     public let isBuiltIn: Bool
     public var recipe: PhotoPresetRecipe
     public var createdAt: Date
+    public var updatedAt: Date
 
     public static let originalID = "builtin.original"
     public static let autoEnhanceID = "builtin.auto_enhance"
@@ -244,7 +245,8 @@ public struct PhotoPreset: Identifiable, Codable, Equatable, Hashable, Sendable 
         subtitle: String = "",
         isBuiltIn: Bool = false,
         recipe: PhotoPresetRecipe,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        updatedAt: Date? = nil
     ) {
         self.id = id
         self.name = name
@@ -252,10 +254,11 @@ public struct PhotoPreset: Identifiable, Codable, Equatable, Hashable, Sendable 
         self.isBuiltIn = isBuiltIn
         self.recipe = recipe
         self.createdAt = createdAt
+        self.updatedAt = updatedAt ?? createdAt
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, subtitle, isBuiltIn, recipe, createdAt
+        case id, name, subtitle, isBuiltIn, recipe, createdAt, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -265,7 +268,9 @@ public struct PhotoPreset: Identifiable, Codable, Equatable, Hashable, Sendable 
         self.subtitle = try container.decodeIfPresent(String.self, forKey: .subtitle) ?? ""
         self.isBuiltIn = try container.decodeIfPresent(Bool.self, forKey: .isBuiltIn) ?? false
         self.recipe = try container.decodeIfPresent(PhotoPresetRecipe.self, forKey: .recipe) ?? .identity
-        self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        let decodedCreatedAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        self.createdAt = decodedCreatedAt
+        self.updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? decodedCreatedAt
     }
 
     // MARK: - 6 Built-in Film / Vintage / Dreamy / B&W Presets
@@ -543,5 +548,115 @@ public enum PhotoPresetStore {
         encoder.dateEncodingStrategy = .iso8601
         guard let data = try? encoder.encode(presets) else { return }
         try? data.write(to: url, options: .atomic)
+    }
+}
+
+// MARK: - LAN Sync Preset Conversion & Merge
+
+public struct PhotoPresetMergeResult: Equatable, Sendable {
+    public let merged: [PhotoPreset]
+    public let addedCount: Int
+    public let updatedCount: Int
+
+    public init(merged: [PhotoPreset], addedCount: Int, updatedCount: Int) {
+        self.merged = merged
+        self.addedCount = addedCount
+        self.updatedCount = updatedCount
+    }
+}
+
+extension PhotoPreset {
+    private static var reservedBuiltInIDs: Set<String> {
+        var ids = Set(builtInPresets.map(\.id))
+        ids.insert(originalID)
+        ids.insert(autoEnhanceID)
+        return ids
+    }
+
+    private var isProtectedBuiltIn: Bool {
+        isBuiltIn || id.hasPrefix("builtin.") || Self.reservedBuiltInIDs.contains(id)
+    }
+
+    public func toLANSyncPreset() -> LANSyncPhotoPreset {
+        var settings = PhotoGradeSettings()
+        settings.applyPresetRecipe(recipe, presetID: nil, intensity: 1.0)
+        return LANSyncPhotoPreset(
+            id: id,
+            name: name,
+            category: subtitle.isEmpty ? "自定义" : subtitle,
+            updatedAt: updatedAt,
+            grade: HandoffPhotoGrade.from(settings)
+        )
+    }
+
+    public static func from(_ syncPreset: LANSyncPhotoPreset) -> PhotoPreset {
+        let trimmedCategory = syncPreset.category.trimmingCharacters(in: .whitespacesAndNewlines)
+        return PhotoPreset(
+            id: syncPreset.id,
+            name: syncPreset.name,
+            subtitle: trimmedCategory.isEmpty ? "自定义" : trimmedCategory,
+            isBuiltIn: false,
+            recipe: syncPreset.grade.toPhotoPresetRecipe(),
+            createdAt: syncPreset.updatedAt,
+            updatedAt: syncPreset.updatedAt
+        )
+    }
+
+    /// Merges only user-defined presets by `id` and `updatedAt`, preserving local order and leaving built-in presets untouched.
+    public static func mergeUserPresets(local: [PhotoPreset], incoming: [PhotoPreset]) -> PhotoPresetMergeResult {
+        var result: [PhotoPreset] = local.filter { !$0.isProtectedBuiltIn }
+        var indexByID: [String: Int] = [:]
+        for (idx, preset) in result.enumerated() {
+            indexByID[preset.id] = idx
+        }
+
+        var addedCount = 0
+        var updatedCount = 0
+
+        for remote in incoming where !remote.isProtectedBuiltIn {
+            if let existingIdx = indexByID[remote.id] {
+                let existing = result[existingIdx]
+                if remote.updatedAt > existing.updatedAt {
+                    result[existingIdx] = PhotoPreset(
+                        id: existing.id,
+                        name: remote.name,
+                        subtitle: remote.subtitle,
+                        isBuiltIn: false,
+                        recipe: remote.recipe,
+                        createdAt: min(existing.createdAt, remote.createdAt),
+                        updatedAt: remote.updatedAt
+                    )
+                    updatedCount += 1
+                }
+            } else {
+                indexByID[remote.id] = result.count
+                result.append(
+                    PhotoPreset(
+                        id: remote.id,
+                        name: remote.name,
+                        subtitle: remote.subtitle,
+                        isBuiltIn: false,
+                        recipe: remote.recipe,
+                        createdAt: remote.createdAt,
+                        updatedAt: remote.updatedAt
+                    )
+                )
+                addedCount += 1
+            }
+        }
+
+        return PhotoPresetMergeResult(
+            merged: result,
+            addedCount: addedCount,
+            updatedCount: updatedCount
+        )
+    }
+
+    public static func mergeUserPresets(
+        local: [PhotoPreset],
+        incomingSyncPresets: [LANSyncPhotoPreset]
+    ) -> PhotoPresetMergeResult {
+        let converted = incomingSyncPresets.map(PhotoPreset.from)
+        return mergeUserPresets(local: local, incoming: converted)
     }
 }

@@ -105,6 +105,9 @@ struct ProjectsHomeView: View {
             lanSync.onProjectsDidUpdate = {
                 viewModel.refreshProjectsList()
             }
+            lanSync.onPresetsDidUpdate = {
+                viewModel.reloadUserPresets()
+            }
             lanSync.start()
         }
         .alert("删除项目索引？", isPresented: Binding(

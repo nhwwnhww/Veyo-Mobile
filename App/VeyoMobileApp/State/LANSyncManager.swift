@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import Network
 import Photos
 import UIKit
@@ -25,6 +26,7 @@ final class MobileLANSyncManager: ObservableObject {
     @Published var isListening: Bool = false
     @Published var discoveredPeers: [MobileLANSyncPeer] = []
     @Published var isSyncing: Bool = false
+    @Published var syncProgress: Double? = nil
     @Published var statusMessage: String?
     @Published var errorMessage: String?
 
@@ -32,6 +34,7 @@ final class MobileLANSyncManager: ObservableObject {
     let deviceName: String
 
     var onProjectsDidUpdate: (() -> Void)?
+    var onPresetsDidUpdate: (() -> Void)?
 
     private let networkQueue = DispatchQueue(label: "com.veyo.mobile.lansync", qos: .userInitiated)
     private var listener: NWListener?
@@ -227,6 +230,27 @@ final class MobileLANSyncManager: ObservableObject {
                             try await LANSyncFramer.send(header: ack, over: connection)
                         }
 
+                    case .syncPresets:
+                        let incoming = header.presets ?? []
+                        let local = PhotoPresetStore.loadUserPresets()
+                        let result = PhotoPreset.mergeUserPresets(
+                            local: local,
+                            incomingSyncPresets: incoming
+                        )
+                        PhotoPresetStore.saveUserPresets(result.merged)
+                        self.onPresetsDidUpdate?()
+                        let msg = "预设已合并：共 \(result.merged.count) 个（新增 \(result.addedCount)、更新 \(result.updatedCount)）"
+                        self.statusMessage = msg
+                        let reply = LANSyncFrameHeader(
+                            kind: .syncPresets,
+                            deviceID: self.deviceID,
+                            deviceName: self.deviceName,
+                            platform: .iOS,
+                            presets: result.merged.map { $0.toLANSyncPreset() },
+                            message: msg
+                        )
+                        try await LANSyncFramer.send(header: reply, over: connection)
+
                     default:
                         return
                     }
@@ -345,6 +369,229 @@ final class MobileLANSyncManager: ObservableObject {
         }
     }
 
+    func pullProjectWithPreviewsFromMac(_ peer: MobileLANSyncPeer) async {
+        isSyncing = true
+        errorMessage = nil
+        syncProgress = 0
+        statusMessage = "正在从 \(peer.name) 获取项目索引…"
+        defer {
+            isSyncing = false
+            syncProgress = nil
+        }
+
+        let params = NWParameters.tcp
+        params.includePeerToPeer = true
+        let connection = NWConnection(to: peer.endpoint, using: params)
+        connection.start(queue: networkQueue)
+        defer { connection.cancel() }
+
+        do {
+            try await Self.waitUntilReady(connection)
+            let req = LANSyncFrameHeader(
+                kind: .requestProjectPack,
+                deviceID: deviceID,
+                deviceName: deviceName,
+                platform: .iOS
+            )
+            try await LANSyncFramer.send(header: req, over: connection)
+            let (reply, _) = try await LANSyncFramer.receiveFrame(from: connection)
+            guard reply.kind == .projectPack, let pack = reply.handoffPack else {
+                errorMessage = reply.message ?? "未能从 Mac 获取项目索引"
+                return
+            }
+
+            let photoItems = pack.items.filter { $0.assetType.lowercased() == "photo" }
+            guard !photoItems.isEmpty else {
+                statusMessage = "Mac 项目「\(pack.projectName)」暂无可拉取的照片预览图"
+                return
+            }
+
+            let previewDir = Self.previewCacheDirectory(for: pack.projectID)
+            try FileManager.default.createDirectory(at: previewDir, withIntermediateDirectories: true)
+
+            struct SyncedPreviewRecord {
+                let item: VeyoHandoffItem
+                let localURL: URL
+                let wasDownloaded: Bool
+            }
+
+            var syncedRecords: [SyncedPreviewRecord] = []
+            syncedRecords.reserveCapacity(photoItems.count)
+
+            let total = photoItems.count
+            var downloadedCount = 0
+            var cachedHitCount = 0
+            var failedCount = 0
+
+            for (index, item) in photoItems.enumerated() {
+                syncProgress = Double(index) / Double(max(1, total))
+                let safeFilename = Self.sanitizedPreviewFilename(for: item.filename)
+                let localURL = previewDir.appendingPathComponent(safeFilename)
+
+                if Self.hasNonEmptyFile(at: localURL) {
+                    statusMessage = "正在校对已缓存预览图 \(index + 1)/\(total)…"
+                    cachedHitCount += 1
+                    syncedRecords.append(
+                        SyncedPreviewRecord(item: item, localURL: localURL, wasDownloaded: false)
+                    )
+                    continue
+                }
+
+                statusMessage = "正在拉取预览图 \(index + 1)/\(total)…"
+                let imgReq = LANSyncFrameHeader(
+                    kind: .requestPreviewImage,
+                    deviceID: deviceID,
+                    deviceName: deviceName,
+                    platform: .iOS,
+                    projectID: pack.projectID,
+                    filename: item.filename
+                )
+                try await LANSyncFramer.send(header: imgReq, over: connection)
+                let (imgReply, imgPayload) = try await LANSyncFramer.receiveFrame(from: connection)
+                if imgReply.kind == .previewImageData, !imgPayload.isEmpty {
+                    try imgPayload.write(to: localURL, options: [.atomic])
+                    downloadedCount += 1
+                    syncedRecords.append(
+                        SyncedPreviewRecord(item: item, localURL: localURL, wasDownloaded: true)
+                    )
+                } else {
+                    failedCount += 1
+                }
+            }
+
+            syncProgress = 1.0
+
+            var projects = ProjectStore.loadProjects()
+            let existingIndex = projects.firstIndex(where: { $0.id == pack.projectID })
+                ?? projects.firstIndex(where: {
+                    $0.name.caseInsensitiveCompare(pack.projectName) == .orderedSame
+                })
+
+            var project: VeyoProject
+            if let existingIndex {
+                project = projects[existingIndex]
+            } else {
+                let name = VeyoProject.validatedName(pack.projectName) ?? "Mac 同步项目"
+                project = VeyoProject(
+                    id: pack.projectID,
+                    name: name,
+                    workflowMode: .photo
+                )
+            }
+
+            for record in syncedRecords {
+                let item = record.item
+                let localURL = record.localURL
+                let localFileSize = (try? FileManager.default.attributesOfItem(atPath: localURL.path)[.size] as? NSNumber)?.int64Value
+                let bookmark = SecurityScopedMediaResource.makeBookmark(for: localURL)
+                let source = MediaSourceReference.fileBookmark(
+                    bookmarkData: bookmark,
+                    originalPath: localURL.path,
+                    filename: item.filename,
+                    relativePath: item.relativePath,
+                    fileSizeBytes: item.fileSizeBytes ?? localFileSize,
+                    folderBookmarkKey: nil
+                )
+                let clampedRating = max(0, min(5, item.rating))
+
+                let entryID: UUID
+                if let entryIdx = project.entries.firstIndex(where: {
+                    $0.source.filename.caseInsensitiveCompare(item.filename) == .orderedSame
+                }) {
+                    project.entries[entryIdx].assetType = .photo
+                    project.entries[entryIdx].source = source
+                    project.entries[entryIdx].rating = clampedRating
+                    let baseGrade = project.entries[entryIdx].photoGrade ?? PhotoGradeSettings()
+                    project.entries[entryIdx].photoGrade = item.photoGrade?.toPhotoGradeSettings(base: baseGrade) ?? baseGrade
+                    project.entries[entryIdx].cachedSpecBadge = "2048px 预览"
+                    entryID = project.entries[entryIdx].id
+                } else {
+                    let entry = ProjectMediaEntry(
+                        assetType: .photo,
+                        source: source,
+                        rating: clampedRating,
+                        grade: .default,
+                        photoGrade: item.photoGrade?.toPhotoGradeSettings() ?? PhotoGradeSettings(),
+                        cachedSpecBadge: "2048px 预览"
+                    )
+                    project.entries.append(entry)
+                    entryID = entry.id
+                }
+
+                if record.wasDownloaded || ProjectStore.loadThumbnail(projectID: project.id, entryID: entryID) == nil {
+                    if let thumbImage = Self.makeThumbnailImage(from: localURL, maxPixelSize: 320) {
+                        ProjectStore.saveThumbnail(thumbImage, projectID: project.id, entryID: entryID)
+                    }
+                }
+            }
+
+            if project.coverEntryID == nil {
+                project.coverEntryID = project.entries.first?.id
+            }
+            project.updatedAt = Date()
+            ProjectStore.saveProject(project)
+            onProjectsDidUpdate?()
+
+            var summaryParts: [String] = []
+            if downloadedCount > 0 {
+                summaryParts.append("新下载 \(downloadedCount)")
+            }
+            if cachedHitCount > 0 {
+                summaryParts.append("复用缓存 \(cachedHitCount)")
+            }
+            if failedCount > 0 {
+                summaryParts.append("失败 \(failedCount)")
+            }
+            let detail = summaryParts.isEmpty ? "无变更" : summaryParts.joined(separator: "、")
+            statusMessage = "已同步「\(project.name)」预览图（\(detail)）"
+        } catch {
+            errorMessage = "拉取项目与预览图失败：\(error.localizedDescription)"
+        }
+    }
+
+    func syncPresetsWithPeer(_ peer: MobileLANSyncPeer) async {
+        isSyncing = true
+        errorMessage = nil
+        statusMessage = "正在与 \(peer.name) 同步自定义预设…"
+        defer { isSyncing = false }
+
+        let params = NWParameters.tcp
+        params.includePeerToPeer = true
+        let connection = NWConnection(to: peer.endpoint, using: params)
+        connection.start(queue: networkQueue)
+        defer { connection.cancel() }
+
+        do {
+            try await Self.waitUntilReady(connection)
+            let localPresets = PhotoPresetStore.loadUserPresets()
+            let request = LANSyncFrameHeader(
+                kind: .syncPresets,
+                deviceID: deviceID,
+                deviceName: deviceName,
+                platform: .iOS,
+                presets: localPresets.map { $0.toLANSyncPreset() }
+            )
+            try await LANSyncFramer.send(header: request, over: connection)
+            let (reply, _) = try await LANSyncFramer.receiveFrame(from: connection)
+            if reply.kind == .syncPresets {
+                let latestLocal = PhotoPresetStore.loadUserPresets()
+                let result = PhotoPreset.mergeUserPresets(
+                    local: latestLocal,
+                    incomingSyncPresets: reply.presets ?? []
+                )
+                PhotoPresetStore.saveUserPresets(result.merged)
+                onPresetsDidUpdate?()
+                statusMessage = "预设同步完成：共 \(result.merged.count) 个（新增 \(result.addedCount)、更新 \(result.updatedCount)）"
+            } else if reply.kind == .ack {
+                statusMessage = reply.message ?? "已完成预设同步"
+            } else {
+                errorMessage = reply.message ?? "未能完成预设同步"
+            }
+        } catch {
+            errorMessage = "预设同步失败：\(error.localizedDescription)"
+        }
+    }
+
     // MARK: - Helpers
 
     private func buildLocalProjectSummaries() -> [LANSyncProjectSummary] {
@@ -425,6 +672,49 @@ final class MobileLANSyncManager: ObservableObject {
             lock.lock()
             defer { lock.unlock() }
             return data
+        }
+    }
+
+    nonisolated private static func previewCacheDirectory(for projectID: UUID) -> URL {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return documents
+            .appendingPathComponent("VeyoSyncedPreviews", isDirectory: true)
+            .appendingPathComponent(projectID.uuidString, isDirectory: true)
+    }
+
+    nonisolated private static func sanitizedPreviewFilename(for originalFilename: String) -> String {
+        let cleaned = originalFilename
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = cleaned.isEmpty ? "preview" : cleaned
+        return "\(base).jpg"
+    }
+
+    nonisolated private static func hasNonEmptyFile(at url: URL) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? NSNumber else {
+            return false
+        }
+        return size.int64Value > 0
+    }
+
+    nonisolated private static func makeThumbnailImage(from url: URL, maxPixelSize: Int) -> UIImage? {
+        autoreleasepool {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+                return nil
+            }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+                return nil
+            }
+            return UIImage(cgImage: cgImage)
         }
     }
 

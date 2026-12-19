@@ -12,7 +12,9 @@ struct LANSyncSheetView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     statusBanner
 
-                    if let status = lanSync.statusMessage {
+                    if lanSync.isSyncing {
+                        progressBanner
+                    } else if let status = lanSync.statusMessage {
                         HStack(spacing: 8) {
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundStyle(.green)
@@ -83,7 +85,7 @@ struct LANSyncSheetView: View {
                 Text(lanSync.isListening ? "局域网服务已就绪：\(lanSync.deviceName)" : "正在开启局域网广播…")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(VeyoTheme.textPrimary)
-                Text("保持页面打开，Mac 端可直接拉取项目索引、编辑参数及手机原片。")
+                Text("保持页面打开，可拉取 Mac 项目与 2048px 预览图、编辑参数，并双向同步自定义预设。")
                     .font(.caption2)
                     .foregroundStyle(VeyoTheme.textSecondary)
             }
@@ -95,6 +97,33 @@ struct LANSyncSheetView: View {
         }
         .padding(12)
         .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var progressBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(VeyoTheme.accent)
+                Text(lanSync.statusMessage ?? "正在同步…")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(VeyoTheme.textPrimary)
+                    .lineLimit(2)
+                Spacer(minLength: 8)
+                if let progress = lanSync.syncProgress {
+                    Text("\(Int((progress * 100).rounded()))%")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(VeyoTheme.accent)
+                }
+            }
+            if let progress = lanSync.syncProgress {
+                ProgressView(value: progress)
+                    .tint(VeyoTheme.accent)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(VeyoTheme.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private var emptyPeersCard: some View {
@@ -126,16 +155,41 @@ struct LANSyncSheetView: View {
                     Text(peer.name)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(VeyoTheme.textPrimary)
-                    Text("已在线 · 支持双向同步")
+                    Text("已在线 · 支持预览图拉取与双向同步")
                         .font(.caption2)
                         .foregroundStyle(VeyoTheme.textSecondary)
                 }
                 Spacer()
+            }
+
+            Button {
+                Task { await lanSync.pullProjectWithPreviewsFromMac(peer) }
+            } label: {
+                Label("拉取 Mac 项目与预览图", systemImage: "photo.on.rectangle.angled")
+                    .font(.caption.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(VeyoTheme.accent)
+            .disabled(lanSync.isSyncing)
+
+            HStack(spacing: 8) {
                 Button {
                     Task { await lanSync.pullCurrentProjectFromMac(peer) }
                 } label: {
                     Label("从 Mac 拉取编辑", systemImage: "arrow.down.circle")
                         .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(lanSync.isSyncing)
+
+                Button {
+                    Task { await lanSync.syncPresetsWithPeer(peer) }
+                } label: {
+                    Label("同步自定义预设", systemImage: "slider.horizontal.2.square.on.square")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
                 .disabled(lanSync.isSyncing)

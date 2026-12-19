@@ -3290,6 +3290,11 @@ public final class DarkroomViewModel {
         }
     }
 
+    public func reloadUserPresets() {
+        userPresets = PhotoPresetStore.loadUserPresets()
+        generatePresetThumbnailsIfNeeded(force: true)
+    }
+
     public func generatePresetThumbnailsIfNeeded(force: Bool = false) {
         Task { [weak self] in
             await self?.generatePresetThumbnailsForCurrentPhoto(force: force)

@@ -166,6 +166,17 @@ public struct HandoffToneCurve: Codable, Equatable, Sendable {
             blue: curve.blue.map { HandoffCurvePoint(x: $0.x, y: $0.y) }
         )
     }
+
+    public func toToneCurveSettings() -> ToneCurveSettings {
+        ToneCurveSettings(
+            rgb: rgb.map { ToneCurvePoint(x: $0.x, y: $0.y) },
+            red: red.map { ToneCurvePoint(x: $0.x, y: $0.y) },
+            green: green.map { ToneCurvePoint(x: $0.x, y: $0.y) },
+            blue: blue.map { ToneCurvePoint(x: $0.x, y: $0.y) },
+            refineSaturation: refineSaturation,
+            isEnabled: isEnabled
+        )
+    }
 }
 
 public struct HandoffHSLBand: Codable, Equatable, Sendable {
@@ -175,6 +186,10 @@ public struct HandoffHSLBand: Codable, Equatable, Sendable {
 
     public static func from(_ adj: HSLBandAdjustment) -> HandoffHSLBand {
         HandoffHSLBand(hue: adj.hue, saturation: adj.saturation, luminance: adj.luminance)
+    }
+
+    public func toHSLBandAdjustment() -> HSLBandAdjustment {
+        HSLBandAdjustment(hue: hue, saturation: saturation, luminance: luminance)
     }
 }
 
@@ -200,6 +215,20 @@ public struct HandoffColorMixer: Codable, Equatable, Sendable {
             blue: .from(mixer.blue),
             purple: .from(mixer.purple),
             magenta: .from(mixer.magenta)
+        )
+    }
+
+    public func toPhotoColorMixerSettings() -> PhotoColorMixerSettings {
+        PhotoColorMixerSettings(
+            red: red.toHSLBandAdjustment(),
+            orange: orange.toHSLBandAdjustment(),
+            yellow: yellow.toHSLBandAdjustment(),
+            green: green.toHSLBandAdjustment(),
+            aqua: aqua.toHSLBandAdjustment(),
+            blue: blue.toHSLBandAdjustment(),
+            purple: purple.toHSLBandAdjustment(),
+            magenta: magenta.toHSLBandAdjustment(),
+            isEnabled: isEnabled
         )
     }
 }
@@ -241,6 +270,25 @@ public struct HandoffPointColor: Codable, Equatable, Sendable {
         HandoffPointColor(
             isEnabled: pc.isEnabled,
             swatches: pc.swatches.map(HandoffPointColorSwatch.from)
+        )
+    }
+
+    public func toPhotoPointColorSettings() -> PhotoPointColorSettings {
+        PhotoPointColorSettings(
+            swatches: swatches.map { swatch in
+                PhotoPointColorSwatch(
+                    sampledColorHSL: PhotoHSLColor(
+                        h: swatch.sourceHue,
+                        s: swatch.sourceSaturation,
+                        l: swatch.sourceLuminance
+                    ),
+                    hueShift: swatch.hueShift,
+                    saturationShift: swatch.saturationShift,
+                    luminanceShift: swatch.luminanceShift,
+                    range: swatch.range
+                )
+            },
+            isEnabled: isEnabled
         )
     }
 }
@@ -303,6 +351,59 @@ public struct HandoffPhotoGrade: Codable, Equatable, Sendable {
             pointColor: settings.pointColor.isDefault ? nil : .from(settings.pointColor),
             maskCount: activeMaskCount
         )
+    }
+
+    public func toPhotoPresetRecipe() -> PhotoPresetRecipe {
+        PhotoPresetRecipe(
+            exposure: exposure,
+            contrast: contrast,
+            highlights: highlights,
+            shadows: shadows,
+            whites: whites,
+            blacks: blacks,
+            temperature: temperature,
+            tint: tint,
+            texture: texture,
+            clarity: clarity,
+            dehaze: dehaze,
+            vibrance: vibrance,
+            saturation: saturation,
+            toneCurve: toneCurve?.toToneCurveSettings() ?? .default,
+            colorMixer: colorMixer?.toPhotoColorMixerSettings() ?? .default,
+            pointColor: pointColor?.toPhotoPointColorSettings() ?? .default,
+            bloom: bloom,
+            grain: grain,
+            isMonochrome: isMonochrome
+        )
+    }
+
+    public func toPhotoGradeSettings(base: PhotoGradeSettings = PhotoGradeSettings()) -> PhotoGradeSettings {
+        var settings = base
+        settings.exposure = exposure
+        settings.contrast = contrast
+        settings.highlights = highlights
+        settings.shadows = shadows
+        settings.whites = whites
+        settings.blacks = blacks
+        settings.temperature = temperature
+        settings.tint = tint
+        settings.texture = texture
+        settings.clarity = clarity
+        settings.dehaze = dehaze
+        settings.vibrance = vibrance
+        settings.saturation = saturation
+        settings.bloom = min(max(bloom, 0.0), 100.0)
+        settings.grain = min(max(grain, 0.0), 100.0)
+        settings.isMonochrome = isMonochrome
+        settings.toneCurve = toneCurve?.toToneCurveSettings() ?? .default
+        settings.colorMixer = colorMixer?.toPhotoColorMixerSettings() ?? .default
+        settings.pointColor = pointColor?.toPhotoPointColorSettings() ?? .default
+        settings.crop = (cropWidth > 0 && cropHeight > 0)
+            ? NormalizedCropRect(x: cropX, y: cropY, width: cropWidth, height: cropHeight)
+            : .full
+        settings.cropAspect = PhotoCropAspectRatio(rawValue: cropAspect) ?? .free
+        settings.rotationQuarterTurns = ((rotationQuarterTurns % 4) + 4) % 4
+        return settings
     }
 }
 
@@ -370,24 +471,8 @@ extension VeyoHandoffPack {
 
             project.entries[idx].rating = max(0, min(5, item.rating))
             if project.entries[idx].assetType == .photo, let incoming = item.photoGrade {
-                var settings = project.entries[idx].photoGrade ?? PhotoGradeSettings()
-                settings.exposure = incoming.exposure
-                settings.contrast = incoming.contrast
-                settings.highlights = incoming.highlights
-                settings.shadows = incoming.shadows
-                settings.whites = incoming.whites
-                settings.blacks = incoming.blacks
-                settings.temperature = incoming.temperature
-                settings.tint = incoming.tint
-                settings.texture = incoming.texture
-                settings.clarity = incoming.clarity
-                settings.dehaze = incoming.dehaze
-                settings.vibrance = incoming.vibrance
-                settings.saturation = incoming.saturation
-                settings.bloom = incoming.bloom
-                settings.grain = incoming.grain
-                settings.isMonochrome = incoming.isMonochrome
-                project.entries[idx].photoGrade = settings
+                let base = project.entries[idx].photoGrade ?? PhotoGradeSettings()
+                project.entries[idx].photoGrade = incoming.toPhotoGradeSettings(base: base)
                 updatedPhotos += 1
             } else if project.entries[idx].assetType == .video, let incoming = item.videoGrade {
                 project.entries[idx].grade.basic.exposure = incoming.exposure

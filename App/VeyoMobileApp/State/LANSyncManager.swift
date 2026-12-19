@@ -592,7 +592,7 @@ final class MobileLANSyncManager: ObservableObject {
 
             syncProgress = 1.0
 
-            var projects = ProjectStore.loadProjects()
+            let projects = ProjectStore.loadProjects()
             let existingIndex = projects.firstIndex(where: { $0.id == pack.projectID })
                 ?? projects.firstIndex(where: {
                     $0.name.caseInsensitiveCompare(pack.projectName) == .orderedSame

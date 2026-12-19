@@ -262,7 +262,7 @@ public final class DarkroomViewModel {
     private var probeTask: Task<Void, Never>?
     private var reachabilityPollingTask: Task<Void, Never>?
     private var toastDismissTask: Task<Void, Never>?
-    @ObservationIgnored public let lanSync = MobileLANSyncManager()
+    @ObservationIgnored let lanSync = MobileLANSyncManager()
     @ObservationIgnored private var isApplyingRemoteSync: Bool = false
 
     public init() {

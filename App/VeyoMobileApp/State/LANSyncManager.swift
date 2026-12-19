@@ -101,7 +101,9 @@ final class MobileLANSyncManager: ObservableObject {
                 }
             }
             newListener.newConnectionHandler = { [weak self] connection in
-                self?.handleIncomingConnection(connection)
+                Task { @MainActor [weak self] in
+                    self?.handleIncomingConnection(connection)
+                }
             }
             newListener.start(queue: networkQueue)
             self.listener = newListener
@@ -214,7 +216,7 @@ final class MobileLANSyncManager: ObservableObject {
 
                     case .projectPack:
                         if let pack = header.handoffPack {
-                            let msg = await self.applyIncomingPackFromMac(pack)
+                            let msg = self.applyIncomingPackFromMac(pack)
                             let ack = LANSyncFrameHeader(
                                 kind: .ack,
                                 deviceID: self.deviceID,
@@ -354,7 +356,7 @@ final class MobileLANSyncManager: ObservableObject {
                 if entry.assetType == .photo {
                     return (entry.photoGrade?.isDefault == false) || entry.rating > 0
                 }
-                return entry.grade.hasModifications || entry.rating > 0
+                return !entry.grade.isDefault || entry.rating > 0
             }.count
             return LANSyncProjectSummary(
                 id: project.id,
@@ -396,7 +398,37 @@ final class MobileLANSyncManager: ObservableObject {
         }
     }
 
-    private static func loadOriginalMediaData(projectID: UUID, filename: String) async -> Data? {
+    private final class ResumeGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resumed = false
+
+        func tryClaim() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !resumed else { return false }
+            resumed = true
+            return true
+        }
+    }
+
+    private final class DataBuffer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+
+        func append(_ chunk: Data) {
+            lock.lock()
+            data.append(chunk)
+            lock.unlock()
+        }
+
+        func snapshot() -> Data {
+            lock.lock()
+            defer { lock.unlock() }
+            return data
+        }
+    }
+
+    nonisolated private static func loadOriginalMediaData(projectID: UUID, filename: String) async -> Data? {
         let projects = ProjectStore.loadProjects()
         guard let project = projects.first(where: { $0.id == projectID }),
               let entry = project.entries.first(where: {
@@ -439,7 +471,7 @@ final class MobileLANSyncManager: ObservableObject {
                 return nil
             }
             return await withCheckedContinuation { continuation in
-                var buffer = Data()
+                let buffer = DataBuffer()
                 let options = PHAssetResourceRequestOptions()
                 options.isNetworkAccessAllowed = true
                 PHAssetResourceManager.default().requestData(
@@ -449,8 +481,9 @@ final class MobileLANSyncManager: ObservableObject {
                         buffer.append(chunk)
                     },
                     completionHandler: { error in
-                        if error == nil, !buffer.isEmpty {
-                            continuation.resume(returning: buffer)
+                        let data = buffer.snapshot()
+                        if error == nil, !data.isEmpty {
+                            continuation.resume(returning: data)
                         } else {
                             continuation.resume(returning: nil)
                         }
@@ -460,24 +493,17 @@ final class MobileLANSyncManager: ObservableObject {
         }
     }
 
-    private static func waitUntilReady(_ connection: NWConnection) async throws {
+    nonisolated private static func waitUntilReady(_ connection: NWConnection) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let lock = NSLock()
-            var resumed = false
+            let gate = ResumeGate()
             connection.stateUpdateHandler = { state in
-                lock.lock()
-                defer { lock.unlock() }
-                guard !resumed else { return }
                 switch state {
                 case .ready:
-                    resumed = true
-                    continuation.resume(returning: ())
+                    if gate.tryClaim() { continuation.resume(returning: ()) }
                 case .failed(let error):
-                    resumed = true
-                    continuation.resume(throwing: error)
+                    if gate.tryClaim() { continuation.resume(throwing: error) }
                 case .cancelled:
-                    resumed = true
-                    continuation.resume(throwing: LANSyncFramingError.connectionClosed)
+                    if gate.tryClaim() { continuation.resume(throwing: LANSyncFramingError.connectionClosed) }
                 default:
                     break
                 }

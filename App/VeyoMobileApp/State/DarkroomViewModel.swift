@@ -169,7 +169,7 @@ public final class DarkroomViewModel {
     public var isComputingAutoEnhance: Bool = false
 
     public var isFullscreenPreviewPresented: Bool = false
-    public var isDevelopDrawerExpanded: Bool = true
+    public var isDevelopDrawerExpanded: Bool = false
     private var neighborPreloadTask: Task<Void, Never>?
     private var activeDevelopLoadTask: Task<Void, Never>?
 
@@ -1047,8 +1047,28 @@ public final class DarkroomViewModel {
 
     public func setDevelopDrawerExpanded(_ expanded: Bool) {
         isDevelopDrawerExpanded = expanded
-        if !expanded && isCroppingPhoto {
-            togglePhotoCropMode(false)
+        if !expanded {
+            if isCroppingPhoto {
+                togglePhotoCropMode(false)
+            }
+            if isPaintingMask {
+                setMaskBrushMode(false)
+            }
+            if isSamplingPointColor {
+                setSamplingPointColor(false)
+            }
+            if isVisualizingPointColorRange {
+                toggleVisualizePointColorRange()
+            }
+            if isSamplingVideoPointColor {
+                setSamplingVideoPointColor(false)
+            }
+            if isVisualizingVideoPointColorRange {
+                toggleVisualizeVideoPointColorRange()
+            }
+            if isEditingPhotoMasks {
+                setPhotoMaskEditing(false)
+            }
         }
     }
 

@@ -662,17 +662,17 @@ struct PhotoDevelopView: View {
         let isEditingAvailable = viewModel.activeClipAvailability == .available && viewModel.activePhotoProxy != nil
 
         return VStack(spacing: viewModel.isDevelopDrawerExpanded ? 10 : 0) {
-            DevelopDrawerGrabber(
-                isExpanded: viewModel.isDevelopDrawerExpanded,
-                collapsedTitle: "调色 / 裁切 / 遮罩 / 预设 / 评分",
-                onSetExpanded: { expanded in
-                    withAnimation(.developPanelSpring) {
-                        viewModel.setDevelopDrawerExpanded(expanded)
-                    }
-                }
-            )
-
             if viewModel.isDevelopDrawerExpanded {
+                DevelopDrawerGrabber(
+                    isExpanded: true,
+                    collapsedTitle: "",
+                    onSetExpanded: { expanded in
+                        withAnimation(.developPanelSpring) {
+                            viewModel.setDevelopDrawerExpanded(expanded)
+                        }
+                    }
+                )
+
                 VStack(spacing: 10) {
                     HStack(spacing: 6) {
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -826,17 +826,79 @@ struct PhotoDevelopView: View {
                 }
                 .clipped()
                 .transition(.opacity)
+            } else {
+                DevelopCollapsedToolbar(
+                    items: photoToolbarItems(isEditingAvailable: isEditingAvailable),
+                    onSelect: { id in
+                        guard let mode = PhotoDeckMode(rawValue: id) else { return }
+                        selectPhotoDeckMode(mode)
+                        withAnimation(.developPanelSpring) {
+                            viewModel.setDevelopDrawerExpanded(true)
+                        }
+                    },
+                    onSwipeUp: {
+                        withAnimation(.developPanelSpring) {
+                            viewModel.setDevelopDrawerExpanded(true)
+                        }
+                    }
+                )
+                .transition(.opacity)
             }
         }
         .padding(.horizontal, 12)
-        .padding(.top, 4)
-        .padding(.bottom, viewModel.isDevelopDrawerExpanded ? 12 : 4)
+        .padding(.top, viewModel.isDevelopDrawerExpanded ? 4 : 2)
+        .padding(.bottom, viewModel.isDevelopDrawerExpanded ? 12 : 2)
         .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .stroke(VeyoTheme.border, lineWidth: 1)
         )
+    }
+
+    private func photoToolbarItems(isEditingAvailable: Bool) -> [DevelopToolbarItem] {
+        let hasGradeChange = viewModel.photoGrade.hasBasicAdjustments
+            || viewModel.photoGrade.toneCurve != .default
+            || viewModel.photoGrade.colorMixer != .default
+            || viewModel.photoGrade.pointColor != .default
+        return [
+            DevelopToolbarItem(
+                id: PhotoDeckMode.grade.rawValue,
+                title: "调色",
+                icon: "slider.horizontal.3",
+                isModified: hasGradeChange,
+                isDisabled: !isEditingAvailable
+            ),
+            DevelopToolbarItem(
+                id: PhotoDeckMode.crop.rawValue,
+                title: "裁切",
+                icon: "crop.rotate",
+                isModified: viewModel.photoGrade.hasCropOrRotation,
+                isDisabled: !isEditingAvailable
+            ),
+            DevelopToolbarItem(
+                id: PhotoDeckMode.mask.rawValue,
+                title: "遮罩",
+                icon: "wand.and.stars",
+                isModified: !viewModel.photoGrade.masks.isEmpty,
+                isDisabled: !isEditingAvailable
+            ),
+            DevelopToolbarItem(
+                id: PhotoDeckMode.presets.rawValue,
+                title: "预设",
+                icon: "camera.filters",
+                isModified: viewModel.photoGrade.activePresetID != nil,
+                isDisabled: !isEditingAvailable
+            ),
+            DevelopToolbarItem(
+                id: PhotoDeckMode.rating.rawValue,
+                title: "评分",
+                icon: viewModel.activeItemRating > 0 ? "star.fill" : "star",
+                isModified: viewModel.activeItemRating > 0,
+                isDisabled: viewModel.selectedClipID == nil,
+                iconTint: viewModel.activeItemRating > 0 ? VeyoTheme.ratingStar : nil
+            )
+        ]
     }
 
     private func selectPhotoDeckMode(_ mode: PhotoDeckMode) {

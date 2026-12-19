@@ -55,6 +55,70 @@ struct DevelopDrawerGrabber: View {
     }
 }
 
+/// Item descriptor for the collapsed bottom icon toolbar dock in Photo and Video Develop.
+struct DevelopToolbarItem: Identifiable {
+    let id: String
+    let title: String
+    let icon: String
+    let isModified: Bool
+    let isDisabled: Bool
+    var iconTint: Color? = nil
+}
+
+/// Collapsed bottom icon + label toolbar dock shared by Photo Develop and Video Develop.
+struct DevelopCollapsedToolbar: View {
+    let items: [DevelopToolbarItem]
+    let onSelect: (String) -> Void
+    let onSwipeUp: () -> Void
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(items) { item in
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onSelect(item.id)
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: item.icon)
+                            .font(.system(size: 18, weight: .medium))
+                            .frame(height: 22)
+                            .foregroundStyle(
+                                item.isDisabled
+                                    ? VeyoTheme.textMuted
+                                    : (item.iconTint ?? VeyoTheme.textPrimary.opacity(0.92))
+                            )
+
+                        Text(item.title)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(item.isDisabled ? VeyoTheme.textMuted : VeyoTheme.textSecondary)
+                            .lineLimit(1)
+
+                        Circle()
+                            .fill(item.isModified ? VeyoTheme.accent : Color.clear)
+                            .frame(width: 4, height: 4)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(item.isDisabled)
+            }
+        }
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 16)
+                .onEnded { value in
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    guard abs(dy) > abs(dx), dy < -20 else { return }
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onSwipeUp()
+                }
+        )
+    }
+}
+
 /// Shared thumb-friendly 5-star rating panel for both Video and Photo Develop drawers.
 struct DevelopRatingPanelView: View {
     let rating: Int
@@ -214,15 +278,70 @@ struct GradingControlsDeckView: View {
         grade.trimRange.isTrimmed(forDuration: durationSeconds)
     }
 
+    private var videoToolbarItems: [DevelopToolbarItem] {
+        let hasGradeChange = !grade.basic.isDefault
+            || grade.toneCurve != .default
+            || grade.colorMixer != .default
+            || grade.pointColor != .default
+        return [
+            DevelopToolbarItem(
+                id: VideoDeckMode.lut.rawValue,
+                title: "LUT",
+                icon: "cube.transparent",
+                isModified: hasAnyLUTChange,
+                isDisabled: !isEnabled
+            ),
+            DevelopToolbarItem(
+                id: VideoDeckMode.grade.rawValue,
+                title: "调色",
+                icon: "slider.horizontal.3",
+                isModified: hasGradeChange,
+                isDisabled: !isEnabled
+            ),
+            DevelopToolbarItem(
+                id: VideoDeckMode.trim.rawValue,
+                title: "剪辑",
+                icon: "scissors",
+                isModified: isVideoTrimmed,
+                isDisabled: !isEnabled
+            ),
+            DevelopToolbarItem(
+                id: VideoDeckMode.rating.rawValue,
+                title: "评分",
+                icon: rating > 0 ? "star.fill" : "star",
+                isModified: rating > 0,
+                isDisabled: !hasSelectedItem,
+                iconTint: rating > 0 ? VeyoTheme.ratingStar : nil
+            )
+        ]
+    }
+
+    private func selectVideoDeckMode(_ mode: VideoDeckMode) {
+        withAnimation(.developPanelSpring) {
+            activeMode = mode
+        }
+        if mode == .trim {
+            onLoadTrimFilmstrip()
+        }
+        if mode != .grade {
+            if isSamplingPointColor {
+                onToggleSamplingPointColor(false)
+            }
+            if isVisualizingPointColorRange {
+                onToggleVisualizePointColorRange()
+            }
+        }
+    }
+
     var body: some View {
         VStack(spacing: isDrawerExpanded ? 10 : 0) {
-            DevelopDrawerGrabber(
-                isExpanded: isDrawerExpanded,
-                collapsedTitle: "LUT / 调色 / 剪辑 / 评分",
-                onSetExpanded: onToggleDrawer
-            )
-
             if isDrawerExpanded {
+                DevelopDrawerGrabber(
+                    isExpanded: true,
+                    collapsedTitle: "",
+                    onSetExpanded: onToggleDrawer
+                )
+
                 VStack(spacing: 10) {
                     // Mode switcher row: LUT | 调色 | 剪辑 | 评分
                     HStack(spacing: 6) {
@@ -231,20 +350,7 @@ struct GradingControlsDeckView: View {
                                 ForEach(VideoDeckMode.allCases) { mode in
                                     let selected = activeMode == mode
                                     Button {
-                                        withAnimation(.developPanelSpring) {
-                                            activeMode = mode
-                                        }
-                                        if mode == .trim {
-                                            onLoadTrimFilmstrip()
-                                        }
-                                        if mode != .grade {
-                                            if isSamplingPointColor {
-                                                onToggleSamplingPointColor(false)
-                                            }
-                                            if isVisualizingPointColorRange {
-                                                onToggleVisualizePointColorRange()
-                                            }
-                                        }
+                                        selectVideoDeckMode(mode)
                                     } label: {
                                         Label(mode.title, systemImage: mode.icon)
                                             .font(.caption.weight(.semibold))
@@ -340,11 +446,24 @@ struct GradingControlsDeckView: View {
                 }
                 .clipped()
                 .transition(.opacity)
+            } else {
+                DevelopCollapsedToolbar(
+                    items: videoToolbarItems,
+                    onSelect: { id in
+                        guard let mode = VideoDeckMode(rawValue: id) else { return }
+                        selectVideoDeckMode(mode)
+                        onToggleDrawer(true)
+                    },
+                    onSwipeUp: {
+                        onToggleDrawer(true)
+                    }
+                )
+                .transition(.opacity)
             }
         }
         .padding(.horizontal, 10)
-        .padding(.top, 4)
-        .padding(.bottom, isDrawerExpanded ? 10 : 4)
+        .padding(.top, isDrawerExpanded ? 4 : 2)
+        .padding(.bottom, isDrawerExpanded ? 10 : 2)
         .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(

@@ -1,5 +1,58 @@
+import SafariServices
 import SwiftUI
 import VeyoMobileCore
+
+private enum HomeRootTab: String, CaseIterable, Identifiable, Sendable {
+    case develop
+    case inspiration
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .develop: "实际开发"
+        case .inspiration: "灵感书签"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .develop: "slider.horizontal.3"
+        case .inspiration: "book.pages"
+        }
+    }
+
+    var activeSystemImage: String {
+        switch self {
+        case .develop: "slider.horizontal.3"
+        case .inspiration: "book.pages.fill"
+        }
+    }
+}
+
+private struct InspirationBookmark: Identifiable, Hashable, Sendable {
+    let id: String
+    let title: String
+    let englishTitle: String
+    let category: String
+    let subtitle: String
+    let domain: String
+    let url: URL
+    let usesNatGeoFrame: Bool
+
+    static let curatedDefaults: [InspirationBookmark] = [
+        InspirationBookmark(
+            id: "national-geographic-photography",
+            title: "国家地理杂志",
+            englishTitle: "National Geographic",
+            category: "视觉杂志",
+            subtitle: "自然风光、人文纪实与经典叙事构图，日常积累光影与色彩审美。",
+            domain: "nationalgeographic.com/photography",
+            url: URL(string: "https://www.nationalgeographic.com/photography")!,
+            usesNatGeoFrame: true
+        )
+    ]
+}
 
 private enum ProjectHomeFilter: String, CaseIterable, Identifiable {
     case all
@@ -19,14 +72,17 @@ private enum ProjectHomeFilter: String, CaseIterable, Identifiable {
 
 struct ProjectsHomeView: View {
     @Bindable var viewModel: DarkroomViewModel
+    @State private var activeRootTab: HomeRootTab = .develop
     @State private var activeFilter: ProjectHomeFilter = .all
     @State private var isShowingCreateSheet = false
     @State private var renamingProject: VeyoProject?
     @State private var deletingProject: VeyoProject?
     @State private var handoffProject: VeyoProject?
     @State private var isShowingLANSyncSheet = false
+    @State private var activeSafariBookmark: InspirationBookmark?
     @ObservedObject private var lanSync: MobileLANSyncManager
     @Namespace private var filterPillNamespace
+    @Namespace private var bottomTabNamespace
 
     init(viewModel: DarkroomViewModel) {
         self._viewModel = Bindable(viewModel)
@@ -54,31 +110,18 @@ struct ProjectsHomeView: View {
     }
 
     var body: some View {
-        VStack(spacing: 12) {
-            headerBar
-                .padding(.horizontal, 16)
-                .padding(.top, 6)
-
-            modeFilterBar
-                .padding(.horizontal, 16)
-
-            if viewModel.projects.isEmpty {
-                emptyProjectsPrompt
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if filteredProjects.isEmpty {
-                emptyFilteredPrompt
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 10) {
-                        ForEach(filteredProjects) { project in
-                            projectCard(project)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 20)
+        VStack(spacing: 0) {
+            Group {
+                switch activeRootTab {
+                case .develop:
+                    developHomeContent
+                case .inspiration:
+                    inspirationHomeContent
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            homeBottomTabBar
         }
         .sheet(isPresented: $isShowingCreateSheet) {
             CreateProjectSheet(initialMode: defaultCreateMode) { validName, selectedMode in
@@ -106,6 +149,10 @@ struct ProjectsHomeView: View {
         .sheet(isPresented: $isShowingLANSyncSheet) {
             LANSyncSheetView(lanSync: lanSync, projects: viewModel.projects)
         }
+        .fullScreenCover(item: $activeSafariBookmark) { bookmark in
+            InAppSafariView(url: bookmark.url)
+                .ignoresSafeArea()
+        }
         .onAppear {
             lanSync.start()
         }
@@ -122,6 +169,221 @@ struct ProjectsHomeView: View {
             }
         } message: {
             Text("仅删除「\(deletingProject?.name ?? "")」的轻量索引与缩略图缓存，绝不会删除您外接读卡器、文件或相册中的任何原始素材。")
+        }
+    }
+
+    private var developHomeContent: some View {
+        VStack(spacing: 12) {
+            headerBar
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+
+            modeFilterBar
+                .padding(.horizontal, 16)
+
+            if viewModel.projects.isEmpty {
+                emptyProjectsPrompt
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if filteredProjects.isEmpty {
+                emptyFilteredPrompt
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(filteredProjects) { project in
+                            projectCard(project)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 16)
+                }
+            }
+        }
+    }
+
+    private var inspirationHomeContent: some View {
+        VStack(spacing: 12) {
+            inspirationHeaderBar
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("精选视觉杂志")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                        .padding(.horizontal, 2)
+
+                    LazyVStack(spacing: 12) {
+                        ForEach(InspirationBookmark.curatedDefaults) { bookmark in
+                            inspirationBookmarkCard(bookmark)
+                        }
+                    }
+
+                    Text("点击后将在应用内原生 Safari 打开，浏览完毕点左上角「完成」即可无缝返回。")
+                        .font(.caption2)
+                        .foregroundStyle(VeyoTheme.textMuted)
+                        .padding(.top, 4)
+                        .padding(.horizontal, 2)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
+                .padding(.bottom, 20)
+            }
+        }
+    }
+
+    private var inspirationHeaderBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image("VeyoLogo")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 26, height: 26)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                Text("微影 · 灵感书签")
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(VeyoTheme.textPrimary)
+            }
+
+            Spacer()
+
+            HStack(spacing: 4) {
+                Image(systemName: "safari")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.accent)
+                Text("内置浏览")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.textSecondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(VeyoTheme.surface, in: Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(VeyoTheme.border, lineWidth: 1)
+            )
+        }
+        .frame(minHeight: 40)
+    }
+
+    private func inspirationBookmarkCard(_ bookmark: InspirationBookmark) -> some View {
+        Button {
+            activeSafariBookmark = bookmark
+        } label: {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(VeyoTheme.canvas)
+
+                    if bookmark.usesNatGeoFrame {
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .stroke(Color(hex: 0xFFCC00), lineWidth: 3)
+                            .frame(width: 20, height: 28)
+                    } else {
+                        Image(systemName: "book.pages.fill")
+                            .font(.title3)
+                            .foregroundStyle(VeyoTheme.accent)
+                    }
+                }
+                .frame(width: 56, height: 56)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(VeyoTheme.border, lineWidth: 1)
+                )
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text(bookmark.title)
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(VeyoTheme.textPrimary)
+
+                        Text(bookmark.category)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(VeyoTheme.accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(VeyoTheme.accent.opacity(0.14), in: Capsule())
+                    }
+
+                    Text(bookmark.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 4) {
+                        Image(systemName: "globe")
+                            .font(.system(size: 10))
+                        Text(bookmark.domain)
+                            .font(.caption2.monospaced())
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .foregroundStyle(VeyoTheme.textMuted)
+                }
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "arrow.up.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.accent)
+                    .frame(width: 30, height: 30)
+                    .background(VeyoTheme.controlSurface, in: Circle())
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(VeyoTheme.border, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var homeBottomTabBar: some View {
+        HStack(spacing: 8) {
+            ForEach(HomeRootTab.allCases) { tab in
+                let isSelected = activeRootTab == tab
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        activeRootTab = tab
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: isSelected ? tab.activeSystemImage : tab.systemImage)
+                            .font(.system(size: 14, weight: .semibold))
+                        Text(tab.title)
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundStyle(isSelected ? VeyoTheme.accent : VeyoTheme.textSecondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background {
+                        if isSelected {
+                            Capsule()
+                                .fill(VeyoTheme.accent.opacity(0.14))
+                                .matchedGeometryEffect(id: "homeBottomTabPill", in: bottomTabNamespace)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
+        .background {
+            VeyoTheme.surface
+                .ignoresSafeArea(edges: .bottom)
+        }
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(VeyoTheme.border)
+                .frame(height: 0.75)
         }
     }
 
@@ -734,4 +996,21 @@ private struct ProjectHandoffExportSheet: View {
             errorMessage = "生成接力包失败：\(error.localizedDescription)"
         }
     }
+}
+
+private struct InAppSafariView: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        let config = SFSafariViewController.Configuration()
+        config.entersReaderIfAvailable = false
+        config.barCollapsingEnabled = true
+        let controller = SFSafariViewController(url: url, configuration: config)
+        controller.preferredBarTintColor = UIColor(red: 0x18 / 255.0, green: 0x1B / 255.0, blue: 0x1D / 255.0, alpha: 1.0)
+        controller.preferredControlTintColor = UIColor(red: 0x0A / 255.0, green: 0xBA / 255.0, blue: 0xB5 / 255.0, alpha: 1.0)
+        controller.dismissButtonStyle = .done
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
 }

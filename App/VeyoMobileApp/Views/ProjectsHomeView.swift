@@ -127,7 +127,7 @@ struct ProjectsHomeView: View {
             CreateProjectSheet(initialMode: defaultCreateMode) { validName, selectedMode in
                 viewModel.createAndOpenProject(name: validName, workflowMode: selectedMode)
             }
-            .presentationDetents([.height(370)])
+            .presentationDetents([.height(410)])
             .presentationDragIndicator(.visible)
         }
         .sheet(item: $renamingProject) { project in
@@ -138,7 +138,7 @@ struct ProjectsHomeView: View {
             ) { validName in
                 viewModel.renameProject(id: project.id, newName: validName)
             }
-            .presentationDetents([.height(230)])
+            .presentationDetents([.height(270)])
             .presentationDragIndicator(.visible)
         }
         .sheet(item: $handoffProject) { project in
@@ -667,13 +667,135 @@ struct ProjectsHomeView: View {
     }
 }
 
+private final class CursorTextFieldController {
+    weak var textField: UITextField?
+
+    func insertAtCursor(_ text: String, fallbackBinding: Binding<String>) {
+        guard let tf = textField else {
+            fallbackBinding.wrappedValue += text
+            return
+        }
+        if !tf.isFirstResponder {
+            tf.becomeFirstResponder()
+        }
+        tf.insertText(text)
+        fallbackBinding.wrappedValue = tf.text ?? ""
+    }
+}
+
+private struct CursorInsertTextField: UIViewRepresentable {
+    let placeholder: String
+    @Binding var text: String
+    let controller: CursorTextFieldController
+    let onSubmit: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(text: $text, onSubmit: onSubmit)
+    }
+
+    func makeUIView(context: Context) -> UITextField {
+        let tf = UITextField()
+        tf.placeholder = placeholder
+        tf.text = text
+        tf.borderStyle = .roundedRect
+        tf.returnKeyType = .done
+        tf.clearButtonMode = .whileEditing
+        tf.autocorrectionType = .no
+        tf.delegate = context.coordinator
+        tf.addTarget(context.coordinator, action: #selector(Coordinator.textDidChange(_:)), for: .editingChanged)
+        tf.setContentHuggingPriority(.defaultHigh, for: .vertical)
+        controller.textField = tf
+        DispatchQueue.main.async {
+            tf.becomeFirstResponder()
+        }
+        return tf
+    }
+
+    func updateUIView(_ uiView: UITextField, context: Context) {
+        controller.textField = uiView
+        context.coordinator.text = $text
+        context.coordinator.onSubmit = onSubmit
+        if uiView.text != text && uiView.markedTextRange == nil {
+            uiView.text = text
+        }
+    }
+
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        var text: Binding<String>
+        var onSubmit: () -> Void
+
+        init(text: Binding<String>, onSubmit: @escaping () -> Void) {
+            self.text = text
+            self.onSubmit = onSubmit
+        }
+
+        @objc func textDidChange(_ sender: UITextField) {
+            let newValue = sender.text ?? ""
+            if text.wrappedValue != newValue {
+                text.wrappedValue = newValue
+            }
+        }
+
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            onSubmit()
+            return true
+        }
+    }
+}
+
+private struct AlbumQuickDateBar: View {
+    let onInsertToday: (String) -> Void
+
+    private static let formatter: DateFormatter = {
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    private var todayString: String {
+        Self.formatter.string(from: Date())
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button {
+                onInsertToday(todayString)
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "calendar")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(VeyoTheme.accent)
+                    Text("今日日期")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                    Text(todayString)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(VeyoTheme.surface, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(VeyoTheme.accent.opacity(0.35), lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 0)
+        }
+    }
+}
+
 private struct CreateProjectSheet: View {
     @Environment(\.dismiss) private var dismiss
     let onConfirm: (String, ProjectWorkflowMode) -> Void
 
     @State private var draftName: String = ""
     @State private var selectedMode: ProjectWorkflowMode
-    @FocusState private var isFieldFocused: Bool
+    @State private var fieldController = CursorTextFieldController()
 
     init(initialMode: ProjectWorkflowMode, onConfirm: @escaping (String, ProjectWorkflowMode) -> Void) {
         self._selectedMode = State(initialValue: initialMode)
@@ -729,13 +851,19 @@ private struct CreateProjectSheet: View {
                     }
                 }
 
-                TextField("请输入相册名称（必填）", text: $draftName)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($isFieldFocused)
-                    .submitLabel(.done)
-                    .onSubmit {
-                        submitIfValid()
+                VStack(alignment: .leading, spacing: 8) {
+                    CursorInsertTextField(
+                        placeholder: "请输入相册名称（必填）",
+                        text: $draftName,
+                        controller: fieldController,
+                        onSubmit: submitIfValid
+                    )
+                    .frame(height: 36)
+
+                    AlbumQuickDateBar { today in
+                        fieldController.insertAtCursor(today, fallbackBinding: $draftName)
                     }
+                }
 
                 Button {
                     submitIfValid()
@@ -761,9 +889,6 @@ private struct CreateProjectSheet: View {
                     Button("取消") { dismiss() }
                 }
             }
-            .onAppear {
-                isFieldFocused = true
-            }
         }
     }
 
@@ -781,7 +906,7 @@ private struct ProjectNameSheet: View {
     let onConfirm: (String) -> Void
 
     @State private var draftName: String
-    @FocusState private var isFieldFocused: Bool
+    @State private var fieldController = CursorTextFieldController()
 
     init(title: String, confirmLabel: String, initialName: String, onConfirm: @escaping (String) -> Void) {
         self.title = title
@@ -801,13 +926,19 @@ private struct ProjectNameSheet: View {
                     .font(.caption)
                     .foregroundStyle(VeyoTheme.textSecondary)
 
-                TextField("请输入相册名称（必填）", text: $draftName)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($isFieldFocused)
-                    .submitLabel(.done)
-                    .onSubmit {
-                        submitIfValid()
+                VStack(alignment: .leading, spacing: 8) {
+                    CursorInsertTextField(
+                        placeholder: "请输入相册名称（必填）",
+                        text: $draftName,
+                        controller: fieldController,
+                        onSubmit: submitIfValid
+                    )
+                    .frame(height: 36)
+
+                    AlbumQuickDateBar { today in
+                        fieldController.insertAtCursor(today, fallbackBinding: $draftName)
                     }
+                }
 
                 Button {
                     submitIfValid()
@@ -832,9 +963,6 @@ private struct ProjectNameSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
                 }
-            }
-            .onAppear {
-                isFieldFocused = true
             }
         }
     }

@@ -25,8 +25,13 @@ struct ProjectsHomeView: View {
     @State private var deletingProject: VeyoProject?
     @State private var handoffProject: VeyoProject?
     @State private var isShowingLANSyncSheet = false
-    @StateObject private var lanSync = MobileLANSyncManager()
+    @ObservedObject private var lanSync: MobileLANSyncManager
     @Namespace private var filterPillNamespace
+
+    init(viewModel: DarkroomViewModel) {
+        self._viewModel = Bindable(viewModel)
+        self._lanSync = ObservedObject(wrappedValue: viewModel.lanSync)
+    }
 
     private static let dateFormatter: RelativeDateTimeFormatter = {
         let f = RelativeDateTimeFormatter()
@@ -102,12 +107,6 @@ struct ProjectsHomeView: View {
             LANSyncSheetView(lanSync: lanSync, projects: viewModel.projects)
         }
         .onAppear {
-            lanSync.onProjectsDidUpdate = {
-                viewModel.refreshProjectsList()
-            }
-            lanSync.onPresetsDidUpdate = {
-                viewModel.reloadUserPresets()
-            }
             lanSync.start()
         }
         .alert("删除项目索引？", isPresented: Binding(

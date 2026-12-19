@@ -262,6 +262,8 @@ public final class DarkroomViewModel {
     private var probeTask: Task<Void, Never>?
     private var reachabilityPollingTask: Task<Void, Never>?
     private var toastDismissTask: Task<Void, Never>?
+    @ObservationIgnored public let lanSync = MobileLANSyncManager()
+    @ObservationIgnored private var isApplyingRemoteSync: Bool = false
 
     public init() {
         var createdRenderer: MobileVideoMetalRenderer?
@@ -279,6 +281,63 @@ public final class DarkroomViewModel {
         self.userPresets = PhotoPresetStore.loadUserPresets()
         self.importedVideoLUTs = VideoLUTStore.loadImportedLUTs()
         refreshProjectsList()
+        lanSync.onProjectsDidUpdate = { [weak self] in
+            self?.handleRemoteProjectsDidUpdate()
+        }
+        lanSync.onPresetsDidUpdate = { [weak self] in
+            self?.reloadUserPresets()
+        }
+        lanSync.start()
+    }
+
+    /// Live-reloads ratings and grades into the currently open project when Mac pushes a real-time sync update.
+    /// Works seamlessly even when USB originals are currently offline.
+    public func handleRemoteProjectsDidUpdate() {
+        refreshProjectsList()
+        guard let currentID = activeProject?.id,
+              let latest = projects.first(where: { $0.id == currentID }) else {
+            return
+        }
+
+        isApplyingRemoteSync = true
+        defer { isApplyingRemoteSync = false }
+
+        let entryByID = Dictionary(uniqueKeysWithValues: latest.entries.map { ($0.id, $0) })
+        var activePhotoChanged = false
+        var activeVideoChanged = false
+
+        for idx in mediaItems.indices {
+            let id = mediaItems[idx].id
+            guard let entry = entryByID[id] else { continue }
+            if mediaItems[idx].rating != entry.rating {
+                mediaItems[idx].rating = entry.rating
+            }
+            if entry.assetType == .photo, let incomingPhotoGrade = entry.photoGrade {
+                if photoGradesByClipID[id] != incomingPhotoGrade {
+                    photoGradesByClipID[id] = incomingPhotoGrade
+                    if id == selectedClipID {
+                        photoGrade = incomingPhotoGrade
+                        activePhotoChanged = true
+                    }
+                }
+            } else if entry.assetType == .video {
+                if gradesByClipID[id] != entry.grade {
+                    gradesByClipID[id] = entry.grade
+                    if id == selectedClipID {
+                        grade = entry.grade
+                        activeVideoChanged = true
+                    }
+                }
+            }
+        }
+
+        activeProject = latest
+        if activePhotoChanged {
+            refreshPhotoPreview()
+        }
+        if activeVideoChanged {
+            grade = gradesByClipID[selectedClipID ?? UUID()] ?? grade
+        }
     }
 
     public var hasPlayableVideo: Bool {
@@ -751,6 +810,7 @@ public final class DarkroomViewModel {
 
         var entries: [ProjectMediaEntry] = []
         entries.reserveCapacity(mediaItems.count)
+        var anyEditChanged = false
 
         for item in mediaItems {
             let source: MediaSourceReference
@@ -792,6 +852,9 @@ public final class DarkroomViewModel {
                     return prev.grade != entryGrade
                 }
             }()
+            if didEditChange {
+                anyEditChanged = true
+            }
             let entryEditedAt: Date? = didEditChange ? Date() : prev?.editedAt
 
             entries.append(ProjectMediaEntry(
@@ -818,6 +881,9 @@ public final class DarkroomViewModel {
         project.workspaceTimeline = workspaceTimeline
         project.updatedAt = Date()
         activeProject = project
+        if anyEditChanged && !isApplyingRemoteSync {
+            lanSync.scheduleSilentAutoPush(project: project)
+        }
         return project
     }
 

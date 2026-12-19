@@ -39,6 +39,8 @@ final class MobileLANSyncManager: ObservableObject {
     private let networkQueue = DispatchQueue(label: "com.veyo.mobile.lansync", qos: .userInitiated)
     private var listener: NWListener?
     private var browser: NWBrowser?
+    private var autoPushTask: Task<Void, Never>?
+    private var suppressAutoPushUntil: Date = .distantPast
 
     init() {
         let key = "com.veyo.mobile.lansync.deviceID"
@@ -418,6 +420,54 @@ final class MobileLANSyncManager: ObservableObject {
         }
     }
 
+    /// Silently pushes local mobile edits (e.g. offline star ratings or grades) to an online Mac
+    /// when both apps are open on the same LAN and share the same project.
+    func scheduleSilentAutoPush(project: VeyoProject) {
+        guard Date() >= suppressAutoPushUntil, !isSyncing else { return }
+        let matchedPeer = discoveredPeers.first { peer in
+            guard peer.platform == .macOS else { return false }
+            return peer.projects.contains {
+                $0.id == project.id || $0.name.caseInsensitiveCompare(project.name) == .orderedSame
+            }
+        }
+        guard let peer = matchedPeer else { return }
+
+        autoPushTask?.cancel()
+        autoPushTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(900))
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled, !self.isSyncing, Date() >= self.suppressAutoPushUntil else { return }
+            let latestProject = ProjectStore.loadProjects().first(where: { $0.id == project.id }) ?? project
+            let pack = VeyoHandoffPack.build(from: latestProject)
+
+            let params = NWParameters.tcp
+            params.includePeerToPeer = true
+            let connection = NWConnection(to: peer.endpoint, using: params)
+            connection.start(queue: self.networkQueue)
+            defer { connection.cancel() }
+
+            do {
+                try await Self.waitUntilReady(connection)
+                let frame = LANSyncFrameHeader(
+                    kind: .projectPack,
+                    deviceID: self.deviceID,
+                    deviceName: self.deviceName,
+                    platform: .iOS,
+                    projectID: latestProject.id,
+                    projectName: latestProject.name,
+                    handoffPack: pack
+                )
+                try await LANSyncFramer.send(header: frame, over: connection)
+                _ = try? await LANSyncFramer.receiveFrame(from: connection)
+            } catch {
+                // Silent failure when peer closes or leaves LAN
+            }
+        }
+    }
+
     func pullCurrentProjectFromMac(_ peer: MobileLANSyncPeer) async {
         isSyncing = true
         errorMessage = nil
@@ -717,6 +767,7 @@ final class MobileLANSyncManager: ObservableObject {
 
         let summary = VeyoHandoffPack.apply(pack, to: &projects[idx], newestWins: true)
         if summary.totalUpdated > 0 {
+            suppressAutoPushUntil = Date().addingTimeInterval(2.0)
             ProjectStore.saveProject(projects[idx])
             onProjectsDidUpdate?()
             statusMessage = "已同步 Mac「\(pack.projectName)」：更新 \(summary.updatedPhotos) 照片、\(summary.updatedVideos) 视频"

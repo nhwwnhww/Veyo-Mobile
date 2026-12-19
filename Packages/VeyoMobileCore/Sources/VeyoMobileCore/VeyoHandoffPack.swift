@@ -341,3 +341,73 @@ public struct HandoffVideoGrade: Codable, Equatable, Sendable {
         )
     }
 }
+
+// MARK: - Bidirectional Apply (Desktop -> Mobile)
+
+public struct MobileHandoffApplySummary: Equatable, Sendable {
+    public let updatedPhotos: Int
+    public let updatedVideos: Int
+    public let unmatched: Int
+
+    public var totalUpdated: Int { updatedPhotos + updatedVideos }
+}
+
+extension VeyoHandoffPack {
+    public static func apply(_ pack: VeyoHandoffPack, to project: inout VeyoProject) -> MobileHandoffApplySummary {
+        var byFilename: [String: VeyoHandoffItem] = [:]
+        for item in pack.items {
+            byFilename[item.filename.lowercased()] = item
+        }
+
+        var updatedPhotos = 0
+        var updatedVideos = 0
+        var matchedKeys: Set<String> = []
+
+        for idx in project.entries.indices {
+            let key = project.entries[idx].source.filename.lowercased()
+            guard let item = byFilename[key] else { continue }
+            matchedKeys.insert(key)
+
+            project.entries[idx].rating = max(0, min(5, item.rating))
+            if project.entries[idx].assetType == .photo, let incoming = item.photoGrade {
+                var settings = project.entries[idx].photoGrade ?? PhotoGradeSettings()
+                settings.exposure = incoming.exposure
+                settings.contrast = incoming.contrast
+                settings.highlights = incoming.highlights
+                settings.shadows = incoming.shadows
+                settings.whites = incoming.whites
+                settings.blacks = incoming.blacks
+                settings.temperature = incoming.temperature
+                settings.tint = incoming.tint
+                settings.texture = incoming.texture
+                settings.clarity = incoming.clarity
+                settings.dehaze = incoming.dehaze
+                settings.vibrance = incoming.vibrance
+                settings.saturation = incoming.saturation
+                settings.bloom = incoming.bloom
+                settings.grain = incoming.grain
+                settings.isMonochrome = incoming.isMonochrome
+                project.entries[idx].photoGrade = settings
+                updatedPhotos += 1
+            } else if project.entries[idx].assetType == .video, let incoming = item.videoGrade {
+                project.entries[idx].grade.basic.exposure = incoming.exposure
+                project.entries[idx].grade.basic.contrast = incoming.contrast
+                project.entries[idx].grade.basic.highlights = incoming.highlights
+                project.entries[idx].grade.basic.shadows = incoming.shadows
+                project.entries[idx].grade.basic.temperature = incoming.temperature
+                project.entries[idx].grade.basic.tint = incoming.tint
+                project.entries[idx].grade.basic.saturation = incoming.saturation
+                updatedVideos += 1
+            }
+        }
+
+        project.updatedAt = Date()
+        let unmatched = max(0, pack.items.count - matchedKeys.count)
+        return MobileHandoffApplySummary(
+            updatedPhotos: updatedPhotos,
+            updatedVideos: updatedVideos,
+            unmatched: unmatched
+        )
+    }
+}
+

@@ -28,6 +28,12 @@
 	<string>微影需要相册写入权限，以便将调色导出后的 Rec.709 MP4 视频保存到系统相册。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>微影需要访问您的系统相册以导入视频素材进行调色。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>微影需要访问局域网以发现同一 Wi-Fi 下的 Mac，自动同步项目索引、调色参数与原片。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_veyo-sync._tcp</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

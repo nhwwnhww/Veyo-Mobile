@@ -24,6 +24,8 @@ struct ProjectsHomeView: View {
     @State private var renamingProject: VeyoProject?
     @State private var deletingProject: VeyoProject?
     @State private var handoffProject: VeyoProject?
+    @State private var isShowingLANSyncSheet = false
+    @StateObject private var lanSync = MobileLANSyncManager()
     @Namespace private var filterPillNamespace
 
     private static let dateFormatter: RelativeDateTimeFormatter = {
@@ -96,6 +98,15 @@ struct ProjectsHomeView: View {
                 .presentationDetents([.height(430)])
                 .presentationDragIndicator(.visible)
         }
+        .sheet(isPresented: $isShowingLANSyncSheet) {
+            LANSyncSheetView(lanSync: lanSync, projects: viewModel.projects)
+        }
+        .onAppear {
+            lanSync.onProjectsDidUpdate = {
+                viewModel.refreshProjectsList()
+            }
+            lanSync.start()
+        }
         .alert("删除项目索引？", isPresented: Binding(
             get: { deletingProject != nil },
             set: { if !$0 { deletingProject = nil } }
@@ -126,6 +137,26 @@ struct ProjectsHomeView: View {
             }
 
             Spacer()
+
+            Button {
+                isShowingLANSyncSheet = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "wifi")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(lanSync.discoveredPeers.isEmpty ? VeyoTheme.textPrimary : .green)
+                    Text(lanSync.discoveredPeers.isEmpty ? "同步" : "Mac 在线")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    lanSync.discoveredPeers.isEmpty ? VeyoTheme.surface : Color.green.opacity(0.18),
+                    in: Capsule()
+                )
+            }
+            .buttonStyle(.plain)
 
             Button {
                 isShowingCreateSheet = true

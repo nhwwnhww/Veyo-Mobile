@@ -1169,9 +1169,9 @@ public final class DarkroomViewModel {
 
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         if !deleteOriginalFiles {
-            showToast("已从项目移除 \(removedIDs.count) 项（保留原档）")
+            showToast("已从相册移除 \(removedIDs.count) 项（保留原档）")
         } else if failedCount == 0 {
-            showToast("已删除 \(deletedCount) 个原始文件并移出项目")
+            showToast("已删除 \(deletedCount) 个原始文件并移出相册")
         } else {
             showToast("成功删除 \(deletedCount) 项，\(failedCount) 项无法删除")
         }

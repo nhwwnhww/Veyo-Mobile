@@ -138,7 +138,7 @@ struct MediaBinView: View {
             isPresented: $isShowingBatchDeleteDialog,
             titleVisibility: .visible
         ) {
-            Button("仅从项目移除（保留原档）") {
+            Button("仅从相册移除（保留原档）") {
                 performBatchDelete(deleteOriginals: false)
             }
             Button("同时删除原始档案", role: .destructive) {

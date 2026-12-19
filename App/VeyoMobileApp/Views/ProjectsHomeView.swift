@@ -132,7 +132,7 @@ struct ProjectsHomeView: View {
         }
         .sheet(item: $renamingProject) { project in
             ProjectNameSheet(
-                title: "重命名项目",
+                title: "重命名相册",
                 confirmLabel: "保存",
                 initialName: project.name
             ) { validName in
@@ -156,7 +156,7 @@ struct ProjectsHomeView: View {
         .onAppear {
             lanSync.start()
         }
-        .alert("删除项目索引？", isPresented: Binding(
+        .alert("删除相册索引？", isPresented: Binding(
             get: { deletingProject != nil },
             set: { if !$0 { deletingProject = nil } }
         )) {
@@ -395,7 +395,7 @@ struct ProjectsHomeView: View {
                     .scaledToFit()
                     .frame(width: 26, height: 26)
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                Text("微影 · 项目")
+                Text("微影 · 相册")
                     .font(.headline.weight(.bold))
                     .foregroundStyle(VeyoTheme.textPrimary)
             }
@@ -425,7 +425,7 @@ struct ProjectsHomeView: View {
             Button {
                 isShowingCreateSheet = true
             } label: {
-                Label("新建项目", systemImage: "plus")
+                Label("新建相册", systemImage: "plus")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(VeyoTheme.onAccent)
                     .padding(.horizontal, 13)
@@ -479,7 +479,7 @@ struct ProjectsHomeView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
 
             VStack(spacing: 6) {
-                Text("请先新建项目再导入素材")
+                Text("请先新建相册再导入素材")
                     .font(.headline)
                     .foregroundStyle(VeyoTheme.textPrimary)
                 Text("支持「照片暗房」与「视频工作流」双模式，零拷贝纯索引架构，不复制原片到手机。")
@@ -491,7 +491,7 @@ struct ProjectsHomeView: View {
             Button {
                 isShowingCreateSheet = true
             } label: {
-                Label("新建项目", systemImage: "folder.badge.plus")
+                Label("新建相册", systemImage: "folder.badge.plus")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(VeyoTheme.onAccent)
                     .padding(.horizontal, 18)
@@ -508,7 +508,7 @@ struct ProjectsHomeView: View {
             Image(systemName: activeFilter == .photo ? "camera.aperture" : "film.stack")
                 .font(.system(size: 32, weight: .light))
                 .foregroundStyle(VeyoTheme.textMuted)
-            Text("暂无\(activeFilter.displayName)项目")
+            Text("暂无\(activeFilter.displayName)相册")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(VeyoTheme.textPrimary)
             Button {
@@ -648,7 +648,7 @@ struct ProjectsHomeView: View {
                 Button(role: .destructive) {
                     deletingProject = project
                 } label: {
-                    Label("删除项目索引", systemImage: "trash")
+                    Label("删除相册索引", systemImage: "trash")
                 }
             } label: {
                 Image(systemName: "ellipsis.circle")
@@ -729,7 +729,7 @@ private struct CreateProjectSheet: View {
                     }
                 }
 
-                TextField("请输入项目名称（必填）", text: $draftName)
+                TextField("请输入相册名称（必填）", text: $draftName)
                     .textFieldStyle(.roundedBorder)
                     .focused($isFieldFocused)
                     .submitLabel(.done)
@@ -740,7 +740,7 @@ private struct CreateProjectSheet: View {
                 Button {
                     submitIfValid()
                 } label: {
-                    Text("建立\(selectedMode.displayName)项目")
+                    Text("建立\(selectedMode.displayName)相册")
                         .font(.headline)
                         .foregroundStyle(validatedName == nil ? VeyoTheme.textMuted : VeyoTheme.onAccent)
                         .frame(maxWidth: .infinity)
@@ -754,7 +754,7 @@ private struct CreateProjectSheet: View {
             }
             .padding(20)
             .background(VeyoTheme.canvas.ignoresSafeArea())
-            .navigationTitle("新建项目")
+            .navigationTitle("新建相册")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -797,11 +797,11 @@ private struct ProjectNameSheet: View {
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 14) {
-                Text("项目仅保存零拷贝来源索引与调色参数，不复制原片。")
+                Text("相册仅保存零拷贝来源索引与调色参数，不复制原片。")
                     .font(.caption)
                     .foregroundStyle(VeyoTheme.textSecondary)
 
-                TextField("请输入项目名称（必填）", text: $draftName)
+                TextField("请输入相册名称（必填）", text: $draftName)
                     .textFieldStyle(.roundedBorder)
                     .focused($isFieldFocused)
                     .submitLabel(.done)
@@ -940,7 +940,7 @@ private struct ProjectHandoffExportSheet: View {
                         .font(.caption)
                         .foregroundStyle(.red)
                 } else if project.entries.isEmpty {
-                    Text("当前项目还没有任何素材，先导入并挑片/调色后再导出。")
+                    Text("当前相册还没有任何素材，先导入并挑片/调色后再导出。")
                         .font(.caption)
                         .foregroundStyle(VeyoTheme.textSecondary)
                 } else if let exportedURL {

@@ -85,7 +85,7 @@ struct LANSyncSheetView: View {
                 Text(lanSync.isListening ? "局域网服务已就绪：\(lanSync.deviceName)" : "正在开启局域网广播…")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(VeyoTheme.textPrimary)
-                Text("保持页面打开，可拉取 Mac 项目与 2048px 预览图、编辑参数，并双向同步自定义预设。")
+                Text("保持页面打开，可拉取 Mac 相册与 2048px 预览图、编辑参数，并双向同步自定义预设。")
                     .font(.caption2)
                     .foregroundStyle(VeyoTheme.textSecondary)
             }
@@ -165,7 +165,7 @@ struct LANSyncSheetView: View {
             Button {
                 Task { await lanSync.pullProjectWithPreviewsFromMac(peer) }
             } label: {
-                Label("拉取 Mac 项目与预览图", systemImage: "photo.on.rectangle.angled")
+                Label("拉取 Mac 相册与预览图", systemImage: "photo.on.rectangle.angled")
                     .font(.caption.weight(.semibold))
                     .frame(maxWidth: .infinity)
             }
@@ -197,12 +197,12 @@ struct LANSyncSheetView: View {
 
             Divider()
 
-            Text("项目一键同步 / 推送到 \(peer.name)")
+            Text("相册一键同步 / 推送到 \(peer.name)")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(VeyoTheme.textSecondary)
 
             if projects.isEmpty {
-                Text("暂无可同步的项目")
+                Text("暂无可同步的相册")
                     .font(.caption)
                     .foregroundStyle(VeyoTheme.textSecondary)
             } else {

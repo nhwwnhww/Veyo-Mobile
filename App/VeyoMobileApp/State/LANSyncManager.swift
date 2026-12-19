@@ -189,7 +189,7 @@ final class MobileLANSyncManager: ObservableObject {
                                 deviceID: self.deviceID,
                                 deviceName: self.deviceName,
                                 platform: .iOS,
-                                message: "手机端暂无可同步项目"
+                                message: "手机端暂无可同步相册"
                             )
                             try await LANSyncFramer.send(header: err, over: connection)
                         }
@@ -498,7 +498,7 @@ final class MobileLANSyncManager: ObservableObject {
             if reply.kind == .projectPack, let pack = reply.handoffPack {
                 statusMessage = applyIncomingPackFromMac(pack)
             } else {
-                errorMessage = reply.message ?? "未能从 Mac 获取项目数据"
+                errorMessage = reply.message ?? "未能从 Mac 获取相册数据"
             }
         } catch {
             errorMessage = "拉取失败：\(error.localizedDescription)"
@@ -509,7 +509,7 @@ final class MobileLANSyncManager: ObservableObject {
         isSyncing = true
         errorMessage = nil
         syncProgress = 0
-        statusMessage = "正在从 \(peer.name) 获取项目索引…"
+        statusMessage = "正在从 \(peer.name) 获取相册索引…"
         defer {
             isSyncing = false
             syncProgress = nil
@@ -532,13 +532,13 @@ final class MobileLANSyncManager: ObservableObject {
             try await LANSyncFramer.send(header: req, over: connection)
             let (reply, _) = try await LANSyncFramer.receiveFrame(from: connection)
             guard reply.kind == .projectPack, let pack = reply.handoffPack else {
-                errorMessage = reply.message ?? "未能从 Mac 获取项目索引"
+                errorMessage = reply.message ?? "未能从 Mac 获取相册索引"
                 return
             }
 
             let photoItems = pack.items.filter { $0.assetType.lowercased() == "photo" }
             guard !photoItems.isEmpty else {
-                statusMessage = "Mac 项目「\(pack.projectName)」暂无可拉取的照片预览图"
+                statusMessage = "Mac 相册「\(pack.projectName)」暂无可拉取的照片预览图"
                 return
             }
 
@@ -607,7 +607,7 @@ final class MobileLANSyncManager: ObservableObject {
             if let existingIndex {
                 project = projects[existingIndex]
             } else {
-                let name = VeyoProject.validatedName(pack.projectName) ?? "Mac 同步项目"
+                let name = VeyoProject.validatedName(pack.projectName) ?? "Mac 同步相册"
                 project = VeyoProject(
                     id: pack.projectID,
                     name: name,
@@ -681,7 +681,7 @@ final class MobileLANSyncManager: ObservableObject {
             let detail = summaryParts.isEmpty ? "无变更" : summaryParts.joined(separator: "、")
             statusMessage = "已同步「\(project.name)」预览图（\(detail)）"
         } catch {
-            errorMessage = "拉取项目与预览图失败：\(error.localizedDescription)"
+            errorMessage = "拉取相册与预览图失败：\(error.localizedDescription)"
         }
     }
 
@@ -779,7 +779,7 @@ final class MobileLANSyncManager: ObservableObject {
             })
 
         guard let idx = bestIndex else {
-            return "手机端暂无匹配的项目可接收「\(pack.projectName)」"
+            return "手机端暂无匹配的相册可接收「\(pack.projectName)」"
         }
 
         let summary = VeyoHandoffPack.apply(pack, to: &projects[idx], newestWins: true)

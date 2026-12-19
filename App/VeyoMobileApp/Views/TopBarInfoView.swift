@@ -16,13 +16,13 @@ struct TopBarInfoView: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            // Row 1: ← 项目 + Project Name | 导入 + 导出
+            // Row 1: ← 相册 + Project Name | 导入 + 导出
             HStack(spacing: 8) {
                 Button(action: onBackToProjects) {
                     HStack(spacing: 4) {
                         Image(systemName: "chevron.left")
                             .font(.caption.weight(.bold))
-                        Text("项目")
+                        Text("相册")
                             .font(.caption.weight(.semibold))
                     }
                     .foregroundStyle(VeyoTheme.textPrimary)

@@ -31,6 +31,7 @@ public struct PhotoProxyPayload: @unchecked Sendable {
     public let decodeMode: PhotoDecodeMode
     public let formatBadge: String
     public let specBadge: String
+    public let lensMetadata: PhotoLensMetadata
 
     public init(
         proxyCIImage: CIImage,
@@ -38,7 +39,8 @@ public struct PhotoProxyPayload: @unchecked Sendable {
         sourceHeight: Int,
         decodeMode: PhotoDecodeMode,
         formatBadge: String,
-        specBadge: String
+        specBadge: String,
+        lensMetadata: PhotoLensMetadata = .empty
     ) {
         self.proxyCIImage = proxyCIImage
         self.sourceWidth = sourceWidth
@@ -46,6 +48,7 @@ public struct PhotoProxyPayload: @unchecked Sendable {
         self.decodeMode = decodeMode
         self.formatBadge = formatBadge
         self.specBadge = specBadge
+        self.lensMetadata = lensMetadata
     }
 }
 
@@ -119,6 +122,7 @@ public final class PhotoEngine: @unchecked Sendable {
     private let colorLUTProcessor = PhotoColorLUTProcessor()
     private let maskBrushProcessor = PhotoMaskBrushProcessor()
     private let autoEnhancer = PhotoAutoEnhancer()
+    private let lensCorrectionProcessor = PhotoLensCorrectionProcessor()
 
     public init(device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
         guard let device else {
@@ -228,6 +232,7 @@ public final class PhotoEngine: @unchecked Sendable {
         let ext = url.pathExtension
         let formatBadge = PhotoSupportedFormats.formatBadge(forFileExtension: ext)
         let isRAW = PhotoSupportedFormats.isRAWExtension(ext)
+        let rawProps = extractRawProperties(fromURL: url)
 
         if isRAW {
             if let rawFilter = CIRAWFilter(imageURL: url) {
@@ -237,32 +242,40 @@ public final class PhotoEngine: @unchecked Sendable {
                 if maxNative > 0 {
                     rawFilter.scaleFactor = Float(min(1.0, maxLongEdge / maxNative))
                 }
+                let hasEmbeddedLens = rawFilter.isLensCorrectionSupported
+                if hasEmbeddedLens {
+                    rawFilter.isLensCorrectionEnabled = true
+                }
                 rawFilter.isDraftModeEnabled = false
                 if let output = rawFilter.outputImage, output.extent.width > 0, output.extent.height > 0 {
                     let oriented = normalizeOrigin(output)
                     let sourceW = max(nativeW, Int(oriented.extent.width.rounded()))
                     let sourceH = max(nativeH, Int(oriented.extent.height.rounded()))
                     let spec = makeSpecBadge(formatBadge: formatBadge, width: sourceW, height: sourceH, suffix: "RAW")
+                    let lensMeta = extractLensMetadata(from: rawProps, hasEmbeddedRAWLensCorrection: hasEmbeddedLens)
                     return PhotoProxyPayload(
                         proxyCIImage: oriented,
                         sourceWidth: sourceW,
                         sourceHeight: sourceH,
                         decodeMode: .rawFull,
                         formatBadge: formatBadge,
-                        specBadge: spec
+                        specBadge: spec,
+                        lensMetadata: lensMeta
                     )
                 } else if let preview = rawFilter.previewImage, preview.extent.width > 0 {
                     let oriented = normalizeOrigin(preview)
                     let w = max(nativeW, Int(oriented.extent.width.rounded()))
                     let h = max(nativeH, Int(oriented.extent.height.rounded()))
                     let spec = makeSpecBadge(formatBadge: formatBadge, width: w, height: h, suffix: "預覽")
+                    let lensMeta = extractLensMetadata(from: rawProps, hasEmbeddedRAWLensCorrection: false)
                     return PhotoProxyPayload(
                         proxyCIImage: oriented,
                         sourceWidth: w,
                         sourceHeight: h,
                         decodeMode: .embeddedPreviewFallback,
                         formatBadge: formatBadge,
-                        specBadge: spec
+                        specBadge: spec,
+                        lensMetadata: lensMeta
                     )
                 }
             }
@@ -270,13 +283,15 @@ public final class PhotoEngine: @unchecked Sendable {
                 let w = Int(fallback.extent.width.rounded())
                 let h = Int(fallback.extent.height.rounded())
                 let spec = makeSpecBadge(formatBadge: formatBadge, width: w, height: h, suffix: "預覽")
+                let lensMeta = extractLensMetadata(from: rawProps, hasEmbeddedRAWLensCorrection: false)
                 return PhotoProxyPayload(
                     proxyCIImage: fallback,
                     sourceWidth: w,
                     sourceHeight: h,
                     decodeMode: .embeddedPreviewFallback,
                     formatBadge: formatBadge,
-                    specBadge: spec
+                    specBadge: spec,
+                    lensMetadata: lensMeta
                 )
             }
             throw PhotoEngineError.unreadableImage(filename)
@@ -288,6 +303,7 @@ public final class PhotoEngine: @unchecked Sendable {
         }
         let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         let nativeDims = orientedDimensions(from: props)
+        let lensMeta = extractLensMetadata(from: props ?? rawProps, hasEmbeddedRAWLensCorrection: false)
 
         let thumbOptions: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -305,7 +321,8 @@ public final class PhotoEngine: @unchecked Sendable {
                 sourceHeight: h,
                 decodeMode: .standardImage,
                 formatBadge: formatBadge,
-                specBadge: makeSpecBadge(formatBadge: formatBadge, width: w, height: h, suffix: nil)
+                specBadge: makeSpecBadge(formatBadge: formatBadge, width: w, height: h, suffix: nil),
+                lensMetadata: lensMeta
             )
         }
 
@@ -320,7 +337,8 @@ public final class PhotoEngine: @unchecked Sendable {
                 sourceHeight: h,
                 decodeMode: .standardImage,
                 formatBadge: formatBadge,
-                specBadge: makeSpecBadge(formatBadge: formatBadge, width: w, height: h, suffix: nil)
+                specBadge: makeSpecBadge(formatBadge: formatBadge, width: w, height: h, suffix: nil),
+                lensMetadata: lensMeta
             )
         }
 
@@ -335,6 +353,7 @@ public final class PhotoEngine: @unchecked Sendable {
     ) throws -> PhotoProxyPayload {
         let formatBadge = PhotoSupportedFormats.formatBadge(forFileExtension: fileExtension)
         let isRAW = PhotoSupportedFormats.isRAWExtension(fileExtension)
+        let rawProps = extractRawProperties(fromData: data)
 
         if isRAW {
             let hint = PhotoSupportedFormats.typeIdentifierHint(forFileExtension: fileExtension)
@@ -345,44 +364,54 @@ public final class PhotoEngine: @unchecked Sendable {
                 if maxNative > 0 {
                     rawFilter.scaleFactor = Float(min(1.0, maxLongEdge / maxNative))
                 }
+                let hasEmbeddedLens = rawFilter.isLensCorrectionSupported
+                if hasEmbeddedLens {
+                    rawFilter.isLensCorrectionEnabled = true
+                }
                 rawFilter.isDraftModeEnabled = false
                 if let output = rawFilter.outputImage, output.extent.width > 0, output.extent.height > 0 {
                     let oriented = normalizeOrigin(output)
                     let sourceW = max(nativeW, Int(oriented.extent.width.rounded()))
                     let sourceH = max(nativeH, Int(oriented.extent.height.rounded()))
                     let spec = makeSpecBadge(formatBadge: formatBadge, width: sourceW, height: sourceH, suffix: "RAW")
+                    let lensMeta = extractLensMetadata(from: rawProps, hasEmbeddedRAWLensCorrection: hasEmbeddedLens)
                     return PhotoProxyPayload(
                         proxyCIImage: oriented,
                         sourceWidth: sourceW,
                         sourceHeight: sourceH,
                         decodeMode: .rawFull,
                         formatBadge: formatBadge,
-                        specBadge: spec
+                        specBadge: spec,
+                        lensMetadata: lensMeta
                     )
                 } else if let preview = rawFilter.previewImage, preview.extent.width > 0 {
                     let oriented = normalizeOrigin(preview)
                     let w = max(nativeW, Int(oriented.extent.width.rounded()))
                     let h = max(nativeH, Int(oriented.extent.height.rounded()))
+                    let lensMeta = extractLensMetadata(from: rawProps, hasEmbeddedRAWLensCorrection: false)
                     return PhotoProxyPayload(
                         proxyCIImage: oriented,
                         sourceWidth: w,
                         sourceHeight: h,
                         decodeMode: .embeddedPreviewFallback,
                         formatBadge: formatBadge,
-                        specBadge: makeSpecBadge(formatBadge: formatBadge, width: w, height: h, suffix: "預覽")
+                        specBadge: makeSpecBadge(formatBadge: formatBadge, width: w, height: h, suffix: "預覽"),
+                        lensMetadata: lensMeta
                     )
                 }
             }
             if let fallback = decodeEmbeddedPreviewFallback(fromData: data, maxLongEdge: Int(maxLongEdge)) {
                 let w = Int(fallback.extent.width.rounded())
                 let h = Int(fallback.extent.height.rounded())
+                let lensMeta = extractLensMetadata(from: rawProps, hasEmbeddedRAWLensCorrection: false)
                 return PhotoProxyPayload(
                     proxyCIImage: fallback,
                     sourceWidth: w,
                     sourceHeight: h,
                     decodeMode: .embeddedPreviewFallback,
                     formatBadge: formatBadge,
-                    specBadge: makeSpecBadge(formatBadge: formatBadge, width: w, height: h, suffix: "預覽")
+                    specBadge: makeSpecBadge(formatBadge: formatBadge, width: w, height: h, suffix: "預覽"),
+                    lensMetadata: lensMeta
                 )
             }
             throw PhotoEngineError.unreadableImage(filename)
@@ -393,6 +422,7 @@ public final class PhotoEngine: @unchecked Sendable {
         }
         let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         let nativeDims = orientedDimensions(from: props)
+        let lensMeta = extractLensMetadata(from: props ?? rawProps, hasEmbeddedRAWLensCorrection: false)
 
         let thumbOptions: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -410,7 +440,8 @@ public final class PhotoEngine: @unchecked Sendable {
                 sourceHeight: h,
                 decodeMode: .standardImage,
                 formatBadge: formatBadge,
-                specBadge: makeSpecBadge(formatBadge: formatBadge, width: w, height: h, suffix: nil)
+                specBadge: makeSpecBadge(formatBadge: formatBadge, width: w, height: h, suffix: nil),
+                lensMetadata: lensMeta
             )
         }
 
@@ -746,14 +777,22 @@ public final class PhotoEngine: @unchecked Sendable {
         overlayMaskLayerID: UUID? = nil,
         visualizeRangeSwatchID: UUID? = nil,
         isPreview: Bool = false,
-        refineSmartBrushEdges: Bool = true
+        refineSmartBrushEdges: Bool = true,
+        lensMetadata: PhotoLensMetadata = .empty
     ) -> CIImage {
         let base = normalizeOrigin(inputImage)
         let baseExtent = base.extent
         var image = base
 
-        // 1. Global basic adjustments + Tone Curve + HSL Color Mixer + Point Color
+        // 1. Optical Lens Correction + Global basic adjustments + Tone Curve + HSL Color Mixer + Point Color
         if applyColorAdjustments {
+            if !grade.lensCorrection.isDefault {
+                image = lensCorrectionProcessor.apply(
+                    to: image,
+                    settings: grade.lensCorrection,
+                    metadata: lensMetadata
+                )
+            }
             image = applyColorPipeline(
                 basic: BasicAdjustments(grade: grade),
                 toneCurve: grade.toneCurve,
@@ -1352,7 +1391,8 @@ public final class PhotoEngine: @unchecked Sendable {
                 overlayMaskLayerID: showOriginal ? nil : overlayMaskLayerID,
                 visualizeRangeSwatchID: showOriginal ? nil : visualizeRangeSwatchID,
                 isPreview: true,
-                refineSmartBrushEdges: refineSmartBrushEdges
+                refineSmartBrushEdges: refineSmartBrushEdges,
+                lensMetadata: proxy.lensMetadata
             )
             return ciContext.createCGImage(
                 ci,
@@ -1393,18 +1433,23 @@ public final class PhotoEngine: @unchecked Sendable {
         try autoreleasepool {
             let ext = url.pathExtension
             let isRAW = PhotoSupportedFormats.isRAWExtension(ext)
-            let originalProps = configuration.preserveEXIF ? extractEXIFProperties(fromURL: url) : [:]
+            let rawProps = extractRawProperties(fromURL: url)
+            let originalProps = configuration.preserveEXIF ? sanitizedMetadata(rawProps) : [:]
 
             let fullCI: CIImage
             let usedFallback: Bool
+            let hasEmbeddedLens: Bool
             if isRAW {
                 let decoded = try decodeFullResolutionRAW(url: url)
                 fullCI = decoded.image
                 usedFallback = decoded.usedFallback
+                hasEmbeddedLens = decoded.hasEmbeddedLensCorrection
             } else {
                 fullCI = try decodeFullResolutionStandard(url: url)
                 usedFallback = false
+                hasEmbeddedLens = false
             }
+            let lensMeta = extractLensMetadata(from: rawProps, hasEmbeddedRAWLensCorrection: hasEmbeddedLens)
 
             return try writeFullResolutionImage(
                 ciImage: fullCI,
@@ -1413,7 +1458,8 @@ public final class PhotoEngine: @unchecked Sendable {
                 configuration: configuration,
                 outputURL: outputURL,
                 usedPreviewFallback: usedFallback,
-                maskImages: maskImages
+                maskImages: maskImages,
+                lensMetadata: lensMeta
             )
         }
     }
@@ -1451,18 +1497,23 @@ public final class PhotoEngine: @unchecked Sendable {
     ) throws -> PhotoExportResult {
         try autoreleasepool {
             let isRAW = PhotoSupportedFormats.isRAWExtension(fileExtension)
-            let originalProps = configuration.preserveEXIF ? extractEXIFProperties(fromData: data) : [:]
+            let rawProps = extractRawProperties(fromData: data)
+            let originalProps = configuration.preserveEXIF ? sanitizedMetadata(rawProps) : [:]
 
             let fullCI: CIImage
             let usedFallback: Bool
+            let hasEmbeddedLens: Bool
             if isRAW {
                 let decoded = try decodeFullResolutionRAW(data: data, filename: filename, fileExtension: fileExtension)
                 fullCI = decoded.image
                 usedFallback = decoded.usedFallback
+                hasEmbeddedLens = decoded.hasEmbeddedLensCorrection
             } else {
                 fullCI = try decodeFullResolutionStandard(data: data, filename: filename)
                 usedFallback = false
+                hasEmbeddedLens = false
             }
+            let lensMeta = extractLensMetadata(from: rawProps, hasEmbeddedRAWLensCorrection: hasEmbeddedLens)
 
             return try writeFullResolutionImage(
                 ciImage: fullCI,
@@ -1471,26 +1522,31 @@ public final class PhotoEngine: @unchecked Sendable {
                 configuration: configuration,
                 outputURL: outputURL,
                 usedPreviewFallback: usedFallback,
-                maskImages: maskImages
+                maskImages: maskImages,
+                lensMetadata: lensMeta
             )
         }
     }
 
     // MARK: - Private Decode & Export Helpers
 
-    private func decodeFullResolutionRAW(url: URL) throws -> (image: CIImage, usedFallback: Bool) {
+    private func decodeFullResolutionRAW(url: URL) throws -> (image: CIImage, usedFallback: Bool, hasEmbeddedLensCorrection: Bool) {
         if let rawFilter = CIRAWFilter(imageURL: url) {
             rawFilter.scaleFactor = 1.0
             rawFilter.isDraftModeEnabled = false
+            let hasEmbeddedLens = rawFilter.isLensCorrectionSupported
+            if hasEmbeddedLens {
+                rawFilter.isLensCorrectionEnabled = true
+            }
             if let output = rawFilter.outputImage, output.extent.width > 0 {
-                return (normalizeOrigin(output), false)
+                return (normalizeOrigin(output), false, hasEmbeddedLens)
             }
             if let preview = rawFilter.previewImage, preview.extent.width > 0 {
-                return (normalizeOrigin(preview), true)
+                return (normalizeOrigin(preview), true, false)
             }
         }
         if let fallback = decodeEmbeddedPreviewFallback(fromURL: url, maxLongEdge: nil) {
-            return (fallback, true)
+            return (fallback, true, false)
         }
         throw PhotoEngineError.unreadableImage(url.lastPathComponent)
     }
@@ -1499,20 +1555,24 @@ public final class PhotoEngine: @unchecked Sendable {
         data: Data,
         filename: String,
         fileExtension: String
-    ) throws -> (image: CIImage, usedFallback: Bool) {
+    ) throws -> (image: CIImage, usedFallback: Bool, hasEmbeddedLensCorrection: Bool) {
         let hint = PhotoSupportedFormats.typeIdentifierHint(forFileExtension: fileExtension)
         if let rawFilter = CIRAWFilter(imageData: data, identifierHint: hint) {
             rawFilter.scaleFactor = 1.0
             rawFilter.isDraftModeEnabled = false
+            let hasEmbeddedLens = rawFilter.isLensCorrectionSupported
+            if hasEmbeddedLens {
+                rawFilter.isLensCorrectionEnabled = true
+            }
             if let output = rawFilter.outputImage, output.extent.width > 0 {
-                return (normalizeOrigin(output), false)
+                return (normalizeOrigin(output), false, hasEmbeddedLens)
             }
             if let preview = rawFilter.previewImage, preview.extent.width > 0 {
-                return (normalizeOrigin(preview), true)
+                return (normalizeOrigin(preview), true, false)
             }
         }
         if let fallback = decodeEmbeddedPreviewFallback(fromData: data, maxLongEdge: nil) {
-            return (fallback, true)
+            return (fallback, true, false)
         }
         throw PhotoEngineError.unreadableImage(filename)
     }
@@ -1579,14 +1639,16 @@ public final class PhotoEngine: @unchecked Sendable {
         configuration: ExportConfiguration,
         outputURL: URL,
         usedPreviewFallback: Bool,
-        maskImages: [PhotoMaskKind: CIImage] = [:]
+        maskImages: [PhotoMaskKind: CIImage] = [:],
+        lensMetadata: PhotoLensMetadata = .empty
     ) throws -> PhotoExportResult {
         var graded = applyGrade(
             grade,
             to: ciImage,
             applyColorAdjustments: true,
             applyCrop: true,
-            maskImages: maskImages
+            maskImages: maskImages,
+            lensMetadata: lensMetadata
         )
         if let maxLongEdge = configuration.photoDimensionLimit.maxLongEdge {
             graded = downscaleIfNeeded(graded, maxLongEdge: CGFloat(maxLongEdge))
@@ -1649,20 +1711,51 @@ public final class PhotoEngine: @unchecked Sendable {
         )
     }
 
-    private func extractEXIFProperties(fromURL url: URL) -> [CFString: Any] {
+    private func extractRawProperties(fromURL url: URL) -> [CFString: Any] {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
             return [:]
         }
-        return sanitizedMetadata(props)
+        return props
     }
 
-    private func extractEXIFProperties(fromData data: Data) -> [CFString: Any] {
+    private func extractRawProperties(fromData data: Data) -> [CFString: Any] {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
             return [:]
         }
-        return sanitizedMetadata(props)
+        return props
+    }
+
+    private func extractLensMetadata(
+        from props: [CFString: Any],
+        hasEmbeddedRAWLensCorrection: Bool
+    ) -> PhotoLensMetadata {
+        let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
+        let cameraMake = tiff?[kCGImagePropertyTIFFMake] as? String
+        let cameraModel = tiff?[kCGImagePropertyTIFFModel] as? String
+        let lensMake = exif?[kCGImagePropertyExifLensMake] as? String
+        let lensModel = exif?[kCGImagePropertyExifLensModel] as? String
+        let focalLength = (exif?[kCGImagePropertyExifFocalLength] as? NSNumber)?.doubleValue
+        let fNumber = (exif?[kCGImagePropertyExifFNumber] as? NSNumber)?.doubleValue
+        return PhotoLensMetadata(
+            cameraMake: cameraMake,
+            cameraModel: cameraModel,
+            lensMake: lensMake,
+            lensModel: lensModel,
+            focalLengthMM: focalLength,
+            apertureFNumber: fNumber,
+            hasEmbeddedRAWLensCorrection: hasEmbeddedRAWLensCorrection
+        )
+    }
+
+    private func extractEXIFProperties(fromURL url: URL) -> [CFString: Any] {
+        sanitizedMetadata(extractRawProperties(fromURL: url))
+    }
+
+    private func extractEXIFProperties(fromData data: Data) -> [CFString: Any] {
+        sanitizedMetadata(extractRawProperties(fromData: data))
     }
 
     private func sanitizedMetadata(_ props: [CFString: Any]) -> [CFString: Any] {

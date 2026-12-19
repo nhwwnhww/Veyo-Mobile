@@ -133,6 +133,7 @@ public final class DarkroomViewModel {
     // Photo Develop state
     public var photoGrade: PhotoGradeSettings = .default
     public var selectedPhotoParameter: PhotoGradeParameter = .exposure
+    public var selectedPhotoLensParameter: PhotoLensParameter = .distortion
     public var selectedGradeSubTab: PhotoGradeSubTab = .basic
     public var selectedCurveChannel: ToneCurveChannel = .rgb
     public var selectedHSLBand: HSLColorBand = .red
@@ -465,6 +466,17 @@ public final class DarkroomViewModel {
     public var selectedPointColorSwatch: PhotoPointColorSwatch? {
         guard let selectedPointColorID else { return nil }
         return photoGrade.pointColor.swatches.first(where: { $0.id == selectedPointColorID })
+    }
+
+    public var activePhotoLensMetadata: PhotoLensMetadata {
+        activePhotoProxy?.lensMetadata ?? .empty
+    }
+
+    public var resolvedActiveLensProfile: ResolvedLensProfile {
+        PhotoLensProfileDatabase.resolve(
+            metadata: activePhotoLensMetadata,
+            selectedProfileID: photoGrade.lensCorrection.selectedProfileID
+        )
     }
 
     // MARK: - Project Management
@@ -3280,6 +3292,71 @@ public final class DarkroomViewModel {
         if let selectedClipID {
             photoGradesByClipID[selectedClipID] = photoGrade
         }
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    // MARK: - Photo Lens Correction (Optics)
+
+    public func togglePhotoLensProfileCorrection() {
+        photoGrade.lensCorrection.isProfileCorrectionEnabled.toggle()
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func togglePhotoChromaticAberration() {
+        photoGrade.lensCorrection.removeChromaticAberration.toggle()
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func selectPhotoLensProfile(id: String?) {
+        photoGrade.lensCorrection.selectedProfileID = id
+        if id != nil {
+            photoGrade.lensCorrection.isProfileCorrectionEnabled = true
+        }
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func updateSelectedPhotoLensParameterValue(_ newValue: Double) {
+        photoGrade.lensCorrection.setValue(newValue, for: selectedPhotoLensParameter)
+        if selectedPhotoLensParameter == .defringe && !photoGrade.lensCorrection.removeChromaticAberration && newValue > 0.5 {
+            photoGrade.lensCorrection.removeChromaticAberration = true
+        }
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+    }
+
+    public func resetSelectedPhotoLensParameter() {
+        photoGrade.lensCorrection.setValue(selectedPhotoLensParameter.defaultValue, for: selectedPhotoLensParameter)
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func resetPhotoLensCorrection() {
+        photoGrade.resetLensCorrection()
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         refreshPhotoPreview()
         schedulePersistActiveProject()
     }

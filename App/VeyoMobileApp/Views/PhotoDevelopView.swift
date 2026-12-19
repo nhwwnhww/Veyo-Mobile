@@ -11,6 +11,7 @@ struct PhotoDevelopView: View {
         case grade
         case crop
         case mask
+        case optics
         case presets
         case rating
 
@@ -21,6 +22,7 @@ struct PhotoDevelopView: View {
             case .grade: return "调色"
             case .crop: return "裁切"
             case .mask: return "遮罩"
+            case .optics: return "镜头"
             case .presets: return "预设"
             case .rating: return "评分"
             }
@@ -31,6 +33,7 @@ struct PhotoDevelopView: View {
             case .grade: return "slider.horizontal.3"
             case .crop: return "crop.rotate"
             case .mask: return "wand.and.stars"
+            case .optics: return "camera.aperture"
             case .presets: return "camera.filters"
             case .rating: return "star.fill"
             }
@@ -735,6 +738,13 @@ struct PhotoDevelopView: View {
                             ProgressView()
                                 .controlSize(.small)
                                 .tint(VeyoTheme.accent)
+                        } else if activeDeckMode == .optics {
+                            Button("重置镜头") {
+                                viewModel.resetPhotoLensCorrection()
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(viewModel.photoGrade.hasLensCorrectionAdjustments ? VeyoTheme.destructive : VeyoTheme.textMuted)
+                            .disabled(!isEditingAvailable || !viewModel.photoGrade.hasLensCorrectionAdjustments)
                         }
                     }
 
@@ -810,6 +820,11 @@ struct PhotoDevelopView: View {
                             .disabled(!isEditingAvailable)
                             .opacity(isEditingAvailable ? 1.0 : 0.45)
                             .transition(.opacity)
+                    case .optics:
+                        opticsToolbar
+                            .disabled(!isEditingAvailable)
+                            .opacity(isEditingAvailable ? 1.0 : 0.45)
+                            .transition(.opacity)
                     case .presets:
                         presetsToolbar
                             .disabled(!isEditingAvailable)
@@ -881,6 +896,13 @@ struct PhotoDevelopView: View {
                 title: "遮罩",
                 icon: "wand.and.stars",
                 isModified: !viewModel.photoGrade.masks.isEmpty,
+                isDisabled: !isEditingAvailable
+            ),
+            DevelopToolbarItem(
+                id: PhotoDeckMode.optics.rawValue,
+                title: "镜头",
+                icon: "camera.aperture",
+                isModified: viewModel.photoGrade.hasLensCorrectionAdjustments,
                 isDisabled: !isEditingAvailable
             ),
             DevelopToolbarItem(
@@ -1808,6 +1830,221 @@ struct PhotoDevelopView: View {
         let screenPerPx = imageRect.width / (cropW * CGFloat(dims.width))
         let radiusPx = CGFloat(viewModel.brushRadius) * CGFloat(max(dims.width, dims.height))
         return max(10, radiusPx * 2.0 * screenPerPx * zoomScale)
+    }
+
+    private var opticsToolbar: some View {
+        let settings = viewModel.photoGrade.lensCorrection
+        let meta = viewModel.activePhotoLensMetadata
+        let resolved = viewModel.resolvedActiveLensProfile
+        let param = viewModel.selectedPhotoLensParameter
+        let currentValue = settings.value(for: param)
+        let isMatched = resolved.source != .unmatched
+
+        return VStack(spacing: 10) {
+            // Row 1: Detected lens EXIF info + Match badge + Manual profile override menu
+            HStack(spacing: 8) {
+                Image(systemName: "camera.aperture")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(isMatched ? VeyoTheme.accent : VeyoTheme.textSecondary)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(resolved.profile?.displayName ?? meta.displayLensName)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        Text(resolved.source.badgeText)
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(isMatched ? VeyoTheme.onAccent : VeyoTheme.textSecondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                isMatched ? VeyoTheme.accent : VeyoTheme.controlSurface,
+                                in: Capsule()
+                            )
+                    }
+
+                    if let summary = meta.shootingSummaryText {
+                        Text(summary)
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                    } else if let camera = meta.cameraModel, !camera.isEmpty {
+                        Text(camera)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                Menu {
+                    Button {
+                        viewModel.selectPhotoLensProfile(id: nil)
+                    } label: {
+                        if settings.selectedProfileID == nil {
+                            Label("自动识别（推荐）", systemImage: "checkmark")
+                        } else {
+                            Text("自动识别（推荐）")
+                        }
+                    }
+
+                    Divider()
+
+                    ForEach(PhotoLensProfileDatabase.brandOrder, id: \.self) { brand in
+                        Menu(brand) {
+                            ForEach(PhotoLensProfileDatabase.profiles(forBrand: brand)) { profile in
+                                Button {
+                                    viewModel.selectPhotoLensProfile(id: profile.id)
+                                } label: {
+                                    if settings.selectedProfileID == profile.id {
+                                        Label(profile.displayName, systemImage: "checkmark")
+                                    } else {
+                                        Text(profile.displayName)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(settings.selectedProfileID == nil ? "自动" : "更换")
+                            .font(.caption2.weight(.semibold))
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                    }
+                    .foregroundStyle(VeyoTheme.textPrimary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(VeyoTheme.controlSurface, in: Capsule())
+                    .overlay(Capsule().stroke(VeyoTheme.border, lineWidth: 1))
+                }
+            }
+
+            // Row 2: Two main optical toggles
+            HStack(spacing: 8) {
+                Button {
+                    viewModel.togglePhotoLensProfileCorrection()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: settings.isProfileCorrectionEnabled ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("启用配置文件校正")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(settings.isProfileCorrectionEnabled ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(
+                        settings.isProfileCorrectionEnabled ? VeyoTheme.activePill : VeyoTheme.controlSurface,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    viewModel.togglePhotoChromaticAberration()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: settings.removeChromaticAberration ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("移除色差")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(settings.removeChromaticAberration ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(
+                        settings.removeChromaticAberration ? VeyoTheme.activePill : VeyoTheme.controlSurface,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+
+            // Row 3: Manual fine-tune selector (畸变 / 暗角 / 去紫边/绿边)
+            HStack(spacing: 6) {
+                ForEach(PhotoLensParameter.allCases) { item in
+                    let isSelected = item == param
+                    let isModified: Bool = {
+                        switch item {
+                        case .distortion: return abs(settings.distortionAmount) > 0.001
+                        case .vignetting: return abs(settings.vignetteAmount) > 0.001
+                        case .defringe: return settings.removeChromaticAberration && abs(settings.defringeStrength - item.defaultValue) > 0.001
+                        }
+                    }()
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        withAnimation(.developPanelSpring) {
+                            viewModel.selectedPhotoLensParameter = item
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(item.title)
+                                .font(.caption2.weight(isSelected ? .bold : .medium))
+                                .lineLimit(1)
+                            if isModified {
+                                Circle()
+                                    .fill(isSelected ? VeyoTheme.onActivePill : VeyoTheme.accent)
+                                    .frame(width: 4, height: 4)
+                            }
+                        }
+                        .foregroundStyle(isSelected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(
+                            isSelected ? VeyoTheme.activePill : VeyoTheme.controlSurface,
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            // Row 4: Active parameter readout + reset + precision slider
+            HStack {
+                Label(param.title, systemImage: param.systemImage)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.textPrimary)
+
+                Spacer()
+
+                Text(param.formattedValue(currentValue))
+                    .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(VeyoTheme.accent)
+
+                Button {
+                    viewModel.resetSelectedPhotoLensParameter()
+                } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(abs(currentValue - param.defaultValue) > 0.001 ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                        .padding(6)
+                        .background(VeyoTheme.controlSurface, in: Circle())
+                }
+                .disabled(abs(currentValue - param.defaultValue) <= 0.001)
+                .accessibilityLabel("重置当前镜头参数")
+            }
+
+            VeyoPrecisionSlider(
+                value: Binding(
+                    get: { viewModel.photoGrade.lensCorrection.value(for: viewModel.selectedPhotoLensParameter) },
+                    set: { viewModel.updateSelectedPhotoLensParameterValue($0) }
+                ),
+                range: param.range,
+                step: param.step,
+                onEditingChanged: { editing in
+                    if !editing {
+                        viewModel.commitPhotoParameterEdit()
+                    }
+                }
+            )
+        }
     }
 
     private var cropToolbar: some View {

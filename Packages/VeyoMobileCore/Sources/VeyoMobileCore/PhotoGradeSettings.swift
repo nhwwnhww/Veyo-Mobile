@@ -551,6 +551,196 @@ public struct PhotoMaskLayer: Identifiable, Codable, Equatable, Hashable, Sendab
     }
 }
 
+/// EXIF lens and camera metadata extracted during photo decode for automatic lens correction.
+public struct PhotoLensMetadata: Equatable, Hashable, Sendable {
+    public var cameraMake: String?
+    public var cameraModel: String?
+    public var lensMake: String?
+    public var lensModel: String?
+    public var focalLengthMM: Double?
+    public var apertureFNumber: Double?
+    public var hasEmbeddedRAWLensCorrection: Bool
+
+    public static let empty = PhotoLensMetadata()
+
+    public init(
+        cameraMake: String? = nil,
+        cameraModel: String? = nil,
+        lensMake: String? = nil,
+        lensModel: String? = nil,
+        focalLengthMM: Double? = nil,
+        apertureFNumber: Double? = nil,
+        hasEmbeddedRAWLensCorrection: Bool = false
+    ) {
+        self.cameraMake = cameraMake
+        self.cameraModel = cameraModel
+        self.lensMake = lensMake
+        self.lensModel = lensModel
+        self.focalLengthMM = focalLengthMM
+        self.apertureFNumber = apertureFNumber
+        self.hasEmbeddedRAWLensCorrection = hasEmbeddedRAWLensCorrection
+    }
+
+    public var displayLensName: String {
+        if let lens = lensModel?.trimmingCharacters(in: .whitespacesAndNewlines), !lens.isEmpty {
+            return lens
+        }
+        if let camera = cameraModel?.trimmingCharacters(in: .whitespacesAndNewlines), !camera.isEmpty {
+            return camera
+        }
+        return "未识别镜头"
+    }
+
+    public var shootingSummaryText: String? {
+        var parts: [String] = []
+        if let fl = focalLengthMM, fl > 0.5 {
+            if abs(fl.rounded() - fl) < 0.05 {
+                parts.append("\(Int(fl.rounded()))mm")
+            } else {
+                parts.append(String(format: "%.1fmm", fl))
+            }
+        }
+        if let f = apertureFNumber, f > 0.1 {
+            parts.append(String(format: "f/%.1f", f))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+/// Manual fine-tuning parameters in the Photo Develop Lens Correction (Optics) panel.
+public enum PhotoLensParameter: String, CaseIterable, Identifiable, Codable, Sendable {
+    case distortion
+    case vignetting
+    case defringe
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .distortion: return "畸变"
+        case .vignetting: return "暗角"
+        case .defringe: return "去紫边/绿边"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .distortion: return "camera.metering.matrix"
+        case .vignetting: return "circle.dashed"
+        case .defringe: return "sparkles.rectangle.stack"
+        }
+    }
+
+    public var range: ClosedRange<Double> {
+        switch self {
+        case .distortion, .vignetting: return -100.0...100.0
+        case .defringe: return 0.0...100.0
+        }
+    }
+
+    public var step: Double { 1.0 }
+
+    public var defaultValue: Double {
+        switch self {
+        case .distortion, .vignetting: return 0.0
+        case .defringe: return 50.0
+        }
+    }
+
+    public func formattedValue(_ value: Double) -> String {
+        let rounded = Int(value.rounded())
+        switch self {
+        case .distortion, .vignetting:
+            return rounded > 0 ? "+\(rounded)" : "\(rounded)"
+        case .defringe:
+            return "\(rounded)%"
+        }
+    }
+}
+
+/// Non-destructive optical lens profile correction and chromatic aberration removal settings.
+public struct PhotoLensCorrectionSettings: Codable, Equatable, Hashable, Sendable {
+    public var isProfileCorrectionEnabled: Bool
+    public var removeChromaticAberration: Bool
+    /// Explicit profile override ID; `nil` means automatic EXIF / RAW matching.
+    public var selectedProfileID: String?
+    /// Manual radial distortion fine-tune in `-100...100`.
+    public var distortionAmount: Double
+    /// Manual radial vignette fine-tune in `-100...100`.
+    public var vignetteAmount: Double
+    /// Purple/green chromatic fringe suppression strength in `0...100` (default `50`).
+    public var defringeStrength: Double
+
+    public static let `default` = PhotoLensCorrectionSettings()
+
+    public init(
+        isProfileCorrectionEnabled: Bool = false,
+        removeChromaticAberration: Bool = false,
+        selectedProfileID: String? = nil,
+        distortionAmount: Double = 0.0,
+        vignetteAmount: Double = 0.0,
+        defringeStrength: Double = 50.0
+    ) {
+        self.isProfileCorrectionEnabled = isProfileCorrectionEnabled
+        self.removeChromaticAberration = removeChromaticAberration
+        self.selectedProfileID = selectedProfileID
+        self.distortionAmount = min(max(distortionAmount, -100.0), 100.0)
+        self.vignetteAmount = min(max(vignetteAmount, -100.0), 100.0)
+        self.defringeStrength = min(max(defringeStrength, 0.0), 100.0)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case isProfileCorrectionEnabled
+        case removeChromaticAberration
+        case selectedProfileID
+        case distortionAmount
+        case vignetteAmount
+        case defringeStrength
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.isProfileCorrectionEnabled = try container.decodeIfPresent(Bool.self, forKey: .isProfileCorrectionEnabled) ?? false
+        self.removeChromaticAberration = try container.decodeIfPresent(Bool.self, forKey: .removeChromaticAberration) ?? false
+        self.selectedProfileID = try container.decodeIfPresent(String.self, forKey: .selectedProfileID)
+        let rawDist = try container.decodeIfPresent(Double.self, forKey: .distortionAmount) ?? 0.0
+        self.distortionAmount = min(max(rawDist, -100.0), 100.0)
+        let rawVig = try container.decodeIfPresent(Double.self, forKey: .vignetteAmount) ?? 0.0
+        self.vignetteAmount = min(max(rawVig, -100.0), 100.0)
+        let rawDefringe = try container.decodeIfPresent(Double.self, forKey: .defringeStrength) ?? 50.0
+        self.defringeStrength = min(max(rawDefringe, 0.0), 100.0)
+    }
+
+    public var isDefault: Bool {
+        !isProfileCorrectionEnabled &&
+        !removeChromaticAberration &&
+        abs(distortionAmount) <= 0.001 &&
+        abs(vignetteAmount) <= 0.001
+    }
+
+    public func value(for parameter: PhotoLensParameter) -> Double {
+        switch parameter {
+        case .distortion: return distortionAmount
+        case .vignetting: return vignetteAmount
+        case .defringe: return defringeStrength
+        }
+    }
+
+    public mutating func setValue(_ value: Double, for parameter: PhotoLensParameter) {
+        let range = parameter.range
+        let clamped = min(max(value, range.lowerBound), range.upperBound)
+        switch parameter {
+        case .distortion: distortionAmount = clamped
+        case .vignetting: vignetteAmount = clamped
+        case .defringe: defringeStrength = clamped
+        }
+    }
+
+    public mutating func reset() {
+        self = .default
+    }
+}
+
 /// Non-destructive basic grading + crop + rotation + AI mask layers for a photo asset.
 public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
     public var exposure: Double
@@ -579,6 +769,7 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
     public var isMonochrome: Bool
     public var activePresetID: String?
     public var presetIntensity: Double
+    public var lensCorrection: PhotoLensCorrectionSettings
 
     public static let `default` = PhotoGradeSettings()
 
@@ -607,7 +798,8 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         grain: Double = 0.0,
         isMonochrome: Bool = false,
         activePresetID: String? = nil,
-        presetIntensity: Double = 1.0
+        presetIntensity: Double = 1.0,
+        lensCorrection: PhotoLensCorrectionSettings = .default
     ) {
         self.exposure = exposure
         self.contrast = contrast
@@ -634,6 +826,7 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         self.isMonochrome = isMonochrome
         self.activePresetID = activePresetID
         self.presetIntensity = min(max(presetIntensity, 0.0), 1.0)
+        self.lensCorrection = lensCorrection
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -662,6 +855,7 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         case isMonochrome
         case activePresetID
         case presetIntensity
+        case lensCorrection
     }
 
     public init(from decoder: Decoder) throws {
@@ -695,6 +889,7 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         self.activePresetID = try container.decodeIfPresent(String.self, forKey: .activePresetID)
         let rawIntensity = try container.decodeIfPresent(Double.self, forKey: .presetIntensity) ?? 1.0
         self.presetIntensity = min(max(rawIntensity, 0.0), 1.0)
+        self.lensCorrection = try container.decodeIfPresent(PhotoLensCorrectionSettings.self, forKey: .lensCorrection) ?? .default
     }
 
     public var hasBasicAdjustments: Bool {
@@ -737,6 +932,10 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         bloom > 0.001 || grain > 0.001 || isMonochrome
     }
 
+    public var hasLensCorrectionAdjustments: Bool {
+        !lensCorrection.isDefault
+    }
+
     public var isDefault: Bool {
         !hasBasicAdjustments &&
         !hasCropOrRotation &&
@@ -744,7 +943,8 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         toneCurve.isDefault &&
         colorMixer.isDefault &&
         pointColor.isDefault &&
-        !hasAtmosphereAdjustments
+        !hasAtmosphereAdjustments &&
+        !hasLensCorrectionAdjustments
     }
 
     public var isEdited: Bool {
@@ -839,10 +1039,15 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         presetIntensity = 1.0
     }
 
+    public mutating func resetLensCorrection() {
+        lensCorrection.reset()
+    }
+
     public mutating func resetAll() {
         resetColorAndAtmosphere()
         resetCrop()
         resetMasks()
+        resetLensCorrection()
     }
 }
 

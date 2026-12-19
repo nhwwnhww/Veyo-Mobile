@@ -45,6 +45,7 @@ public struct ProjectMediaEntry: Identifiable, Codable, Equatable, Sendable {
     public var rating: Int
     public var grade: MobileGradeConfiguration
     public var photoGrade: PhotoGradeSettings?
+    public var editedAt: Date?
     public var lastPlayheadSeconds: Double
     public var cachedDurationSeconds: Double?
     public var cachedSpecBadge: String?
@@ -58,6 +59,7 @@ public struct ProjectMediaEntry: Identifiable, Codable, Equatable, Sendable {
         rating: Int = 0,
         grade: MobileGradeConfiguration = .default,
         photoGrade: PhotoGradeSettings? = nil,
+        editedAt: Date? = nil,
         lastPlayheadSeconds: Double = 0,
         cachedDurationSeconds: Double? = nil,
         cachedSpecBadge: String? = nil
@@ -70,6 +72,7 @@ public struct ProjectMediaEntry: Identifiable, Codable, Equatable, Sendable {
         self.rating = min(max(rating, 0), 5)
         self.grade = grade
         self.photoGrade = photoGrade
+        self.editedAt = editedAt
         self.lastPlayheadSeconds = max(0, lastPlayheadSeconds)
         self.cachedDurationSeconds = cachedDurationSeconds
         self.cachedSpecBadge = cachedSpecBadge
@@ -84,6 +87,7 @@ public struct ProjectMediaEntry: Identifiable, Codable, Equatable, Sendable {
         case rating
         case grade
         case photoGrade
+        case editedAt
         case lastPlayheadSeconds
         case cachedDurationSeconds
         case cachedSpecBadge
@@ -100,6 +104,7 @@ public struct ProjectMediaEntry: Identifiable, Codable, Equatable, Sendable {
         self.rating = min(max(rawRating, 0), 5)
         self.grade = try container.decodeIfPresent(MobileGradeConfiguration.self, forKey: .grade) ?? .default
         self.photoGrade = try container.decodeIfPresent(PhotoGradeSettings.self, forKey: .photoGrade)
+        self.editedAt = try container.decodeIfPresent(Date.self, forKey: .editedAt)
         let playhead = try container.decodeIfPresent(Double.self, forKey: .lastPlayheadSeconds) ?? 0
         self.lastPlayheadSeconds = max(0, playhead)
         self.cachedDurationSeconds = try container.decodeIfPresent(Double.self, forKey: .cachedDurationSeconds)

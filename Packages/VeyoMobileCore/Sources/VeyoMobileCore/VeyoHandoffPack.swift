@@ -64,6 +64,7 @@ public struct VeyoHandoffPack: Codable, Equatable, Sendable {
                 fileSizeBytes: fileSizeBytes,
                 rating: entry.rating,
                 isEdited: entry.isEdited,
+                editedAt: entry.editedAt,
                 photoGrade: photoGrade,
                 videoGrade: videoGrade
             )
@@ -114,6 +115,7 @@ public struct VeyoHandoffItem: Codable, Equatable, Sendable {
     public var fileSizeBytes: Int64?
     public var rating: Int
     public var isEdited: Bool
+    public var editedAt: Date?
     public var photoGrade: HandoffPhotoGrade?
     public var videoGrade: HandoffVideoGrade?
 
@@ -124,6 +126,7 @@ public struct VeyoHandoffItem: Codable, Equatable, Sendable {
         fileSizeBytes: Int64?,
         rating: Int,
         isEdited: Bool,
+        editedAt: Date? = nil,
         photoGrade: HandoffPhotoGrade?,
         videoGrade: HandoffVideoGrade?
     ) {
@@ -133,6 +136,7 @@ public struct VeyoHandoffItem: Codable, Equatable, Sendable {
         self.fileSizeBytes = fileSizeBytes
         self.rating = min(max(rating, 0), 5)
         self.isEdited = isEdited
+        self.editedAt = editedAt
         self.photoGrade = photoGrade
         self.videoGrade = videoGrade
     }
@@ -454,40 +458,124 @@ public struct MobileHandoffApplySummary: Equatable, Sendable {
 }
 
 extension VeyoHandoffPack {
-    public static func apply(_ pack: VeyoHandoffPack, to project: inout VeyoProject) -> MobileHandoffApplySummary {
-        var byFilename: [String: VeyoHandoffItem] = [:]
-        for item in pack.items {
-            byFilename[item.filename.lowercased()] = item
+    private static func shouldIncomingWin(
+        incoming: VeyoHandoffItem,
+        incomingExportedAt: Date,
+        localIsEdited: Bool,
+        localEditedAt: Date?
+    ) -> Bool {
+        let incomingHasEdits = incoming.isEdited || incoming.rating > 0
+        if !incomingHasEdits && localIsEdited {
+            if let inDate = incoming.editedAt, let locDate = localEditedAt {
+                return inDate.timeIntervalSince(locDate) > 0.5
+            }
+            return false
         }
+        if !localIsEdited && incomingHasEdits {
+            return true
+        }
+        if let inDate = incoming.editedAt, let locDate = localEditedAt {
+            return inDate.timeIntervalSince(locDate) > 0.5
+        }
+        if incoming.editedAt != nil && localEditedAt == nil {
+            return true
+        }
+        if incoming.editedAt == nil && localEditedAt != nil {
+            return false
+        }
+        return incomingHasEdits && incomingExportedAt > (localEditedAt ?? .distantPast)
+    }
+
+    public static func apply(
+        _ pack: VeyoHandoffPack,
+        to project: inout VeyoProject,
+        newestWins: Bool = true
+    ) -> MobileHandoffApplySummary {
+        let itemsByFilename = Dictionary(grouping: pack.items) { $0.filename.lowercased() }
 
         var updatedPhotos = 0
         var updatedVideos = 0
-        var matchedKeys: Set<String> = []
+        var matchedCount = 0
 
         for idx in project.entries.indices {
             let key = project.entries[idx].source.filename.lowercased()
-            guard let item = byFilename[key] else { continue }
-            matchedKeys.insert(key)
+            guard let candidates = itemsByFilename[key], !candidates.isEmpty else { continue }
 
-            project.entries[idx].rating = max(0, min(5, item.rating))
+            let entrySize: Int64? = {
+                if case let .fileBookmark(_, _, _, _, size, _) = project.entries[idx].source {
+                    return size
+                }
+                return nil
+            }()
+            let item: VeyoHandoffItem = {
+                if let entrySize, entrySize > 0,
+                   let exact = candidates.first(where: { $0.fileSizeBytes == entrySize }) {
+                    return exact
+                }
+                return candidates[0]
+            }()
+
+            matchedCount += 1
+            let localIsEdited = project.entries[idx].isEdited || project.entries[idx].rating > 0
+            if newestWins,
+               !shouldIncomingWin(
+                   incoming: item,
+                   incomingExportedAt: pack.exportedAt,
+                   localIsEdited: localIsEdited,
+                   localEditedAt: project.entries[idx].editedAt
+               ) {
+                continue
+            }
+
+            let syncedTimestamp = item.editedAt ?? pack.exportedAt
+            var changed = false
+            let clampedRating = max(0, min(5, item.rating))
+            if project.entries[idx].rating != clampedRating {
+                project.entries[idx].rating = clampedRating
+                changed = true
+            }
             if project.entries[idx].assetType == .photo, let incoming = item.photoGrade {
                 let base = project.entries[idx].photoGrade ?? PhotoGradeSettings()
-                project.entries[idx].photoGrade = incoming.toPhotoGradeSettings(base: base)
-                updatedPhotos += 1
+                let mapped = incoming.toPhotoGradeSettings(base: base)
+                if mapped != project.entries[idx].photoGrade {
+                    project.entries[idx].photoGrade = mapped
+                    changed = true
+                }
+                if changed {
+                    project.entries[idx].editedAt = syncedTimestamp
+                    updatedPhotos += 1
+                }
             } else if project.entries[idx].assetType == .video, let incoming = item.videoGrade {
-                project.entries[idx].grade.basic.exposure = incoming.exposure
-                project.entries[idx].grade.basic.contrast = incoming.contrast
-                project.entries[idx].grade.basic.highlights = incoming.highlights
-                project.entries[idx].grade.basic.shadows = incoming.shadows
-                project.entries[idx].grade.basic.temperature = incoming.temperature
-                project.entries[idx].grade.basic.tint = incoming.tint
-                project.entries[idx].grade.basic.saturation = incoming.saturation
-                updatedVideos += 1
+                var newBasic = project.entries[idx].grade.basic
+                newBasic.exposure = incoming.exposure
+                newBasic.contrast = incoming.contrast
+                newBasic.highlights = incoming.highlights
+                newBasic.shadows = incoming.shadows
+                newBasic.temperature = incoming.temperature
+                newBasic.tint = incoming.tint
+                newBasic.saturation = incoming.saturation
+                if newBasic != project.entries[idx].grade.basic {
+                    project.entries[idx].grade.basic = newBasic
+                    changed = true
+                }
+                if changed {
+                    project.entries[idx].editedAt = syncedTimestamp
+                    updatedVideos += 1
+                }
+            } else if changed {
+                project.entries[idx].editedAt = syncedTimestamp
+                if project.entries[idx].assetType == .photo {
+                    updatedPhotos += 1
+                } else {
+                    updatedVideos += 1
+                }
             }
         }
 
-        project.updatedAt = Date()
-        let unmatched = max(0, pack.items.count - matchedKeys.count)
+        if updatedPhotos > 0 || updatedVideos > 0 {
+            project.updatedAt = Date()
+        }
+        let unmatched = max(0, pack.items.count - matchedCount)
         return MobileHandoffApplySummary(
             updatedPhotos: updatedPhotos,
             updatedVideos: updatedVideos,

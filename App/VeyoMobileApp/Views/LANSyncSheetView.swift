@@ -197,35 +197,60 @@ struct LANSyncSheetView: View {
 
             Divider()
 
-            Text("推送手机项目到 \(peer.name)")
+            Text("项目一键同步 / 推送到 \(peer.name)")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(VeyoTheme.textSecondary)
 
             if projects.isEmpty {
-                Text("暂无可推送的项目")
+                Text("暂无可同步的项目")
                     .font(.caption)
                     .foregroundStyle(VeyoTheme.textSecondary)
             } else {
                 ForEach(projects) { project in
-                    HStack {
+                    let isMatchedOnMac = peer.projects.contains {
+                        $0.id == project.id || $0.name.caseInsensitiveCompare(project.name) == .orderedSame
+                    }
+                    HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(project.name)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(VeyoTheme.textPrimary)
+                            HStack(spacing: 6) {
+                                Text(project.name)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(VeyoTheme.textPrimary)
+                                if isMatchedOnMac {
+                                    Text("Mac 已打开")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.green)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.green.opacity(0.16), in: Capsule())
+                                }
+                            }
                             Text("\(project.entries.count) 项素材")
                                 .font(.caption2)
                                 .foregroundStyle(VeyoTheme.textSecondary)
                         }
                         Spacer()
-                        Button {
-                            Task { await lanSync.pushProject(project, to: peer) }
-                        } label: {
-                            Label("推送", systemImage: "paperplane.fill")
-                                .font(.caption.weight(.semibold))
+                        if isMatchedOnMac {
+                            Button {
+                                Task { await lanSync.bidirectionalSyncProject(project, with: peer) }
+                            } label: {
+                                Label("一键双向同步", systemImage: "arrow.triangle.2.circlepath")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.green)
+                            .disabled(lanSync.isSyncing)
+                        } else {
+                            Button {
+                                Task { await lanSync.pushProject(project, to: peer) }
+                            } label: {
+                                Label("发送到 Mac", systemImage: "paperplane.fill")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(VeyoTheme.accent)
+                            .disabled(lanSync.isSyncing)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(VeyoTheme.accent)
-                        .disabled(lanSync.isSyncing)
                     }
                     .padding(10)
                     .background(VeyoTheme.canvas.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))

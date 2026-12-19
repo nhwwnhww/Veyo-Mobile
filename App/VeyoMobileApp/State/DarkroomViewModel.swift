@@ -747,6 +747,7 @@ public final class DarkroomViewModel {
 
     private func buildUpdatedProjectSnapshot() -> VeyoProject? {
         guard var project = activeProject else { return nil }
+        let previousByID = Dictionary(uniqueKeysWithValues: project.entries.map { ($0.id, $0) })
 
         var entries: [ProjectMediaEntry] = []
         entries.reserveCapacity(mediaItems.count)
@@ -779,6 +780,20 @@ public final class DarkroomViewModel {
                 ? (photoSpecByClipID[item.id] ?? item.photoFormatBadge)
                 : item.metadata?.compactBadgeText
 
+            let prev = previousByID[item.id]
+            let didEditChange: Bool = {
+                guard let prev else {
+                    return item.rating > 0 || (item.assetType == .photo ? (entryPhotoGrade?.isEdited ?? false) : entryGrade.isEdited)
+                }
+                if prev.rating != item.rating { return true }
+                if item.assetType == .photo {
+                    return prev.photoGrade != entryPhotoGrade
+                } else {
+                    return prev.grade != entryGrade
+                }
+            }()
+            let entryEditedAt: Date? = didEditChange ? Date() : prev?.editedAt
+
             entries.append(ProjectMediaEntry(
                 id: item.id,
                 assetType: item.assetType,
@@ -788,6 +803,7 @@ public final class DarkroomViewModel {
                 rating: item.rating,
                 grade: entryGrade,
                 photoGrade: entryPhotoGrade,
+                editedAt: entryEditedAt,
                 lastPlayheadSeconds: resumeSec,
                 cachedDurationSeconds: item.metadata?.durationSeconds,
                 cachedSpecBadge: cachedBadge

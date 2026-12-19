@@ -337,6 +337,87 @@ final class MobileLANSyncManager: ObservableObject {
         }
     }
 
+    func bidirectionalSyncProject(_ project: VeyoProject, with peer: MobileLANSyncPeer) async {
+        isSyncing = true
+        errorMessage = nil
+        statusMessage = "1/2 正在从 \(peer.name) 拉取最新改动…"
+        defer { isSyncing = false }
+
+        var latestProject = ProjectStore.loadProjects().first(where: { $0.id == project.id }) ?? project
+        var phoneUpdatedCount = 0
+
+        do {
+            let params1 = NWParameters.tcp
+            params1.includePeerToPeer = true
+            let pullConn = NWConnection(to: peer.endpoint, using: params1)
+            pullConn.start(queue: networkQueue)
+            defer { pullConn.cancel() }
+
+            try await Self.waitUntilReady(pullConn)
+            let req = LANSyncFrameHeader(
+                kind: .requestProjectPack,
+                deviceID: deviceID,
+                deviceName: deviceName,
+                platform: .iOS,
+                projectID: latestProject.id,
+                projectName: latestProject.name
+            )
+            try await LANSyncFramer.send(header: req, over: pullConn)
+            let (reply, _) = try await LANSyncFramer.receiveFrame(from: pullConn)
+
+            if reply.kind == .projectPack, let macPack = reply.handoffPack {
+                let localNames = Set(latestProject.entries.map { $0.source.filename.lowercased() })
+                let hasOverlap = macPack.items.contains { localNames.contains($0.filename.lowercased()) }
+                if macPack.projectID == latestProject.id
+                    || macPack.projectName.caseInsensitiveCompare(latestProject.name) == .orderedSame
+                    || hasOverlap {
+                    let summary = VeyoHandoffPack.apply(macPack, to: &latestProject, newestWins: true)
+                    phoneUpdatedCount = summary.totalUpdated
+                    if phoneUpdatedCount > 0 {
+                        ProjectStore.saveProject(latestProject)
+                        onProjectsDidUpdate?()
+                    }
+                }
+            }
+        } catch {
+            // If Mac has no project open yet, continue to push so Mac can clone it
+        }
+
+        statusMessage = "2/2 正在将合并后的最新状态推送到 \(peer.name)…"
+        let mergedPack = VeyoHandoffPack.build(from: latestProject)
+        let params2 = NWParameters.tcp
+        params2.includePeerToPeer = true
+        let pushConn = NWConnection(to: peer.endpoint, using: params2)
+        pushConn.start(queue: networkQueue)
+        defer { pushConn.cancel() }
+
+        do {
+            try await Self.waitUntilReady(pushConn)
+            let frame = LANSyncFrameHeader(
+                kind: .projectPack,
+                deviceID: deviceID,
+                deviceName: deviceName,
+                platform: .iOS,
+                projectID: latestProject.id,
+                projectName: latestProject.name,
+                handoffPack: mergedPack
+            )
+            try await LANSyncFramer.send(header: frame, over: pushConn)
+            let (reply, _) = try await LANSyncFramer.receiveFrame(from: pushConn)
+            if reply.kind == .ack {
+                if phoneUpdatedCount > 0 {
+                    statusMessage = "双向同步完成：手机更新 \(phoneUpdatedCount) 项，已同步到 \(peer.name)"
+                } else {
+                    statusMessage = "双向同步完成：已同步到 \(peer.name)"
+                }
+            } else {
+                errorMessage = reply.message ?? "同步未完成"
+            }
+        } catch {
+            errorMessage = "双向同步失败：\(error.localizedDescription)"
+        }
+    }
+
     func pullCurrentProjectFromMac(_ peer: MobileLANSyncPeer) async {
         isSyncing = true
         errorMessage = nil
@@ -634,14 +715,14 @@ final class MobileLANSyncManager: ObservableObject {
             return "手机端暂无匹配的项目可接收「\(pack.projectName)」"
         }
 
-        let summary = VeyoHandoffPack.apply(pack, to: &projects[idx])
+        let summary = VeyoHandoffPack.apply(pack, to: &projects[idx], newestWins: true)
         if summary.totalUpdated > 0 {
             ProjectStore.saveProject(projects[idx])
             onProjectsDidUpdate?()
             statusMessage = "已同步 Mac「\(pack.projectName)」：更新 \(summary.updatedPhotos) 照片、\(summary.updatedVideos) 视频"
-            return "手机端已同步：更新 \(summary.updatedPhotos) 张照片、\(summary.updatedVideos) 段视频"
+            return "手机更新 \(summary.updatedPhotos) 张照片、\(summary.updatedVideos) 段视频"
         } else {
-            return "未在手机项目「\(projects[idx].name)」中找到匹配的文件名"
+            return "手机端已是最新"
         }
     }
 

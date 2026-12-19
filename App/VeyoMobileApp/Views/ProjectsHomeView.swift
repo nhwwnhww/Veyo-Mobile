@@ -23,6 +23,7 @@ struct ProjectsHomeView: View {
     @State private var isShowingCreateSheet = false
     @State private var renamingProject: VeyoProject?
     @State private var deletingProject: VeyoProject?
+    @State private var handoffProject: VeyoProject?
     @Namespace private var filterPillNamespace
 
     private static let dateFormatter: RelativeDateTimeFormatter = {
@@ -89,6 +90,11 @@ struct ProjectsHomeView: View {
             }
             .presentationDetents([.height(230)])
             .presentationDragIndicator(.visible)
+        }
+        .sheet(item: $handoffProject) { project in
+            ProjectHandoffExportSheet(project: project)
+                .presentationDetents([.height(430)])
+                .presentationDragIndicator(.visible)
         }
         .alert("删除项目索引？", isPresented: Binding(
             get: { deletingProject != nil },
@@ -286,6 +292,14 @@ struct ProjectsHomeView: View {
             .buttonStyle(.plain)
 
             Menu {
+                Button {
+                    handoffProject = project
+                } label: {
+                    Label("导到电脑（AirDrop）", systemImage: "laptopcomputer")
+                }
+
+                Divider()
+
                 let targetMode: ProjectWorkflowMode = mode == .photo ? .video : .photo
                 Button {
                     viewModel.setProjectWorkflowMode(id: project.id, mode: targetMode)
@@ -497,5 +511,157 @@ private struct ProjectNameSheet: View {
         guard let valid = validatedName else { return }
         onConfirm(valid)
         dismiss()
+    }
+}
+
+private struct ProjectHandoffExportSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let project: VeyoProject
+
+    @State private var exportedURL: URL?
+    @State private var byteCount: Int = 0
+    @State private var errorMessage: String?
+
+    private var photoCount: Int {
+        project.entries.filter { $0.assetType == .photo }.count
+    }
+
+    private var videoCount: Int {
+        project.entries.filter { $0.assetType == .video }.count
+    }
+
+    private var ratedCount: Int {
+        project.entries.filter { $0.rating > 0 }.count
+    }
+
+    private var editedCount: Int {
+        project.entries.filter(\.isEdited).count
+    }
+
+    private var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: Int64(byteCount), countStyle: .file)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(project.name)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                            .lineLimit(1)
+                        Spacer()
+                        Text(".veyopack")
+                            .font(.caption2.monospaced().weight(.semibold))
+                            .foregroundStyle(VeyoTheme.accent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(VeyoTheme.accent.opacity(0.14), in: Capsule())
+                    }
+
+                    HStack(spacing: 12) {
+                        if photoCount > 0 {
+                            Label("\(photoCount) 张照片", systemImage: "photo")
+                        }
+                        if videoCount > 0 {
+                            Label("\(videoCount) 段视频", systemImage: "film")
+                        }
+                        Label("\(ratedCount) 已评分", systemImage: "star.fill")
+                        Label("\(editedCount) 已调色", systemImage: "slider.horizontal.3")
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(VeyoTheme.textSecondary)
+
+                    if byteCount > 0 {
+                        Text("接力包体积：\(formattedSize) · 零拷贝，仅含评分与调色参数，不含原片")
+                            .font(.caption2)
+                            .foregroundStyle(VeyoTheme.textMuted)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(VeyoTheme.border, lineWidth: 1)
+                )
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("AirDrop 接力到 MacBook", systemImage: "paperplane.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+
+                    Text("1. 点击下方按钮，在系统分享面板选择「隔空投送 (AirDrop)」发送到你的 MacBook。")
+                        .font(.caption)
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                    Text("2. MacBook 收到 .veyopack 文件后，直接双击即可唤醒 Veyo 桌面端并一键合并参数。")
+                        .font(.caption)
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                } else if project.entries.isEmpty {
+                    Text("当前项目还没有任何素材，先导入并挑片/调色后再导出。")
+                        .font(.caption)
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                } else if let exportedURL {
+                    ShareLink(
+                        item: exportedURL,
+                        subject: Text(project.name),
+                        message: Text("Veyo 手机接力包（仅含评分与调色参数，不含原片）")
+                    ) {
+                        Label("通过 AirDrop 发送到 Mac", systemImage: "square.and.arrow.up")
+                            .font(.headline)
+                            .foregroundStyle(VeyoTheme.onAccent)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(VeyoTheme.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    HStack {
+                        ProgressView()
+                        Text("正在打包接力文件…")
+                            .font(.caption)
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(20)
+            .background(VeyoTheme.canvas.ignoresSafeArea())
+            .navigationTitle("导到电脑")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .task {
+                prepareHandoffFile()
+            }
+        }
+    }
+
+    private func prepareHandoffFile() {
+        guard !project.entries.isEmpty else { return }
+        do {
+            let result = try VeyoHandoffPack.writeTemporaryFile(for: project)
+            exportedURL = result.url
+            byteCount = result.byteCount
+            errorMessage = nil
+        } catch {
+            errorMessage = "生成接力包失败：\(error.localizedDescription)"
+        }
     }
 }

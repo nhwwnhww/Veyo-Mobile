@@ -1,0 +1,343 @@
+import Foundation
+
+/// Cross-device zero-copy handoff package (`.veyopack`) exported from Veyo Mobile
+/// and imported into Veyo Desktop via AirDrop + Finder double-click.
+/// Contains only file fingerprints, ratings, and non-destructive grading parameters — never original media.
+public struct VeyoHandoffPack: Codable, Equatable, Sendable {
+    public static let currentSchemaVersion: Int = 1
+    public static let fileExtension: String = "veyopack"
+
+    public var schemaVersion: Int
+    public var exportedAt: Date
+    public var sourceApp: String
+    public var projectID: UUID
+    public var projectName: String
+    public var workflowMode: String
+    public var items: [VeyoHandoffItem]
+
+    public init(
+        schemaVersion: Int = VeyoHandoffPack.currentSchemaVersion,
+        exportedAt: Date = Date(),
+        sourceApp: String = "VeyoMobile",
+        projectID: UUID,
+        projectName: String,
+        workflowMode: String,
+        items: [VeyoHandoffItem]
+    ) {
+        self.schemaVersion = schemaVersion
+        self.exportedAt = exportedAt
+        self.sourceApp = sourceApp
+        self.projectID = projectID
+        self.projectName = projectName
+        self.workflowMode = workflowMode
+        self.items = items
+    }
+
+    public static func build(from project: VeyoProject) -> VeyoHandoffPack {
+        let items = project.entries.map { entry -> VeyoHandoffItem in
+            let filename: String
+            let relativePath: String?
+            let fileSizeBytes: Int64?
+
+            switch entry.source {
+            case let .fileBookmark(_, _, name, relPath, sizeBytes, _):
+                filename = name
+                relativePath = relPath
+                fileSizeBytes = sizeBytes
+            case let .photoLibrary(_, name):
+                filename = name
+                relativePath = nil
+                fileSizeBytes = nil
+            }
+
+            let photoGrade: HandoffPhotoGrade? = (entry.assetType == .photo)
+                ? entry.photoGrade.map(HandoffPhotoGrade.from)
+                : nil
+            let videoGrade: HandoffVideoGrade? = (entry.assetType == .video)
+                ? HandoffVideoGrade.from(entry.grade)
+                : nil
+
+            return VeyoHandoffItem(
+                assetType: entry.assetType.rawValue,
+                filename: filename,
+                relativePath: relativePath,
+                fileSizeBytes: fileSizeBytes,
+                rating: entry.rating,
+                isEdited: entry.isEdited,
+                photoGrade: photoGrade,
+                videoGrade: videoGrade
+            )
+        }
+
+        return VeyoHandoffPack(
+            projectID: project.id,
+            projectName: project.name,
+            workflowMode: project.workflowMode.rawValue,
+            items: items
+        )
+    }
+
+    public func encodeJSON() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return try encoder.encode(self)
+    }
+
+    public static func suggestedFilename(for projectName: String) -> String {
+        let forbidden = CharacterSet(charactersIn: "/:\\?%*|\"<>")
+        let cleaned = projectName
+            .components(separatedBy: forbidden)
+            .joined(separator: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = cleaned.isEmpty ? "VeyoProject" : cleaned
+        return "\(base).\(fileExtension)"
+    }
+
+    /// Writes the serialized `.veyopack` file into a temporary directory ready for AirDrop / Share Sheet.
+    public static func writeTemporaryFile(for project: VeyoProject) throws -> (url: URL, pack: VeyoHandoffPack, byteCount: Int) {
+        let pack = build(from: project)
+        let data = try pack.encodeJSON()
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VeyoHandoff", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fileURL = dir.appendingPathComponent(suggestedFilename(for: project.name))
+        try data.write(to: fileURL, options: [.atomic])
+        return (fileURL, pack, data.count)
+    }
+}
+
+public struct VeyoHandoffItem: Codable, Equatable, Sendable {
+    public var assetType: String
+    public var filename: String
+    public var relativePath: String?
+    public var fileSizeBytes: Int64?
+    public var rating: Int
+    public var isEdited: Bool
+    public var photoGrade: HandoffPhotoGrade?
+    public var videoGrade: HandoffVideoGrade?
+
+    public init(
+        assetType: String,
+        filename: String,
+        relativePath: String?,
+        fileSizeBytes: Int64?,
+        rating: Int,
+        isEdited: Bool,
+        photoGrade: HandoffPhotoGrade?,
+        videoGrade: HandoffVideoGrade?
+    ) {
+        self.assetType = assetType
+        self.filename = filename
+        self.relativePath = relativePath
+        self.fileSizeBytes = fileSizeBytes
+        self.rating = min(max(rating, 0), 5)
+        self.isEdited = isEdited
+        self.photoGrade = photoGrade
+        self.videoGrade = videoGrade
+    }
+}
+
+public struct HandoffCurvePoint: Codable, Equatable, Sendable {
+    public var x: Double
+    public var y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = x
+        self.y = y
+    }
+}
+
+public struct HandoffToneCurve: Codable, Equatable, Sendable {
+    public var isEnabled: Bool
+    public var refineSaturation: Double
+    public var rgb: [HandoffCurvePoint]
+    public var red: [HandoffCurvePoint]
+    public var green: [HandoffCurvePoint]
+    public var blue: [HandoffCurvePoint]
+
+    public static func from(_ curve: ToneCurveSettings) -> HandoffToneCurve {
+        HandoffToneCurve(
+            isEnabled: curve.isEnabled,
+            refineSaturation: curve.refineSaturation,
+            rgb: curve.rgb.map { HandoffCurvePoint(x: $0.x, y: $0.y) },
+            red: curve.red.map { HandoffCurvePoint(x: $0.x, y: $0.y) },
+            green: curve.green.map { HandoffCurvePoint(x: $0.x, y: $0.y) },
+            blue: curve.blue.map { HandoffCurvePoint(x: $0.x, y: $0.y) }
+        )
+    }
+}
+
+public struct HandoffHSLBand: Codable, Equatable, Sendable {
+    public var hue: Double
+    public var saturation: Double
+    public var luminance: Double
+
+    public static func from(_ adj: HSLBandAdjustment) -> HandoffHSLBand {
+        HandoffHSLBand(hue: adj.hue, saturation: adj.saturation, luminance: adj.luminance)
+    }
+}
+
+public struct HandoffColorMixer: Codable, Equatable, Sendable {
+    public var isEnabled: Bool
+    public var red: HandoffHSLBand
+    public var orange: HandoffHSLBand
+    public var yellow: HandoffHSLBand
+    public var green: HandoffHSLBand
+    public var aqua: HandoffHSLBand
+    public var blue: HandoffHSLBand
+    public var purple: HandoffHSLBand
+    public var magenta: HandoffHSLBand
+
+    public static func from(_ mixer: PhotoColorMixerSettings) -> HandoffColorMixer {
+        HandoffColorMixer(
+            isEnabled: mixer.isEnabled,
+            red: .from(mixer.red),
+            orange: .from(mixer.orange),
+            yellow: .from(mixer.yellow),
+            green: .from(mixer.green),
+            aqua: .from(mixer.aqua),
+            blue: .from(mixer.blue),
+            purple: .from(mixer.purple),
+            magenta: .from(mixer.magenta)
+        )
+    }
+}
+
+public struct HandoffPointColorSwatch: Codable, Equatable, Sendable {
+    public var sourceR: Double
+    public var sourceG: Double
+    public var sourceB: Double
+    public var sourceHue: Double
+    public var sourceSaturation: Double
+    public var sourceLuminance: Double
+    public var hueShift: Double
+    public var saturationShift: Double
+    public var luminanceShift: Double
+    public var range: Double
+
+    public static func from(_ swatch: PhotoPointColorSwatch) -> HandoffPointColorSwatch {
+        let rgb = swatch.sampledColorHSL.toRGB()
+        return HandoffPointColorSwatch(
+            sourceR: rgb.r,
+            sourceG: rgb.g,
+            sourceB: rgb.b,
+            sourceHue: swatch.sampledColorHSL.h,
+            sourceSaturation: swatch.sampledColorHSL.s,
+            sourceLuminance: swatch.sampledColorHSL.l,
+            hueShift: swatch.hueShift,
+            saturationShift: swatch.saturationShift,
+            luminanceShift: swatch.luminanceShift,
+            range: swatch.range
+        )
+    }
+}
+
+public struct HandoffPointColor: Codable, Equatable, Sendable {
+    public var isEnabled: Bool
+    public var swatches: [HandoffPointColorSwatch]
+
+    public static func from(_ pc: PhotoPointColorSettings) -> HandoffPointColor {
+        HandoffPointColor(
+            isEnabled: pc.isEnabled,
+            swatches: pc.swatches.map(HandoffPointColorSwatch.from)
+        )
+    }
+}
+
+public struct HandoffPhotoGrade: Codable, Equatable, Sendable {
+    public var exposure: Double
+    public var contrast: Double
+    public var highlights: Double
+    public var shadows: Double
+    public var whites: Double
+    public var blacks: Double
+    public var temperature: Double
+    public var tint: Double
+    public var texture: Double
+    public var clarity: Double
+    public var dehaze: Double
+    public var vibrance: Double
+    public var saturation: Double
+    public var bloom: Double
+    public var grain: Double
+    public var isMonochrome: Bool
+    public var cropX: Double
+    public var cropY: Double
+    public var cropWidth: Double
+    public var cropHeight: Double
+    public var cropAspect: String
+    public var rotationQuarterTurns: Int
+    public var toneCurve: HandoffToneCurve?
+    public var colorMixer: HandoffColorMixer?
+    public var pointColor: HandoffPointColor?
+    public var maskCount: Int
+
+    public static func from(_ settings: PhotoGradeSettings) -> HandoffPhotoGrade {
+        let activeMaskCount = settings.masks.filter { $0.isEnabled && !$0.adjustments.isDefault }.count
+        return HandoffPhotoGrade(
+            exposure: settings.exposure,
+            contrast: settings.contrast,
+            highlights: settings.highlights,
+            shadows: settings.shadows,
+            whites: settings.whites,
+            blacks: settings.blacks,
+            temperature: settings.temperature,
+            tint: settings.tint,
+            texture: settings.texture,
+            clarity: settings.clarity,
+            dehaze: settings.dehaze,
+            vibrance: settings.vibrance,
+            saturation: settings.saturation,
+            bloom: settings.bloom,
+            grain: settings.grain,
+            isMonochrome: settings.isMonochrome,
+            cropX: settings.crop.x,
+            cropY: settings.crop.y,
+            cropWidth: settings.crop.width,
+            cropHeight: settings.crop.height,
+            cropAspect: settings.cropAspect.rawValue,
+            rotationQuarterTurns: settings.rotationQuarterTurns,
+            toneCurve: settings.toneCurve.isDefault ? nil : .from(settings.toneCurve),
+            colorMixer: settings.colorMixer.isDefault ? nil : .from(settings.colorMixer),
+            pointColor: settings.pointColor.isDefault ? nil : .from(settings.pointColor),
+            maskCount: activeMaskCount
+        )
+    }
+}
+
+public struct HandoffVideoGrade: Codable, Equatable, Sendable {
+    public var inputProfile: String
+    public var toneMapping: String
+    public var exposure: Double
+    public var contrast: Double
+    public var highlights: Double
+    public var shadows: Double
+    public var temperature: Double
+    public var tint: Double
+    public var saturation: Double
+    public var toneCurve: HandoffToneCurve?
+    public var colorMixer: HandoffColorMixer?
+    public var trimStartSeconds: Double
+    public var trimEndSeconds: Double?
+    public var lookPresetID: String?
+
+    public static func from(_ grade: MobileGradeConfiguration) -> HandoffVideoGrade {
+        HandoffVideoGrade(
+            inputProfile: grade.inputProfile.rawValue,
+            toneMapping: grade.toneMapping.rawValue,
+            exposure: grade.basic.exposure,
+            contrast: grade.basic.contrast,
+            highlights: grade.basic.highlights,
+            shadows: grade.basic.shadows,
+            temperature: grade.basic.temperature,
+            tint: grade.basic.tint,
+            saturation: grade.basic.saturation,
+            toneCurve: grade.toneCurve.isDefault ? nil : .from(grade.toneCurve),
+            colorMixer: grade.colorMixer.isDefault ? nil : .from(grade.colorMixer),
+            trimStartSeconds: grade.trimRange.startSeconds,
+            trimEndSeconds: grade.trimRange.endSeconds,
+            lookPresetID: grade.hasActiveLook ? grade.lookPresetID : nil
+        )
+    }
+}

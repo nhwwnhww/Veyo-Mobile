@@ -50,6 +50,11 @@ private struct SendableMaskSetBox: @unchecked Sendable {
     let overlay: CIImage?
 }
 
+private struct SendablePhotoRenderResult: @unchecked Sendable {
+    let image: CGImage?
+    let histogram: PhotoRGBHistogram?
+}
+
 private struct PhotoRenderRequest: @unchecked Sendable {
     let generation: Int
     let clipID: UUID?
@@ -61,6 +66,7 @@ private struct PhotoRenderRequest: @unchecked Sendable {
     let overlayMaskLayerID: UUID?
     let visualizeRangeSwatchID: UUID?
     let refineSmartBrushEdges: Bool
+    let computeHistogram: Bool
 }
 
 public enum BatchExportDestination: Sendable, Equatable {
@@ -134,6 +140,8 @@ public final class DarkroomViewModel {
     public var isSamplingPointColor: Bool = false
     public var isVisualizingPointColorRange: Bool = false
     public var activePhotoHistogram: [Float] = []
+    public var isPhotoHistogramVisible: Bool = UserDefaults.standard.bool(forKey: "veyo.photo.histogramVisible")
+    public var activePhotoRGBHistogram: PhotoRGBHistogram = .empty
     public var isCroppingPhoto: Bool = false
     public var isEditingPhotoMasks: Bool = false
     public var selectedMaskSubTab: PhotoGradeSubTab = .basic
@@ -765,6 +773,7 @@ public final class DarkroomViewModel {
         selectedVideoPointColorID = nil
         renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
         activePhotoHistogram = []
+        activePhotoRGBHistogram = .empty
         pendingPhotoRenderRequest = nil
         maskOverlayHideTask?.cancel()
         maskOverlayHideTask = nil
@@ -1282,6 +1291,7 @@ public final class DarkroomViewModel {
         selectedVideoPointColorID = nil
         renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
         activePhotoHistogram = []
+        activePhotoRGBHistogram = .empty
         pendingPhotoRenderRequest = nil
         maskOverlayHideTask?.cancel()
         maskOverlayHideTask = nil
@@ -1556,6 +1566,7 @@ public final class DarkroomViewModel {
         selectedVideoPointColorID = nil
         renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
         activePhotoHistogram = []
+        activePhotoRGBHistogram = .empty
         pendingPhotoRenderRequest = nil
         maskOverlayHideTask?.cancel()
         maskOverlayHideTask = nil
@@ -4302,9 +4313,19 @@ public final class DarkroomViewModel {
             maskImages: activeMaskImages,
             overlayMaskLayerID: overlayLayerID,
             visualizeRangeSwatchID: visualizeID,
-            refineSmartBrushEdges: !isActivelyBrushingStroke
+            refineSmartBrushEdges: !isActivelyBrushingStroke,
+            computeHistogram: isPhotoHistogramVisible
         )
         enqueuePhotoRender(request)
+    }
+
+    public func togglePhotoHistogram() {
+        isPhotoHistogramVisible.toggle()
+        UserDefaults.standard.set(isPhotoHistogramVisible, forKey: "veyo.photo.histogramVisible")
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if isPhotoHistogramVisible, activeAssetType == .photo, activePhotoProxy != nil {
+            refreshPhotoPreview()
+        }
     }
 
     private func enqueuePhotoRender(_ request: PhotoRenderRequest) {
@@ -4318,7 +4339,7 @@ public final class DarkroomViewModel {
         Task { @MainActor [weak self] in
             while let self, let nextRequest = self.pendingPhotoRenderRequest {
                 self.pendingPhotoRenderRequest = nil
-                let box: SendableCGImageBox = await withCheckedContinuation { continuation in
+                let result: SendablePhotoRenderResult = await withCheckedContinuation { continuation in
                     queue.async {
                         let cg = engine.renderPreviewCGImage(
                             proxy: nextRequest.proxy,
@@ -4330,12 +4351,18 @@ public final class DarkroomViewModel {
                             visualizeRangeSwatchID: nextRequest.visualizeRangeSwatchID,
                             refineSmartBrushEdges: nextRequest.refineSmartBrushEdges
                         )
-                        continuation.resume(returning: SendableCGImageBox(image: cg))
+                        let histogram: PhotoRGBHistogram? = (nextRequest.computeHistogram && cg != nil)
+                            ? engine.computeRGBHistogram(from: cg!, bins: 64)
+                            : nil
+                        continuation.resume(returning: SendablePhotoRenderResult(image: cg, histogram: histogram))
                     }
                 }
-                if let clipID = nextRequest.clipID, self.selectedClipID == clipID, let cg = box.image {
+                if let clipID = nextRequest.clipID, self.selectedClipID == clipID, let cg = result.image {
                     let rendered = UIImage(cgImage: cg)
                     self.activePhotoPreviewImage = rendered
+                    if let histogram = result.histogram {
+                        self.activePhotoRGBHistogram = histogram
+                    }
                     if !nextRequest.showOriginal &&
                         nextRequest.applyCrop &&
                         nextRequest.overlayMaskLayerID == nil &&

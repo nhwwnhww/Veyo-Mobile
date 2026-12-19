@@ -101,6 +101,45 @@ public enum MonotoneCubicSpline {
     }
 }
 
+/// Multi-channel RGB + Luminance histogram for live Photo Develop overlay.
+public struct PhotoRGBHistogram: Sendable, Equatable {
+    public let red: [Float]
+    public let green: [Float]
+    public let blue: [Float]
+    public let luma: [Float]
+    public let hasShadowClipping: Bool
+    public let hasHighlightClipping: Bool
+
+    public static let empty = PhotoRGBHistogram(
+        red: [],
+        green: [],
+        blue: [],
+        luma: [],
+        hasShadowClipping: false,
+        hasHighlightClipping: false
+    )
+
+    public var isEmpty: Bool {
+        red.isEmpty || green.isEmpty || blue.isEmpty || luma.isEmpty
+    }
+
+    public init(
+        red: [Float],
+        green: [Float],
+        blue: [Float],
+        luma: [Float],
+        hasShadowClipping: Bool,
+        hasHighlightClipping: Bool
+    ) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+        self.luma = luma
+        self.hasShadowClipping = hasShadowClipping
+        self.hasHighlightClipping = hasHighlightClipping
+    }
+}
+
 /// GPU Display P3 Color Cube processor for Tone Curve, 8-color HSL Mixer, Point Color & Visualize Range.
 /// Uses a fast 17³ cube during interactive 60fps preview and 33³ for full-resolution export.
 final class PhotoColorLUTProcessor: @unchecked Sendable {
@@ -195,6 +234,97 @@ final class PhotoColorLUTProcessor: @unchecked Sendable {
             if lum > peak { peak = lum }
         }
         return values.map { min(max($0 / peak, 0), 1) }
+    }
+
+    func computeRGBHistogram(
+        from ciImage: CIImage,
+        ciContext: CIContext,
+        bins: Int = 64
+    ) -> PhotoRGBHistogram {
+        guard bins >= 8, !ciImage.extent.isEmpty else { return .empty }
+        let histFilter = CIFilter.areaHistogram()
+        histFilter.inputImage = ciImage
+        histFilter.extent = ciImage.extent
+        histFilter.scale = 1.0
+        histFilter.count = bins
+        guard let output = histFilter.outputImage else { return .empty }
+
+        var rgba = [Float](repeating: 0, count: bins * 4)
+        ciContext.render(
+            output,
+            toBitmap: &rgba,
+            rowBytes: bins * 4 * MemoryLayout<Float>.size,
+            bounds: CGRect(x: 0, y: 0, width: bins, height: 1),
+            format: .RGBAf,
+            colorSpace: nil
+        )
+
+        var rRaw = [Float](repeating: 0, count: bins)
+        var gRaw = [Float](repeating: 0, count: bins)
+        var bRaw = [Float](repeating: 0, count: bins)
+        var lRaw = [Float](repeating: 0, count: bins)
+
+        var rSum: Float = 0
+        var gSum: Float = 0
+        var bSum: Float = 0
+
+        for i in 0..<bins {
+            let base = i * 4
+            let r = max(0, rgba[base])
+            let g = max(0, rgba[base + 1])
+            let b = max(0, rgba[base + 2])
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            rRaw[i] = r
+            gRaw[i] = g
+            bRaw[i] = b
+            lRaw[i] = lum
+            rSum += r
+            gSum += g
+            bSum += b
+        }
+
+        let clipThreshold: Float = 0.025
+        let safeRSum = max(rSum, 1e-6)
+        let safeGSum = max(gSum, 1e-6)
+        let safeBSum = max(bSum, 1e-6)
+
+        let shadowClip = (rRaw[0] / safeRSum > clipThreshold)
+            || (gRaw[0] / safeGSum > clipThreshold)
+            || (bRaw[0] / safeBSum > clipThreshold)
+        let last = bins - 1
+        let highlightClip = (rRaw[last] / safeRSum > clipThreshold)
+            || (gRaw[last] / safeGSum > clipThreshold)
+            || (bRaw[last] / safeBSum > clipThreshold)
+
+        // Normalize primarily against interior bins (1..<(bins-1)) so extreme shadow/highlight spikes
+        // do not flatten the midtone waveform.
+        var interiorPeak: Float = 0
+        for i in 1..<last {
+            interiorPeak = max(interiorPeak, rRaw[i], gRaw[i], bRaw[i], lRaw[i])
+        }
+        var overallPeak = interiorPeak
+        overallPeak = max(overallPeak, rRaw[0], gRaw[0], bRaw[0], lRaw[0])
+        overallPeak = max(overallPeak, rRaw[last], gRaw[last], bRaw[last], lRaw[last])
+        let normPeak = max(interiorPeak > 1e-6 ? interiorPeak : overallPeak, 1e-6)
+
+        func normalizeAndSmooth(_ raw: [Float]) -> [Float] {
+            let norm = raw.map { min(max($0 / normPeak, 0), 1) }
+            guard norm.count >= 3 else { return norm }
+            var smoothed = norm
+            for i in 1..<(norm.count - 1) {
+                smoothed[i] = 0.2 * norm[i - 1] + 0.6 * norm[i] + 0.2 * norm[i + 1]
+            }
+            return smoothed
+        }
+
+        return PhotoRGBHistogram(
+            red: normalizeAndSmooth(rRaw),
+            green: normalizeAndSmooth(gRaw),
+            blue: normalizeAndSmooth(bRaw),
+            luma: normalizeAndSmooth(lRaw),
+            hasShadowClipping: shadowClip,
+            hasHighlightClipping: highlightClip
+        )
     }
 
     // MARK: - Cube Generation

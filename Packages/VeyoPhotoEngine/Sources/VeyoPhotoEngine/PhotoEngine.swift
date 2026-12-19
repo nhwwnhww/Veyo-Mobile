@@ -693,6 +693,13 @@ public final class PhotoEngine: @unchecked Sendable {
         }
     }
 
+    public func computeRGBHistogram(from cgImage: CGImage, bins: Int = 64) -> PhotoRGBHistogram {
+        autoreleasepool {
+            let ci = normalizeOrigin(CIImage(cgImage: cgImage))
+            return colorLUTProcessor.computeRGBHistogram(from: ci, ciContext: ciContext, bins: bins)
+        }
+    }
+
     public func computeAutoEnhanceRecipe(for proxy: PhotoProxyPayload) -> PhotoPresetRecipe {
         autoreleasepool {
             autoEnhancer.computeRecipe(

@@ -461,6 +461,29 @@ struct PhotoDevelopView: View {
                             Spacer()
 
                             Button {
+                                viewModel.togglePhotoHistogram()
+                            } label: {
+                                Image(systemName: "chart.bar.xaxis")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(viewModel.isPhotoHistogramVisible ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                                    .frame(width: 32, height: 32)
+                                    .background(
+                                        viewModel.isPhotoHistogramVisible
+                                            ? VeyoTheme.accent
+                                            : VeyoTheme.surface.opacity(0.88),
+                                        in: Circle()
+                                    )
+                                    .overlay(
+                                        Circle().stroke(
+                                            viewModel.isPhotoHistogramVisible ? VeyoTheme.accent : VeyoTheme.border,
+                                            lineWidth: 1
+                                        )
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(viewModel.isPhotoHistogramVisible ? "隐藏直方图" : "显示直方图")
+
+                            Button {
                                 viewModel.toggleBeforeAfter()
                             } label: {
                                 Image(systemName: "rectangle.lefthalf.inset.filled")
@@ -498,6 +521,13 @@ struct PhotoDevelopView: View {
                         }
                     }
                     .padding(10)
+
+                    if viewModel.isPhotoHistogramVisible {
+                        FloatingPhotoHistogramOverlay(
+                            histogram: viewModel.activePhotoRGBHistogram
+                        )
+                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                    }
                 }
             } else if viewModel.isImporting {
                 VStack(spacing: 10) {
@@ -2494,5 +2524,441 @@ struct PhotoCanvasGestureView: UIViewRepresentable {
                 height: min(max(offset.height, -maxY), maxY)
             )
         }
+    }
+}
+
+// MARK: - Floating Draggable & Border-Resizable Live RGB Histogram Overlay
+
+private struct FloatingPhotoHistogramOverlay: View {
+    let histogram: PhotoRGBHistogram
+
+    @AppStorage("veyo.photo.histogramNormX") private var savedNormX: Double = 0.98
+    @AppStorage("veyo.photo.histogramNormY") private var savedNormY: Double = 0.04
+    @AppStorage("veyo.photo.histogramWidth") private var savedWidth: Double = 152.0
+    @AppStorage("veyo.photo.histogramRGBMode") private var showRGBChannels: Bool = true
+
+    @State private var dragStartCenter: CGPoint?
+    @State private var activeCenter: CGPoint?
+    @State private var resizeStartWidth: CGFloat?
+    @State private var resizeStartCenter: CGPoint?
+    @State private var activeWidth: CGFloat?
+    @State private var isDragging: Bool = false
+    @State private var isResizing: Bool = false
+
+    private let aspectRatio: CGFloat = 0.52
+    private let minCardWidth: CGFloat = 108
+    private let maxCardWidthCap: CGFloat = 260
+    private let edgePadding: CGFloat = 10
+    private let coordinateSpaceName = "veyoPhotoHistogramCanvas"
+
+    private enum ResizeHandle {
+        case leftEdge
+        case rightEdge
+        case topEdge
+        case bottomEdge
+        case topLeft
+        case topRight
+        case bottomLeft
+        case bottomRight
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let canvas = geo.size
+            let cardSize = resolvedCardSize(in: canvas)
+            let center = resolvedCenter(for: cardSize, in: canvas)
+
+            ZStack(alignment: .topLeading) {
+                histogramCard(size: cardSize, center: center, canvas: canvas)
+                    .position(x: center.x, y: center.y)
+            }
+            .coordinateSpace(name: coordinateSpaceName)
+        }
+    }
+
+    private func resolvedCardSize(in canvas: CGSize) -> CGSize {
+        let maxWidthByCanvas = max(minCardWidth, min(maxCardWidthCap, canvas.width - edgePadding * 2))
+        let maxWidthByHeight = max(minCardWidth, (canvas.height - edgePadding * 2) / aspectRatio)
+        let upperWidth = min(maxWidthByCanvas, maxWidthByHeight)
+        let rawWidth = activeWidth ?? CGFloat(savedWidth)
+        let clampedWidth = min(max(rawWidth, minCardWidth), upperWidth)
+        return CGSize(width: clampedWidth, height: clampedWidth * aspectRatio)
+    }
+
+    private func resolvedCenter(for cardSize: CGSize, in canvas: CGSize) -> CGPoint {
+        if let activeCenter {
+            return clampCenter(activeCenter, cardSize: cardSize, in: canvas)
+        }
+        let minX = cardSize.width * 0.5 + edgePadding
+        let maxX = max(minX, canvas.width - cardSize.width * 0.5 - edgePadding)
+        let minY = cardSize.height * 0.5 + edgePadding
+        let maxY = max(minY, canvas.height - cardSize.height * 0.5 - edgePadding)
+        let x = minX + CGFloat(min(max(savedNormX, 0), 1)) * (maxX - minX)
+        let y = minY + CGFloat(min(max(savedNormY, 0), 1)) * (maxY - minY)
+        return CGPoint(x: x, y: y)
+    }
+
+    private func clampCenter(_ point: CGPoint, cardSize: CGSize, in canvas: CGSize) -> CGPoint {
+        let minX = cardSize.width * 0.5 + edgePadding
+        let maxX = max(minX, canvas.width - cardSize.width * 0.5 - edgePadding)
+        let minY = cardSize.height * 0.5 + edgePadding
+        let maxY = max(minY, canvas.height - cardSize.height * 0.5 - edgePadding)
+        return CGPoint(
+            x: min(max(point.x, minX), maxX),
+            y: min(max(point.y, minY), maxY)
+        )
+    }
+
+    private func persistNormalizedPosition(_ center: CGPoint, cardSize: CGSize, in canvas: CGSize) {
+        let minX = cardSize.width * 0.5 + edgePadding
+        let maxX = max(minX, canvas.width - cardSize.width * 0.5 - edgePadding)
+        let minY = cardSize.height * 0.5 + edgePadding
+        let maxY = max(minY, canvas.height - cardSize.height * 0.5 - edgePadding)
+        let spanX = maxX - minX
+        let spanY = maxY - minY
+        savedNormX = spanX > 0.5 ? Double(min(max((center.x - minX) / spanX, 0), 1)) : 0.5
+        savedNormY = spanY > 0.5 ? Double(min(max((center.y - minY) / spanY, 0), 1)) : 0.0
+    }
+
+    private func histogramCard(size: CGSize, center: CGPoint, canvas: CGSize) -> some View {
+        let borderHighlight = isResizing || isDragging
+
+        return ZStack {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(.ultraThinMaterial)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(VeyoTheme.canvas.opacity(0.68))
+                )
+
+            // Live RGB / Luma waveform canvas
+            histogramWaveformCanvas
+                .padding(.horizontal, 6)
+                .padding(.top, 16)
+                .padding(.bottom, 6)
+                .allowsHitTesting(false)
+
+            // Top micro-header: mode badge + clipping indicator dots
+            VStack {
+                HStack(spacing: 4) {
+                    Text(showRGBChannels ? "RGB" : "LUMA")
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(VeyoTheme.surface.opacity(0.72), in: Capsule())
+
+                    Spacer()
+
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(histogram.hasShadowClipping ? Color(red: 0.25, green: 0.65, blue: 1.0) : VeyoTheme.textMuted.opacity(0.32))
+                            .frame(width: 5, height: 5)
+                        Circle()
+                            .fill(histogram.hasHighlightClipping ? VeyoTheme.warningAmber : VeyoTheme.textMuted.opacity(0.32))
+                            .frame(width: 5, height: 5)
+                    }
+                }
+                .padding(.horizontal, 7)
+                .padding(.top, 5)
+                Spacer()
+            }
+            .allowsHitTesting(false)
+
+            // Subtle bottom-left & bottom-right corner resize indicators
+            VStack {
+                Spacer()
+                HStack {
+                    CornerResizeBracket(isLeft: true, isActive: isResizing)
+                    Spacer()
+                    CornerResizeBracket(isLeft: false, isActive: isResizing)
+                }
+                .padding(.horizontal, 4)
+                .padding(.bottom, 4)
+            }
+            .allowsHitTesting(false)
+
+            // Card border
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(
+                    borderHighlight ? VeyoTheme.accent : VeyoTheme.border.opacity(0.95),
+                    lineWidth: borderHighlight ? 1.5 : 1
+                )
+                .allowsHitTesting(false)
+
+            // Border & corner resize hit targets
+            borderResizeHandles(size: size, center: center, canvas: canvas)
+        }
+        .frame(width: size.width, height: size.height)
+        .shadow(color: Color.black.opacity(0.42), radius: 8, x: 0, y: 3)
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .onTapGesture {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            withAnimation(.easeInOut(duration: 0.16)) {
+                showRGBChannels.toggle()
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 4, coordinateSpace: .named(coordinateSpaceName))
+                .onChanged { value in
+                    guard !isResizing else { return }
+                    if dragStartCenter == nil {
+                        dragStartCenter = center
+                        isDragging = true
+                    }
+                    guard let start = dragStartCenter else { return }
+                    let proposed = CGPoint(
+                        x: start.x + value.translation.width,
+                        y: start.y + value.translation.height
+                    )
+                    activeCenter = clampCenter(proposed, cardSize: size, in: canvas)
+                }
+                .onEnded { _ in
+                    if let finalCenter = activeCenter {
+                        persistNormalizedPosition(finalCenter, cardSize: size, in: canvas)
+                    }
+                    dragStartCenter = nil
+                    activeCenter = nil
+                    isDragging = false
+                }
+        )
+    }
+
+    private var histogramWaveformCanvas: some View {
+        Canvas { context, size in
+            guard size.width > 4, size.height > 4 else { return }
+
+            // Subtle 25% / 50% / 75% tonal zone guides
+            var grid = Path()
+            for frac in [0.25, 0.5, 0.75] {
+                let x = size.width * frac
+                grid.move(to: CGPoint(x: x, y: 0))
+                grid.addLine(to: CGPoint(x: x, y: size.height))
+            }
+            context.stroke(grid, with: .color(Color.white.opacity(0.09)), lineWidth: 0.6)
+
+            guard !histogram.isEmpty else { return }
+
+            func buildAreaPath(for bins: [Float]) -> (fill: Path, stroke: Path) {
+                let count = bins.count
+                guard count >= 2 else { return (Path(), Path()) }
+                var strokePath = Path()
+                let stepX = size.width / CGFloat(count - 1)
+                for i in 0..<count {
+                    let x = CGFloat(i) * stepX
+                    let y = size.height * (1.0 - CGFloat(min(max(bins[i], 0), 1))) * 0.96 + size.height * 0.04
+                    let pt = CGPoint(x: x, y: min(size.height, y))
+                    if i == 0 {
+                        strokePath.move(to: pt)
+                    } else {
+                        strokePath.addLine(to: pt)
+                    }
+                }
+                var fillPath = strokePath
+                fillPath.addLine(to: CGPoint(x: size.width, y: size.height))
+                fillPath.addLine(to: CGPoint(x: 0, y: size.height))
+                fillPath.closeSubpath()
+                return (fillPath, strokePath)
+            }
+
+            if showRGBChannels {
+                context.drawLayer { layerCtx in
+                    layerCtx.blendMode = .plusLighter
+                    let rPaths = buildAreaPath(for: histogram.red)
+                    let gPaths = buildAreaPath(for: histogram.green)
+                    let bPaths = buildAreaPath(for: histogram.blue)
+
+                    layerCtx.fill(rPaths.fill, with: .color(Color(red: 0.95, green: 0.22, blue: 0.22).opacity(0.55)))
+                    layerCtx.fill(gPaths.fill, with: .color(Color(red: 0.18, green: 0.82, blue: 0.44).opacity(0.55)))
+                    layerCtx.fill(bPaths.fill, with: .color(Color(red: 0.22, green: 0.48, blue: 0.98).opacity(0.58)))
+
+                    layerCtx.stroke(rPaths.stroke, with: .color(Color(red: 1.0, green: 0.36, blue: 0.36).opacity(0.85)), lineWidth: 0.75)
+                    layerCtx.stroke(gPaths.stroke, with: .color(Color(red: 0.30, green: 0.92, blue: 0.56).opacity(0.85)), lineWidth: 0.75)
+                    layerCtx.stroke(bPaths.stroke, with: .color(Color(red: 0.38, green: 0.64, blue: 1.0).opacity(0.88)), lineWidth: 0.75)
+                }
+                let lumaPaths = buildAreaPath(for: histogram.luma)
+                context.stroke(lumaPaths.stroke, with: .color(Color.white.opacity(0.45)), lineWidth: 0.7)
+            } else {
+                let lumaPaths = buildAreaPath(for: histogram.luma)
+                context.fill(lumaPaths.fill, with: .color(Color.white.opacity(0.32)))
+                context.stroke(lumaPaths.stroke, with: .color(Color.white.opacity(0.88)), lineWidth: 1.0)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func borderResizeHandles(size: CGSize, center: CGPoint, canvas: CGSize) -> some View {
+        let edgeThickness: CGFloat = 12
+        let cornerSize: CGFloat = 24
+        let innerW = max(10, size.width - cornerSize * 2)
+        let innerH = max(10, size.height - cornerSize * 2)
+
+        ZStack {
+            // Left & Right edge resize strips
+            Color.clear
+                .frame(width: edgeThickness, height: innerH)
+                .contentShape(Rectangle())
+                .position(x: edgeThickness * 0.5, y: size.height * 0.5)
+                .highPriorityGesture(resizeGesture(for: .leftEdge, size: size, center: center, canvas: canvas))
+
+            Color.clear
+                .frame(width: edgeThickness, height: innerH)
+                .contentShape(Rectangle())
+                .position(x: size.width - edgeThickness * 0.5, y: size.height * 0.5)
+                .highPriorityGesture(resizeGesture(for: .rightEdge, size: size, center: center, canvas: canvas))
+
+            // Top & Bottom edge resize strips
+            Color.clear
+                .frame(width: innerW, height: edgeThickness)
+                .contentShape(Rectangle())
+                .position(x: size.width * 0.5, y: edgeThickness * 0.5)
+                .highPriorityGesture(resizeGesture(for: .topEdge, size: size, center: center, canvas: canvas))
+
+            Color.clear
+                .frame(width: innerW, height: edgeThickness)
+                .contentShape(Rectangle())
+                .position(x: size.width * 0.5, y: size.height - edgeThickness * 0.5)
+                .highPriorityGesture(resizeGesture(for: .bottomEdge, size: size, center: center, canvas: canvas))
+
+            // 4 corner resize zones (generous touch area)
+            Color.clear
+                .frame(width: cornerSize, height: cornerSize)
+                .contentShape(Rectangle())
+                .position(x: cornerSize * 0.5, y: cornerSize * 0.5)
+                .highPriorityGesture(resizeGesture(for: .topLeft, size: size, center: center, canvas: canvas))
+
+            Color.clear
+                .frame(width: cornerSize, height: cornerSize)
+                .contentShape(Rectangle())
+                .position(x: size.width - cornerSize * 0.5, y: cornerSize * 0.5)
+                .highPriorityGesture(resizeGesture(for: .topRight, size: size, center: center, canvas: canvas))
+
+            Color.clear
+                .frame(width: cornerSize, height: cornerSize)
+                .contentShape(Rectangle())
+                .position(x: cornerSize * 0.5, y: size.height - cornerSize * 0.5)
+                .highPriorityGesture(resizeGesture(for: .bottomLeft, size: size, center: center, canvas: canvas))
+
+            Color.clear
+                .frame(width: cornerSize, height: cornerSize)
+                .contentShape(Rectangle())
+                .position(x: size.width - cornerSize * 0.5, y: size.height - cornerSize * 0.5)
+                .highPriorityGesture(resizeGesture(for: .bottomRight, size: size, center: center, canvas: canvas))
+        }
+        .frame(width: size.width, height: size.height)
+    }
+
+    private func resizeGesture(
+        for handle: ResizeHandle,
+        size: CGSize,
+        center: CGPoint,
+        canvas: CGSize
+    ) -> some Gesture {
+        DragGesture(minimumDistance: 1, coordinateSpace: .named(coordinateSpaceName))
+            .onChanged { value in
+                if resizeStartWidth == nil {
+                    resizeStartWidth = size.width
+                    resizeStartCenter = center
+                    isResizing = true
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
+                guard let startW = resizeStartWidth, let startC = resizeStartCenter else { return }
+                let dx = value.translation.width
+                let dy = value.translation.height
+
+                let widthDelta: CGFloat
+                switch handle {
+                case .leftEdge:
+                    widthDelta = -dx
+                case .rightEdge:
+                    widthDelta = dx
+                case .topEdge:
+                    widthDelta = -dy / aspectRatio
+                case .bottomEdge:
+                    widthDelta = dy / aspectRatio
+                case .topLeft:
+                    widthDelta = (-dx + (-dy / aspectRatio)) * 0.5
+                case .topRight:
+                    widthDelta = (dx + (-dy / aspectRatio)) * 0.5
+                case .bottomLeft:
+                    widthDelta = (-dx + (dy / aspectRatio)) * 0.5
+                case .bottomRight:
+                    widthDelta = (dx + (dy / aspectRatio)) * 0.5
+                }
+
+                let maxWidthByCanvas = max(minCardWidth, min(maxCardWidthCap, canvas.width - edgePadding * 2))
+                let maxWidthByHeight = max(minCardWidth, (canvas.height - edgePadding * 2) / aspectRatio)
+                let upperWidth = min(maxWidthByCanvas, maxWidthByHeight)
+                let newWidth = min(max(startW + widthDelta, minCardWidth), upperWidth)
+                let actualDW = newWidth - startW
+                let actualDH = actualDW * aspectRatio
+
+                // Anchor the opposite edge/corner so border resizing feels physically grounded
+                var nextCenter = startC
+                switch handle {
+                case .leftEdge:
+                    nextCenter.x = startC.x - actualDW * 0.5
+                case .rightEdge:
+                    nextCenter.x = startC.x + actualDW * 0.5
+                case .topEdge:
+                    nextCenter.y = startC.y - actualDH * 0.5
+                case .bottomEdge:
+                    nextCenter.y = startC.y + actualDH * 0.5
+                case .topLeft:
+                    nextCenter.x = startC.x - actualDW * 0.5
+                    nextCenter.y = startC.y - actualDH * 0.5
+                case .topRight:
+                    nextCenter.x = startC.x + actualDW * 0.5
+                    nextCenter.y = startC.y - actualDH * 0.5
+                case .bottomLeft:
+                    nextCenter.x = startC.x - actualDW * 0.5
+                    nextCenter.y = startC.y + actualDH * 0.5
+                case .bottomRight:
+                    nextCenter.x = startC.x + actualDW * 0.5
+                    nextCenter.y = startC.y + actualDH * 0.5
+                }
+
+                let newSize = CGSize(width: newWidth, height: newWidth * aspectRatio)
+                activeWidth = newWidth
+                activeCenter = clampCenter(nextCenter, cardSize: newSize, in: canvas)
+            }
+            .onEnded { _ in
+                if let finalW = activeWidth {
+                    savedWidth = Double(finalW)
+                    let finalSize = CGSize(width: finalW, height: finalW * aspectRatio)
+                    if let finalCenter = activeCenter {
+                        persistNormalizedPosition(finalCenter, cardSize: finalSize, in: canvas)
+                    }
+                }
+                resizeStartWidth = nil
+                resizeStartCenter = nil
+                activeWidth = nil
+                activeCenter = nil
+                isResizing = false
+            }
+    }
+}
+
+private struct CornerResizeBracket: View {
+    let isLeft: Bool
+    let isActive: Bool
+
+    var body: some View {
+        Path { path in
+            if isLeft {
+                path.move(to: CGPoint(x: 1, y: 1))
+                path.addLine(to: CGPoint(x: 1, y: 6))
+                path.addLine(to: CGPoint(x: 6, y: 6))
+            } else {
+                path.move(to: CGPoint(x: 6, y: 1))
+                path.addLine(to: CGPoint(x: 6, y: 6))
+                path.addLine(to: CGPoint(x: 1, y: 6))
+            }
+        }
+        .stroke(
+            isActive ? VeyoTheme.accent : VeyoTheme.textSecondary.opacity(0.55),
+            style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round)
+        )
+        .frame(width: 7, height: 7)
     }
 }

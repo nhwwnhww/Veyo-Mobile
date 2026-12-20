@@ -283,7 +283,7 @@ final class PhotoColorLUTProcessor: @unchecked Sendable {
             bSum += b
         }
 
-        let clipThreshold: Float = 0.025
+        let clipThreshold: Float = 0.002
         let safeRSum = max(rSum, 1e-6)
         let safeGSum = max(gSum, 1e-6)
         let safeBSum = max(bSum, 1e-6)

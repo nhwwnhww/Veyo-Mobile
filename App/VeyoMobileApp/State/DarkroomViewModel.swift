@@ -52,6 +52,7 @@ private struct SendableMaskSetBox: @unchecked Sendable {
 
 private struct SendablePhotoRenderResult: @unchecked Sendable {
     let image: CGImage?
+    let cleanImage: CGImage?
     let histogram: PhotoRGBHistogram?
 }
 
@@ -67,6 +68,8 @@ private struct PhotoRenderRequest: @unchecked Sendable {
     let visualizeRangeSwatchID: UUID?
     let refineSmartBrushEdges: Bool
     let computeHistogram: Bool
+    let showShadowClipping: Bool
+    let showHighlightClipping: Bool
 }
 
 public enum BatchExportDestination: Sendable, Equatable {
@@ -143,6 +146,8 @@ public final class DarkroomViewModel {
     public var activePhotoHistogram: [Float] = []
     public var isPhotoHistogramVisible: Bool = UserDefaults.standard.bool(forKey: "veyo.photo.histogramVisible")
     public var activePhotoRGBHistogram: PhotoRGBHistogram = .empty
+    public var showShadowClippingWarning: Bool = false
+    public var showHighlightClippingWarning: Bool = false
     public var isCroppingPhoto: Bool = false
     public var isEditingPhotoMasks: Bool = false
     public var selectedMaskSubTab: PhotoGradeSubTab = .basic
@@ -786,6 +791,8 @@ public final class DarkroomViewModel {
         renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
         activePhotoHistogram = []
         activePhotoRGBHistogram = .empty
+        showShadowClippingWarning = false
+        showHighlightClippingWarning = false
         pendingPhotoRenderRequest = nil
         maskOverlayHideTask?.cancel()
         maskOverlayHideTask = nil
@@ -1324,6 +1331,8 @@ public final class DarkroomViewModel {
         renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
         activePhotoHistogram = []
         activePhotoRGBHistogram = .empty
+        showShadowClippingWarning = false
+        showHighlightClippingWarning = false
         pendingPhotoRenderRequest = nil
         maskOverlayHideTask?.cancel()
         maskOverlayHideTask = nil
@@ -4400,6 +4409,13 @@ public final class DarkroomViewModel {
             (isMaskOverlayVisible || isPaintingMask)
         ) ? selectedMaskID : nil
 
+        let canShowClippingOverlay = isPhotoHistogramVisible &&
+            !isCroppingPhoto &&
+            !isSamplingPointColor &&
+            !isPaintingMask &&
+            visualizeID == nil &&
+            overlayLayerID == nil
+
         let request = PhotoRenderRequest(
             generation: targetGeneration,
             clipID: selectedClipID,
@@ -4411,7 +4427,9 @@ public final class DarkroomViewModel {
             overlayMaskLayerID: overlayLayerID,
             visualizeRangeSwatchID: visualizeID,
             refineSmartBrushEdges: !isActivelyBrushingStroke,
-            computeHistogram: isPhotoHistogramVisible
+            computeHistogram: isPhotoHistogramVisible,
+            showShadowClipping: canShowClippingOverlay && showShadowClippingWarning,
+            showHighlightClipping: canShowClippingOverlay && showHighlightClippingWarning
         )
         enqueuePhotoRender(request)
     }
@@ -4420,7 +4438,30 @@ public final class DarkroomViewModel {
         isPhotoHistogramVisible.toggle()
         UserDefaults.standard.set(isPhotoHistogramVisible, forKey: "veyo.photo.histogramVisible")
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        if isPhotoHistogramVisible, activeAssetType == .photo, activePhotoProxy != nil {
+        if !isPhotoHistogramVisible {
+            let hadWarning = showShadowClippingWarning || showHighlightClippingWarning
+            showShadowClippingWarning = false
+            showHighlightClippingWarning = false
+            if hadWarning, activeAssetType == .photo, activePhotoProxy != nil {
+                refreshPhotoPreview()
+            }
+        } else if activeAssetType == .photo, activePhotoProxy != nil {
+            refreshPhotoPreview()
+        }
+    }
+
+    public func toggleShadowClippingWarning() {
+        showShadowClippingWarning.toggle()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if activeAssetType == .photo, activePhotoProxy != nil {
+            refreshPhotoPreview()
+        }
+    }
+
+    public func toggleHighlightClippingWarning() {
+        showHighlightClippingWarning.toggle()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if activeAssetType == .photo, activePhotoProxy != nil {
             refreshPhotoPreview()
         }
     }
@@ -4451,20 +4492,34 @@ public final class DarkroomViewModel {
                         let histogram: PhotoRGBHistogram? = (nextRequest.computeHistogram && cg != nil)
                             ? engine.computeRGBHistogram(from: cg!, bins: 64)
                             : nil
-                        continuation.resume(returning: SendablePhotoRenderResult(image: cg, histogram: histogram))
+                        let displayCG: CGImage?
+                        if let cg, (nextRequest.showShadowClipping || nextRequest.showHighlightClipping) {
+                            displayCG = engine.applyClippingOverlay(
+                                to: cg,
+                                showShadowClipping: nextRequest.showShadowClipping,
+                                showHighlightClipping: nextRequest.showHighlightClipping
+                            ) ?? cg
+                        } else {
+                            displayCG = cg
+                        }
+                        continuation.resume(returning: SendablePhotoRenderResult(
+                            image: displayCG,
+                            cleanImage: cg,
+                            histogram: histogram
+                        ))
                     }
                 }
-                if let clipID = nextRequest.clipID, self.selectedClipID == clipID, let cg = result.image {
-                    let rendered = UIImage(cgImage: cg)
-                    self.activePhotoPreviewImage = rendered
+                if let clipID = nextRequest.clipID, self.selectedClipID == clipID, let displayCG = result.image {
+                    self.activePhotoPreviewImage = UIImage(cgImage: displayCG)
                     if let histogram = result.histogram {
                         self.activePhotoRGBHistogram = histogram
                     }
                     if !nextRequest.showOriginal &&
                         nextRequest.applyCrop &&
                         nextRequest.overlayMaskLayerID == nil &&
-                        nextRequest.visualizeRangeSwatchID == nil {
-                        self.storeDevelopPreview(rendered, for: clipID)
+                        nextRequest.visualizeRangeSwatchID == nil,
+                       let cleanCG = result.cleanImage {
+                        self.storeDevelopPreview(UIImage(cgImage: cleanCG), for: clipID)
                     }
                 }
             }

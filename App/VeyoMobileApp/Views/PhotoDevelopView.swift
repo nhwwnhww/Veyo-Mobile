@@ -527,7 +527,11 @@ struct PhotoDevelopView: View {
 
                     if viewModel.isPhotoHistogramVisible {
                         FloatingPhotoHistogramOverlay(
-                            histogram: viewModel.activePhotoRGBHistogram
+                            histogram: viewModel.activePhotoRGBHistogram,
+                            showShadowClipping: viewModel.showShadowClippingWarning,
+                            showHighlightClipping: viewModel.showHighlightClippingWarning,
+                            onToggleShadowClipping: { viewModel.toggleShadowClippingWarning() },
+                            onToggleHighlightClipping: { viewModel.toggleHighlightClippingWarning() }
                         )
                         .transition(.opacity.combined(with: .scale(scale: 0.94)))
                     }
@@ -2830,6 +2834,10 @@ struct PhotoCanvasGestureView: UIViewRepresentable {
 
 private struct FloatingPhotoHistogramOverlay: View {
     let histogram: PhotoRGBHistogram
+    let showShadowClipping: Bool
+    let showHighlightClipping: Bool
+    let onToggleShadowClipping: () -> Void
+    let onToggleHighlightClipping: () -> Void
 
     @AppStorage("veyo.photo.histogramNormX") private var savedNormX: Double = 0.98
     @AppStorage("veyo.photo.histogramNormY") private var savedNormY: Double = 0.04
@@ -2933,36 +2941,9 @@ private struct FloatingPhotoHistogramOverlay: View {
             // Live RGB / Luma waveform canvas
             histogramWaveformCanvas
                 .padding(.horizontal, 6)
-                .padding(.top, 16)
+                .padding(.top, 22)
                 .padding(.bottom, 6)
                 .allowsHitTesting(false)
-
-            // Top micro-header: mode badge + clipping indicator dots
-            VStack {
-                HStack(spacing: 4) {
-                    Text(showRGBChannels ? "RGB" : "LUMA")
-                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(VeyoTheme.textSecondary)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(VeyoTheme.surface.opacity(0.72), in: Capsule())
-
-                    Spacer()
-
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(histogram.hasShadowClipping ? Color(red: 0.25, green: 0.65, blue: 1.0) : VeyoTheme.textMuted.opacity(0.32))
-                            .frame(width: 5, height: 5)
-                        Circle()
-                            .fill(histogram.hasHighlightClipping ? VeyoTheme.warningAmber : VeyoTheme.textMuted.opacity(0.32))
-                            .frame(width: 5, height: 5)
-                    }
-                }
-                .padding(.horizontal, 7)
-                .padding(.top, 5)
-                Spacer()
-            }
-            .allowsHitTesting(false)
 
             // Subtle bottom-left & bottom-right corner resize indicators
             VStack {
@@ -2985,8 +2966,42 @@ private struct FloatingPhotoHistogramOverlay: View {
                 )
                 .allowsHitTesting(false)
 
-            // Border & corner resize hit targets
+            // Border & bottom-corner resize hit targets
             borderResizeHandles(size: size, center: center, canvas: canvas)
+
+            // Top bar above resize handles: ◀ Shadow Clipping | RGB/LUMA | ▶ Highlight Clipping
+            VStack {
+                HStack(spacing: 4) {
+                    clippingTriangleButton(
+                        isShadow: true,
+                        isClipped: histogram.hasShadowClipping,
+                        isActive: showShadowClipping,
+                        action: onToggleShadowClipping
+                    )
+
+                    Spacer(minLength: 2)
+
+                    Text(showRGBChannels ? "RGB" : "LUMA")
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(VeyoTheme.surface.opacity(0.72), in: Capsule())
+                        .allowsHitTesting(false)
+
+                    Spacer(minLength: 2)
+
+                    clippingTriangleButton(
+                        isShadow: false,
+                        isClipped: histogram.hasHighlightClipping,
+                        isActive: showHighlightClipping,
+                        action: onToggleHighlightClipping
+                    )
+                }
+                .padding(.horizontal, 3)
+                .padding(.top, 2)
+                Spacer()
+            }
         }
         .frame(width: size.width, height: size.height)
         .shadow(color: Color.black.opacity(0.42), radius: 8, x: 0, y: 3)
@@ -3085,53 +3100,87 @@ private struct FloatingPhotoHistogramOverlay: View {
         }
     }
 
+    private func clippingTriangleButton(
+        isShadow: Bool,
+        isClipped: Bool,
+        isActive: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let tintColor: Color = isShadow
+            ? Color(red: 0.118, green: 0.655, blue: 1.0) // #1EA7FF sky blue
+            : Color(red: 1.0, green: 0.353, blue: 0.322) // #FF5A52 coral red
+        let iconColor: Color = (isActive || isClipped)
+            ? tintColor
+            : VeyoTheme.textMuted.opacity(0.68)
+        let borderColor: Color = isActive
+            ? tintColor
+            : (isClipped ? tintColor.opacity(0.55) : VeyoTheme.border.opacity(0.75))
+        let fillColor: Color = isActive
+            ? tintColor.opacity(0.22)
+            : VeyoTheme.surface.opacity(0.62)
+
+        return Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            action()
+        } label: {
+            ZStack {
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(fillColor)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .stroke(borderColor, lineWidth: isActive ? 1.25 : 0.8)
+                    )
+                    .frame(width: 19, height: 16)
+
+                Image(systemName: isShadow ? "arrowtriangle.left.fill" : "arrowtriangle.right.fill")
+                    .font(.system(size: 7.5, weight: .bold))
+                    .foregroundStyle(iconColor)
+            }
+            .frame(width: 26, height: 22)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isShadow ? (isActive ? "关闭欠曝警告" : "显示欠曝警告") : (isActive ? "关闭过曝警告" : "显示过曝警告"))
+    }
+
     @ViewBuilder
     private func borderResizeHandles(size: CGSize, center: CGPoint, canvas: CGSize) -> some View {
         let edgeThickness: CGFloat = 12
         let cornerSize: CGFloat = 24
-        let innerW = max(10, size.width - cornerSize * 2)
-        let innerH = max(10, size.height - cornerSize * 2)
+        let topExclusion: CGFloat = 28
+        let topInnerW = max(10, size.width - topExclusion * 2)
+        let bottomInnerW = max(10, size.width - cornerSize * 2)
+        let sideInnerH = max(10, size.height - topExclusion - cornerSize)
+        let sideCenterY = topExclusion + sideInnerH * 0.5
 
         ZStack {
-            // Left & Right edge resize strips
+            // Left & Right edge resize strips (excluding top clipping triangle buttons)
             Color.clear
-                .frame(width: edgeThickness, height: innerH)
+                .frame(width: edgeThickness, height: sideInnerH)
                 .contentShape(Rectangle())
-                .position(x: edgeThickness * 0.5, y: size.height * 0.5)
+                .position(x: edgeThickness * 0.5, y: sideCenterY)
                 .highPriorityGesture(resizeGesture(for: .leftEdge, size: size, center: center, canvas: canvas))
 
             Color.clear
-                .frame(width: edgeThickness, height: innerH)
+                .frame(width: edgeThickness, height: sideInnerH)
                 .contentShape(Rectangle())
-                .position(x: size.width - edgeThickness * 0.5, y: size.height * 0.5)
+                .position(x: size.width - edgeThickness * 0.5, y: sideCenterY)
                 .highPriorityGesture(resizeGesture(for: .rightEdge, size: size, center: center, canvas: canvas))
 
             // Top & Bottom edge resize strips
             Color.clear
-                .frame(width: innerW, height: edgeThickness)
+                .frame(width: topInnerW, height: edgeThickness)
                 .contentShape(Rectangle())
                 .position(x: size.width * 0.5, y: edgeThickness * 0.5)
                 .highPriorityGesture(resizeGesture(for: .topEdge, size: size, center: center, canvas: canvas))
 
             Color.clear
-                .frame(width: innerW, height: edgeThickness)
+                .frame(width: bottomInnerW, height: edgeThickness)
                 .contentShape(Rectangle())
                 .position(x: size.width * 0.5, y: size.height - edgeThickness * 0.5)
                 .highPriorityGesture(resizeGesture(for: .bottomEdge, size: size, center: center, canvas: canvas))
 
-            // 4 corner resize zones (generous touch area)
-            Color.clear
-                .frame(width: cornerSize, height: cornerSize)
-                .contentShape(Rectangle())
-                .position(x: cornerSize * 0.5, y: cornerSize * 0.5)
-                .highPriorityGesture(resizeGesture(for: .topLeft, size: size, center: center, canvas: canvas))
-
-            Color.clear
-                .frame(width: cornerSize, height: cornerSize)
-                .contentShape(Rectangle())
-                .position(x: size.width - cornerSize * 0.5, y: cornerSize * 0.5)
-                .highPriorityGesture(resizeGesture(for: .topRight, size: size, center: center, canvas: canvas))
-
+            // Bottom corner resize zones (top corners reserved for clipping warning toggles)
             Color.clear
                 .frame(width: cornerSize, height: cornerSize)
                 .contentShape(Rectangle())

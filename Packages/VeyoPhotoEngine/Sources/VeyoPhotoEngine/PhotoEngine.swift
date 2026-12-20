@@ -123,6 +123,7 @@ public final class PhotoEngine: @unchecked Sendable {
     private let maskBrushProcessor = PhotoMaskBrushProcessor()
     private let autoEnhancer = PhotoAutoEnhancer()
     private let lensCorrectionProcessor = PhotoLensCorrectionProcessor()
+    private let clippingOverlayProcessor = PhotoClippingOverlayProcessor()
 
     public init(device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
         guard let device else {
@@ -736,6 +737,21 @@ public final class PhotoEngine: @unchecked Sendable {
             autoEnhancer.computeRecipe(
                 from: normalizeOrigin(proxy.proxyCIImage),
                 ciContext: ciContext
+            )
+        }
+    }
+
+    public func analyzeAndRecommendAutoStyles(
+        for proxy: PhotoProxyPayload,
+        hasPortrait: Bool = false,
+        hasSky: Bool = false
+    ) -> AutoEnhanceSessionResult {
+        autoreleasepool {
+            autoEnhancer.analyzeAndRecommend(
+                from: normalizeOrigin(proxy.proxyCIImage),
+                ciContext: ciContext,
+                hasPortrait: hasPortrait,
+                hasSky: hasSky
             )
         }
     }
@@ -1399,6 +1415,23 @@ public final class PhotoEngine: @unchecked Sendable {
                 from: ci.extent,
                 format: .RGBA8,
                 colorSpace: displayP3ColorSpace
+            )
+        }
+    }
+
+    /// Preview-only GPU overlay highlighting shadow-clipped pixels in blue and highlight-clipped pixels in red.
+    public func applyClippingOverlay(
+        to cgImage: CGImage,
+        showShadowClipping: Bool,
+        showHighlightClipping: Bool
+    ) -> CGImage? {
+        autoreleasepool {
+            clippingOverlayProcessor.apply(
+                to: cgImage,
+                ciContext: ciContext,
+                displayP3ColorSpace: displayP3ColorSpace,
+                showShadowClipping: showShadowClipping,
+                showHighlightClipping: showHighlightClipping
             )
         }
     }

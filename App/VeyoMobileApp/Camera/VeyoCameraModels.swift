@@ -79,10 +79,10 @@ public enum CameraAspectRatio: String, CaseIterable, Identifiable, Sendable {
 
     public var photoCropAspect: PhotoCropAspectRatio {
         switch self {
-        case .fourThree: .fourThree
-        case .threeTwo: .threeTwo
-        case .sixteenNine: .sixteenNine
-        case .square: .oneOne
+        case .fourThree: .original
+        case .threeTwo: .ratio3x2
+        case .sixteenNine: .ratio9x16
+        case .square: .ratio1x1
         }
     }
 }

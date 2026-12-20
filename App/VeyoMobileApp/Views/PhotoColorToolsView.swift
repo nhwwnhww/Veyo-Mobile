@@ -1105,6 +1105,7 @@ struct WhiteBalanceLoupeOverlay: View {
     let onSampleEnded: (CGPoint) -> Void
 
     @State private var normalizedPoint: CGPoint = CGPoint(x: 0.5, y: 0.5)
+    @State private var dragStartNormalizedPoint: CGPoint? = nil
     @State private var isDragging: Bool = false
     @State private var sampledRGB: (r: Double, g: Double, b: Double) = (0.5, 0.5, 0.5)
     @State private var loupePatch: UIImage?
@@ -1222,10 +1223,14 @@ struct WhiteBalanceLoupeOverlay: View {
             debounceTask = nil
         }
         .highPriorityGesture(
-            DragGesture(minimumDistance: 0)
+            DragGesture(minimumDistance: 3)
                 .onChanged { value in
+                    let startNorm = dragStartNormalizedPoint ?? normalizedPoint
+                    if dragStartNormalizedPoint == nil {
+                        dragStartNormalizedPoint = startNorm
+                    }
                     isDragging = true
-                    let nextNorm = clampedNormalizedPoint(for: value.location)
+                    let nextNorm = shiftedNormalizedPoint(from: startNorm, translation: value.translation)
                     normalizedPoint = nextNorm
                     updateLoupePatch(for: nextNorm)
                     scheduleDebouncedSolve(for: nextNorm)
@@ -1233,7 +1238,9 @@ struct WhiteBalanceLoupeOverlay: View {
                 .onEnded { value in
                     debounceTask?.cancel()
                     debounceTask = nil
-                    let finalNorm = clampedNormalizedPoint(for: value.location)
+                    let startNorm = dragStartNormalizedPoint ?? normalizedPoint
+                    dragStartNormalizedPoint = nil
+                    let finalNorm = shiftedNormalizedPoint(from: startNorm, translation: value.translation)
                     normalizedPoint = finalNorm
                     updateLoupePatch(for: finalNorm)
                     isDragging = false
@@ -1242,15 +1249,15 @@ struct WhiteBalanceLoupeOverlay: View {
         )
     }
 
-    private func clampedNormalizedPoint(for location: CGPoint) -> CGPoint {
+    private func shiftedNormalizedPoint(from startNorm: CGPoint, translation: CGSize) -> CGPoint {
         guard imageRect.width > 1, imageRect.height > 1 else {
-            return CGPoint(x: 0.5, y: 0.5)
+            return startNorm
         }
-        let clampedX = min(max(location.x, imageRect.minX), imageRect.maxX)
-        let clampedY = min(max(location.y, imageRect.minY), imageRect.maxY)
+        let nextX = startNorm.x + translation.width / imageRect.width
+        let nextY = startNorm.y + translation.height / imageRect.height
         return CGPoint(
-            x: (clampedX - imageRect.minX) / imageRect.width,
-            y: (clampedY - imageRect.minY) / imageRect.height
+            x: min(max(nextX, 0), 1),
+            y: min(max(nextY, 0), 1)
         )
     }
 

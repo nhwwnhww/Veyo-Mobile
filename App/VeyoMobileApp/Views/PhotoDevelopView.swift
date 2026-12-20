@@ -9,11 +9,11 @@ struct PhotoDevelopView: View {
 
     private enum PhotoDeckMode: String, CaseIterable, Identifiable {
         case grade
+        case presets
+        case rating
         case crop
         case mask
         case optics
-        case presets
-        case rating
 
         var id: String { rawValue }
 
@@ -936,6 +936,21 @@ struct PhotoDevelopView: View {
                 isDisabled: !isEditingAvailable
             ),
             DevelopToolbarItem(
+                id: PhotoDeckMode.presets.rawValue,
+                title: "预设",
+                icon: "camera.filters",
+                isModified: viewModel.photoGrade.activePresetID != nil,
+                isDisabled: !isEditingAvailable
+            ),
+            DevelopToolbarItem(
+                id: PhotoDeckMode.rating.rawValue,
+                title: "评分",
+                icon: viewModel.activeItemRating > 0 ? "star.fill" : "star",
+                isModified: viewModel.activeItemRating > 0,
+                isDisabled: viewModel.selectedClipID == nil,
+                iconTint: viewModel.activeItemRating > 0 ? VeyoTheme.ratingStar : nil
+            ),
+            DevelopToolbarItem(
                 id: PhotoDeckMode.crop.rawValue,
                 title: "裁切",
                 icon: "crop.rotate",
@@ -955,21 +970,6 @@ struct PhotoDevelopView: View {
                 icon: "camera.aperture",
                 isModified: viewModel.photoGrade.hasLensCorrectionAdjustments,
                 isDisabled: !isEditingAvailable
-            ),
-            DevelopToolbarItem(
-                id: PhotoDeckMode.presets.rawValue,
-                title: "预设",
-                icon: "camera.filters",
-                isModified: viewModel.photoGrade.activePresetID != nil,
-                isDisabled: !isEditingAvailable
-            ),
-            DevelopToolbarItem(
-                id: PhotoDeckMode.rating.rawValue,
-                title: "评分",
-                icon: viewModel.activeItemRating > 0 ? "star.fill" : "star",
-                isModified: viewModel.activeItemRating > 0,
-                isDisabled: viewModel.selectedClipID == nil,
-                iconTint: viewModel.activeItemRating > 0 ? VeyoTheme.ratingStar : nil
             )
         ]
     }

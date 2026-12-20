@@ -46,6 +46,9 @@ public struct ProjectMediaEntry: Identifiable, Codable, Equatable, Sendable {
     public var grade: MobileGradeConfiguration
     public var photoGrade: PhotoGradeSettings?
     public var editedAt: Date?
+    public var ratingUpdatedAt: Date?
+    public var gradeUpdatedAt: Date?
+    public var lastModifiedByDeviceID: String?
     public var lastPlayheadSeconds: Double
     public var cachedDurationSeconds: Double?
     public var cachedSpecBadge: String?
@@ -60,6 +63,9 @@ public struct ProjectMediaEntry: Identifiable, Codable, Equatable, Sendable {
         grade: MobileGradeConfiguration = .default,
         photoGrade: PhotoGradeSettings? = nil,
         editedAt: Date? = nil,
+        ratingUpdatedAt: Date? = nil,
+        gradeUpdatedAt: Date? = nil,
+        lastModifiedByDeviceID: String? = nil,
         lastPlayheadSeconds: Double = 0,
         cachedDurationSeconds: Double? = nil,
         cachedSpecBadge: String? = nil
@@ -73,6 +79,9 @@ public struct ProjectMediaEntry: Identifiable, Codable, Equatable, Sendable {
         self.grade = grade
         self.photoGrade = photoGrade
         self.editedAt = editedAt
+        self.ratingUpdatedAt = ratingUpdatedAt
+        self.gradeUpdatedAt = gradeUpdatedAt
+        self.lastModifiedByDeviceID = lastModifiedByDeviceID
         self.lastPlayheadSeconds = max(0, lastPlayheadSeconds)
         self.cachedDurationSeconds = cachedDurationSeconds
         self.cachedSpecBadge = cachedSpecBadge
@@ -88,6 +97,9 @@ public struct ProjectMediaEntry: Identifiable, Codable, Equatable, Sendable {
         case grade
         case photoGrade
         case editedAt
+        case ratingUpdatedAt
+        case gradeUpdatedAt
+        case lastModifiedByDeviceID
         case lastPlayheadSeconds
         case cachedDurationSeconds
         case cachedSpecBadge
@@ -105,6 +117,9 @@ public struct ProjectMediaEntry: Identifiable, Codable, Equatable, Sendable {
         self.grade = try container.decodeIfPresent(MobileGradeConfiguration.self, forKey: .grade) ?? .default
         self.photoGrade = try container.decodeIfPresent(PhotoGradeSettings.self, forKey: .photoGrade)
         self.editedAt = try container.decodeIfPresent(Date.self, forKey: .editedAt)
+        self.ratingUpdatedAt = try container.decodeIfPresent(Date.self, forKey: .ratingUpdatedAt)
+        self.gradeUpdatedAt = try container.decodeIfPresent(Date.self, forKey: .gradeUpdatedAt)
+        self.lastModifiedByDeviceID = try container.decodeIfPresent(String.self, forKey: .lastModifiedByDeviceID)
         let playhead = try container.decodeIfPresent(Double.self, forKey: .lastPlayheadSeconds) ?? 0
         self.lastPlayheadSeconds = max(0, playhead)
         self.cachedDurationSeconds = try container.decodeIfPresent(Double.self, forKey: .cachedDurationSeconds)
@@ -281,9 +296,33 @@ public enum ProjectWorkflowMode: String, Codable, CaseIterable, Identifiable, Eq
     }
 }
 
+/// Per-device LAN sync ledger entry stored inside a project to keep Mac & Windows sync state isolated.
+public struct DeviceSyncRecord: Codable, Equatable, Hashable, Sendable {
+    public var deviceID: String
+    public var deviceName: String
+    public var platform: LANSyncPlatform
+    public var lastSyncedAt: Date
+    public var lastSyncedItemCount: Int
+
+    public init(
+        deviceID: String,
+        deviceName: String,
+        platform: LANSyncPlatform,
+        lastSyncedAt: Date,
+        lastSyncedItemCount: Int
+    ) {
+        self.deviceID = deviceID
+        self.deviceName = deviceName
+        self.platform = platform
+        self.lastSyncedAt = lastSyncedAt
+        self.lastSyncedItemCount = max(0, lastSyncedItemCount)
+    }
+}
+
 /// Pure-index project file referencing external USB-C / Files / Photos media with zero file duplication.
 public struct VeyoProject: Identifiable, Codable, Equatable, Sendable {
     public let id: UUID
+    public var albumSyncID: UUID
     public var name: String
     public var workflowMode: ProjectWorkflowMode
     public let createdAt: Date
@@ -294,9 +333,11 @@ public struct VeyoProject: Identifiable, Codable, Equatable, Sendable {
     public var workspaceTimeline: WorkspaceTimelineSequence
     public var lastSyncedToMacAt: Date?
     public var lastSyncedMacName: String?
+    public var deviceSyncLedgers: [String: DeviceSyncRecord]
 
     public init(
         id: UUID = UUID(),
+        albumSyncID: UUID? = nil,
         name: String,
         workflowMode: ProjectWorkflowMode = .video,
         createdAt: Date = Date(),
@@ -306,9 +347,11 @@ public struct VeyoProject: Identifiable, Codable, Equatable, Sendable {
         coverEntryID: UUID? = nil,
         workspaceTimeline: WorkspaceTimelineSequence = .empty,
         lastSyncedToMacAt: Date? = nil,
-        lastSyncedMacName: String? = nil
+        lastSyncedMacName: String? = nil,
+        deviceSyncLedgers: [String: DeviceSyncRecord] = [:]
     ) {
         self.id = id
+        self.albumSyncID = albumSyncID ?? id
         self.name = name
         self.workflowMode = workflowMode
         self.createdAt = createdAt
@@ -319,10 +362,12 @@ public struct VeyoProject: Identifiable, Codable, Equatable, Sendable {
         self.workspaceTimeline = workspaceTimeline
         self.lastSyncedToMacAt = lastSyncedToMacAt
         self.lastSyncedMacName = lastSyncedMacName
+        self.deviceSyncLedgers = deviceSyncLedgers
     }
 
     private enum CodingKeys: String, CodingKey {
         case id
+        case albumSyncID
         case name
         case workflowMode
         case createdAt
@@ -333,11 +378,14 @@ public struct VeyoProject: Identifiable, Codable, Equatable, Sendable {
         case workspaceTimeline
         case lastSyncedToMacAt
         case lastSyncedMacName
+        case deviceSyncLedgers
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try container.decode(UUID.self, forKey: .id)
+        let decodedID = try container.decode(UUID.self, forKey: .id)
+        self.id = decodedID
+        self.albumSyncID = try container.decodeIfPresent(UUID.self, forKey: .albumSyncID) ?? decodedID
         self.name = try container.decode(String.self, forKey: .name)
         self.createdAt = try container.decode(Date.self, forKey: .createdAt)
         self.updatedAt = try container.decode(Date.self, forKey: .updatedAt)
@@ -349,6 +397,7 @@ public struct VeyoProject: Identifiable, Codable, Equatable, Sendable {
         self.workspaceTimeline = decodedTimeline
         self.lastSyncedToMacAt = try container.decodeIfPresent(Date.self, forKey: .lastSyncedToMacAt)
         self.lastSyncedMacName = try container.decodeIfPresent(String.self, forKey: .lastSyncedMacName)
+        self.deviceSyncLedgers = try container.decodeIfPresent([String: DeviceSyncRecord].self, forKey: .deviceSyncLedgers) ?? [:]
         if let explicitMode = try container.decodeIfPresent(ProjectWorkflowMode.self, forKey: .workflowMode) {
             self.workflowMode = explicitMode
         } else if !decodedEntries.isEmpty && decodedEntries.allSatisfy({ $0.assetType == .photo }) && decodedTimeline.clips.isEmpty {
@@ -356,6 +405,41 @@ public struct VeyoProject: Identifiable, Codable, Equatable, Sendable {
         } else {
             self.workflowMode = .video
         }
+    }
+
+    public mutating func recordSync(
+        deviceID: String,
+        deviceName: String,
+        platform: LANSyncPlatform,
+        syncedAt: Date = Date(),
+        itemCount: Int? = nil
+    ) {
+        let trimmedName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = trimmedName.isEmpty ? platform.displayName : trimmedName
+        let count = max(0, itemCount ?? entries.count)
+        deviceSyncLedgers[deviceID] = DeviceSyncRecord(
+            deviceID: deviceID,
+            deviceName: resolvedName,
+            platform: platform,
+            lastSyncedAt: syncedAt,
+            lastSyncedItemCount: count
+        )
+        if platform == .macOS {
+            lastSyncedToMacAt = syncedAt
+            lastSyncedMacName = resolvedName
+        }
+    }
+
+    public func hasLocalChangesSinceSync(for deviceID: String) -> Bool {
+        guard let ledger = deviceSyncLedgers[deviceID] else { return true }
+        if entries.count != ledger.lastSyncedItemCount { return true }
+        let threshold = ledger.lastSyncedAt.addingTimeInterval(0.5)
+        for entry in entries {
+            if let r = entry.ratingUpdatedAt, r > threshold { return true }
+            if let g = entry.gradeUpdatedAt, g > threshold { return true }
+            if let e = entry.editedAt, e > threshold { return true }
+        }
+        return false
     }
 
     /// Trims leading/trailing whitespace and returns `nil` when blank (enforcing mandatory naming).

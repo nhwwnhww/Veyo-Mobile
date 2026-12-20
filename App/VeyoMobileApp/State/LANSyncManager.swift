@@ -7,6 +7,7 @@ import VeyoMobileCore
 
 struct MobileLANSyncPeer: Identifiable, Equatable {
     let id: String
+    var serviceName: String
     var name: String
     var platform: LANSyncPlatform
     var endpoint: NWEndpoint
@@ -15,6 +16,7 @@ struct MobileLANSyncPeer: Identifiable, Equatable {
 
     static func == (lhs: MobileLANSyncPeer, rhs: MobileLANSyncPeer) -> Bool {
         lhs.id == rhs.id &&
+        lhs.serviceName == rhs.serviceName &&
         lhs.name == rhs.name &&
         lhs.platform == rhs.platform &&
         lhs.projects == rhs.projects
@@ -29,6 +31,10 @@ final class MobileLANSyncManager: ObservableObject {
     @Published var syncProgress: Double? = nil
     @Published var statusMessage: String?
     @Published var errorMessage: String?
+
+    var desktopPeers: [MobileLANSyncPeer] {
+        discoveredPeers.filter { $0.platform.isDesktop }
+    }
 
     let deviceID: String
     let deviceName: String
@@ -128,16 +134,17 @@ final class MobileLANSyncManager: ObservableObject {
         newBrowser.browseResultsChangedHandler = { [weak self] results, _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                var activeNames: Set<String> = []
+                var activeServiceNames: Set<String> = []
                 for result in results {
                     guard case let .service(name, _, _, _) = result.endpoint else { continue }
                     if name == self.deviceName { continue }
-                    activeNames.insert(name)
-                    if !self.discoveredPeers.contains(where: { $0.name == name }) {
+                    activeServiceNames.insert(name)
+                    if !self.discoveredPeers.contains(where: { $0.serviceName == name }) {
                         Task { await self.probePeer(endpoint: result.endpoint, fallbackName: name) }
                     }
                 }
-                self.discoveredPeers.removeAll { !activeNames.contains($0.name) }
+                self.discoveredPeers.removeAll { !activeServiceNames.contains($0.serviceName) }
+                self.sortDiscoveredPeers()
             }
         }
         newBrowser.start(queue: networkQueue)
@@ -169,9 +176,14 @@ final class MobileLANSyncManager: ObservableObject {
 
                     case .requestProjectPack:
                         let all = ProjectStore.loadProjects()
-                        let target = all.first(where: { $0.id == header.projectID }) ?? all.first
+                        let target = self.findMatchingProject(
+                            in: all,
+                            projectID: header.projectID,
+                            albumSyncID: header.handoffPack?.albumSyncID,
+                            projectName: header.projectName
+                        ) ?? all.first
                         if let project = target {
-                            let pack = VeyoHandoffPack.build(from: project)
+                            let pack = VeyoHandoffPack.build(from: project, sourceDeviceID: self.deviceID)
                             let reply = LANSyncFrameHeader(
                                 kind: .projectPack,
                                 deviceID: self.deviceID,
@@ -182,7 +194,13 @@ final class MobileLANSyncManager: ObservableObject {
                                 handoffPack: pack
                             )
                             try await LANSyncFramer.send(header: reply, over: connection)
-                            self.markProjectSyncedToMac(id: project.id, macName: header.deviceName)
+                            self.markProjectSynced(
+                                id: project.id,
+                                deviceID: header.deviceID,
+                                deviceName: header.deviceName,
+                                platform: header.platform,
+                                itemCount: project.entries.count
+                            )
                         } else {
                             let err = LANSyncFrameHeader(
                                 kind: .error,
@@ -222,7 +240,12 @@ final class MobileLANSyncManager: ObservableObject {
 
                     case .projectPack:
                         if let pack = header.handoffPack {
-                            let msg = self.applyIncomingPackFromMac(pack, macName: header.deviceName)
+                            let msg = self.applyIncomingPack(
+                                pack,
+                                fromDeviceID: header.deviceID,
+                                deviceName: header.deviceName,
+                                platform: header.platform
+                            )
                             let ack = LANSyncFrameHeader(
                                 kind: .ack,
                                 deviceID: self.deviceID,
@@ -242,7 +265,8 @@ final class MobileLANSyncManager: ObservableObject {
                         )
                         PhotoPresetStore.saveUserPresets(result.merged)
                         self.onPresetsDidUpdate?()
-                        let msg = "预设已合并：共 \(result.merged.count) 个（新增 \(result.addedCount)、更新 \(result.updatedCount)）"
+                        let activeCount = result.activePresets.count
+                        let msg = "预设已合并：有效 \(activeCount) 个（新增 \(result.addedCount)、更新 \(result.updatedCount)、删除 \(result.deletedCount)）"
                         self.statusMessage = msg
                         let reply = LANSyncFrameHeader(
                             kind: .syncPresets,
@@ -288,6 +312,7 @@ final class MobileLANSyncManager: ObservableObject {
 
             let peer = MobileLANSyncPeer(
                 id: reply.deviceID,
+                serviceName: fallbackName,
                 name: reply.deviceName.isEmpty ? fallbackName : reply.deviceName,
                 platform: reply.platform,
                 endpoint: endpoint,
@@ -299,6 +324,7 @@ final class MobileLANSyncManager: ObservableObject {
             } else {
                 discoveredPeers.append(peer)
             }
+            sortDiscoveredPeers()
         } catch {
             // Peer probe ignored
         }
@@ -310,7 +336,7 @@ final class MobileLANSyncManager: ObservableObject {
         statusMessage = "正在推送「\(project.name)」到 \(peer.name)…"
         defer { isSyncing = false }
 
-        let pack = VeyoHandoffPack.build(from: project)
+        let pack = VeyoHandoffPack.build(from: project, sourceDeviceID: deviceID)
         let params = NWParameters.tcp
         params.includePeerToPeer = true
         let connection = NWConnection(to: peer.endpoint, using: params)
@@ -331,13 +357,64 @@ final class MobileLANSyncManager: ObservableObject {
             try await LANSyncFramer.send(header: frame, over: connection)
             let (reply, _) = try await LANSyncFramer.receiveFrame(from: connection)
             if reply.kind == .ack {
-                markProjectSyncedToMac(id: project.id, macName: peer.name)
-                statusMessage = reply.message ?? "已推送到 \(peer.name)，请在 Mac 上确认同步"
+                markProjectSynced(
+                    id: project.id,
+                    deviceID: peer.id,
+                    deviceName: peer.name,
+                    platform: peer.platform,
+                    itemCount: project.entries.count
+                )
+                statusMessage = reply.message ?? "已推送到 \(peer.name)，请在 \(peer.platform.displayName) 上确认同步"
             } else {
                 errorMessage = reply.message ?? "推送未完成"
             }
         } catch {
             errorMessage = "推送失败：\(error.localizedDescription)"
+        }
+    }
+
+    func fetchSyncDiffPreview(for project: VeyoProject, with peer: MobileLANSyncPeer) async -> LANSyncDiffPreview? {
+        errorMessage = nil
+        let latestProject = ProjectStore.loadProjects().first(where: { $0.id == project.id }) ?? project
+        let params = NWParameters.tcp
+        params.includePeerToPeer = true
+        let connection = NWConnection(to: peer.endpoint, using: params)
+        connection.start(queue: networkQueue)
+        defer { connection.cancel() }
+
+        do {
+            try await Self.waitUntilReady(connection)
+            let req = LANSyncFrameHeader(
+                kind: .requestProjectPack,
+                deviceID: deviceID,
+                deviceName: deviceName,
+                platform: .iOS,
+                projectID: latestProject.id,
+                projectName: latestProject.name
+            )
+            try await LANSyncFramer.send(header: req, over: connection)
+            let (reply, _) = try await LANSyncFramer.receiveFrame(from: connection)
+
+            if reply.kind == .projectPack, let remotePack = reply.handoffPack,
+               Self.packMatchesProject(remotePack, project: latestProject) {
+                return VeyoHandoffPack.previewDiff(
+                    localProject: latestProject,
+                    remotePack: remotePack,
+                    peerID: peer.id,
+                    peerName: peer.name,
+                    peerPlatform: peer.platform
+                )
+            }
+            return VeyoHandoffPack.previewDiff(
+                localProject: latestProject,
+                remotePack: nil,
+                peerID: peer.id,
+                peerName: peer.name,
+                peerPlatform: peer.platform
+            )
+        } catch {
+            errorMessage = "获取差异预览失败：\(error.localizedDescription)"
+            return nil
         }
     }
 
@@ -349,6 +426,7 @@ final class MobileLANSyncManager: ObservableObject {
 
         var latestProject = ProjectStore.loadProjects().first(where: { $0.id == project.id }) ?? project
         var phoneUpdatedCount = 0
+        var conflictCount = 0
 
         do {
             let params1 = NWParameters.tcp
@@ -369,26 +447,23 @@ final class MobileLANSyncManager: ObservableObject {
             try await LANSyncFramer.send(header: req, over: pullConn)
             let (reply, _) = try await LANSyncFramer.receiveFrame(from: pullConn)
 
-            if reply.kind == .projectPack, let macPack = reply.handoffPack {
-                let localNames = Set(latestProject.entries.map { $0.source.filename.lowercased() })
-                let hasOverlap = macPack.items.contains { localNames.contains($0.filename.lowercased()) }
-                if macPack.projectID == latestProject.id
-                    || macPack.projectName.caseInsensitiveCompare(latestProject.name) == .orderedSame
-                    || hasOverlap {
-                    let summary = VeyoHandoffPack.apply(macPack, to: &latestProject, newestWins: true)
-                    phoneUpdatedCount = summary.totalUpdated
-                    if phoneUpdatedCount > 0 {
-                        ProjectStore.saveProject(latestProject)
-                        onProjectsDidUpdate?()
-                    }
+            if reply.kind == .projectPack, let remotePack = reply.handoffPack,
+               Self.packMatchesProject(remotePack, project: latestProject) {
+                let summary = VeyoHandoffPack.apply(remotePack, to: &latestProject, newestWins: true)
+                phoneUpdatedCount = summary.totalUpdated
+                conflictCount = summary.conflicts
+                if phoneUpdatedCount > 0 {
+                    suppressAutoPushUntil = Date().addingTimeInterval(2.0)
+                    ProjectStore.saveProject(latestProject)
+                    onProjectsDidUpdate?()
                 }
             }
         } catch {
-            // If Mac has no project open yet, continue to push so Mac can clone it
+            // If peer has no project open yet, continue to push so peer can clone it
         }
 
         statusMessage = "2/2 正在将合并后的最新状态推送到 \(peer.name)…"
-        let mergedPack = VeyoHandoffPack.build(from: latestProject)
+        let mergedPack = VeyoHandoffPack.build(from: latestProject, sourceDeviceID: deviceID)
         let params2 = NWParameters.tcp
         params2.includePeerToPeer = true
         let pushConn = NWConnection(to: peer.endpoint, using: params2)
@@ -409,9 +484,16 @@ final class MobileLANSyncManager: ObservableObject {
             try await LANSyncFramer.send(header: frame, over: pushConn)
             let (reply, _) = try await LANSyncFramer.receiveFrame(from: pushConn)
             if reply.kind == .ack {
-                markProjectSyncedToMac(id: latestProject.id, macName: peer.name)
+                markProjectSynced(
+                    id: latestProject.id,
+                    deviceID: peer.id,
+                    deviceName: peer.name,
+                    platform: peer.platform,
+                    itemCount: latestProject.entries.count
+                )
                 if phoneUpdatedCount > 0 {
-                    statusMessage = "双向同步完成：手机更新 \(phoneUpdatedCount) 项，已同步到 \(peer.name)"
+                    let conflictSuffix = conflictCount > 0 ? "（自动解决 \(conflictCount) 处冲突）" : ""
+                    statusMessage = "双向同步完成：手机更新 \(phoneUpdatedCount) 项\(conflictSuffix)，已同步到 \(peer.name)"
                 } else {
                     statusMessage = "双向同步完成：已同步到 \(peer.name)"
                 }
@@ -423,17 +505,14 @@ final class MobileLANSyncManager: ObservableObject {
         }
     }
 
-    /// Silently pushes local mobile edits (e.g. offline star ratings or grades) to an online Mac
-    /// when both apps are open on the same LAN and share the same project.
+    /// Silently pushes local mobile edits (e.g. offline star ratings or grades) to all online desktop peers
+    /// (macOS & Windows) on the same LAN that share the matching album.
     func scheduleSilentAutoPush(project: VeyoProject) {
         guard Date() >= suppressAutoPushUntil, !isSyncing else { return }
-        let matchedPeer = discoveredPeers.first { peer in
-            guard peer.platform == .macOS else { return false }
-            return peer.projects.contains {
-                $0.id == project.id || $0.name.caseInsensitiveCompare(project.name) == .orderedSame
-            }
+        let matchedPeers = desktopPeers.filter { peer in
+            peer.projects.contains { Self.summaryMatchesProject($0, project: project) }
         }
-        guard let peer = matchedPeer else { return }
+        guard !matchedPeers.isEmpty else { return }
 
         autoPushTask?.cancel()
         autoPushTask = Task { @MainActor [weak self] in
@@ -444,36 +523,49 @@ final class MobileLANSyncManager: ObservableObject {
             }
             guard let self, !Task.isCancelled, !self.isSyncing, Date() >= self.suppressAutoPushUntil else { return }
             let latestProject = ProjectStore.loadProjects().first(where: { $0.id == project.id }) ?? project
-            let pack = VeyoHandoffPack.build(from: latestProject)
+            let pack = VeyoHandoffPack.build(from: latestProject, sourceDeviceID: self.deviceID)
 
-            let params = NWParameters.tcp
-            params.includePeerToPeer = true
-            let connection = NWConnection(to: peer.endpoint, using: params)
-            connection.start(queue: self.networkQueue)
-            defer { connection.cancel() }
-
-            do {
-                try await Self.waitUntilReady(connection)
-                let frame = LANSyncFrameHeader(
-                    kind: .projectPack,
-                    deviceID: self.deviceID,
-                    deviceName: self.deviceName,
-                    platform: .iOS,
-                    projectID: latestProject.id,
-                    projectName: latestProject.name,
-                    handoffPack: pack
-                )
-                try await LANSyncFramer.send(header: frame, over: connection)
-                if let (reply, _) = try? await LANSyncFramer.receiveFrame(from: connection), reply.kind == .ack {
-                    self.markProjectSyncedToMac(id: latestProject.id, macName: peer.name)
-                }
-            } catch {
-                // Silent failure when peer closes or leaves LAN
+            for peer in matchedPeers {
+                guard !Task.isCancelled else { return }
+                await self.silentPushPack(pack, project: latestProject, to: peer)
             }
         }
     }
 
-    func pullCurrentProjectFromMac(_ peer: MobileLANSyncPeer) async {
+    private func silentPushPack(_ pack: VeyoHandoffPack, project: VeyoProject, to peer: MobileLANSyncPeer) async {
+        let params = NWParameters.tcp
+        params.includePeerToPeer = true
+        let connection = NWConnection(to: peer.endpoint, using: params)
+        connection.start(queue: networkQueue)
+        defer { connection.cancel() }
+
+        do {
+            try await Self.waitUntilReady(connection)
+            let frame = LANSyncFrameHeader(
+                kind: .projectPack,
+                deviceID: deviceID,
+                deviceName: deviceName,
+                platform: .iOS,
+                projectID: project.id,
+                projectName: project.name,
+                handoffPack: pack
+            )
+            try await LANSyncFramer.send(header: frame, over: connection)
+            if let (reply, _) = try? await LANSyncFramer.receiveFrame(from: connection), reply.kind == .ack {
+                markProjectSynced(
+                    id: project.id,
+                    deviceID: peer.id,
+                    deviceName: peer.name,
+                    platform: peer.platform,
+                    itemCount: project.entries.count
+                )
+            }
+        } catch {
+            // Silent failure when peer closes or leaves LAN
+        }
+    }
+
+    func pullCurrentProject(from peer: MobileLANSyncPeer) async {
         isSyncing = true
         errorMessage = nil
         statusMessage = "正在从 \(peer.name) 拉取编辑参数…"
@@ -496,16 +588,21 @@ final class MobileLANSyncManager: ObservableObject {
             try await LANSyncFramer.send(header: req, over: connection)
             let (reply, _) = try await LANSyncFramer.receiveFrame(from: connection)
             if reply.kind == .projectPack, let pack = reply.handoffPack {
-                statusMessage = applyIncomingPackFromMac(pack)
+                statusMessage = applyIncomingPack(
+                    pack,
+                    fromDeviceID: peer.id,
+                    deviceName: peer.name,
+                    platform: peer.platform
+                )
             } else {
-                errorMessage = reply.message ?? "未能从 Mac 获取相册数据"
+                errorMessage = reply.message ?? "未能从 \(peer.platform.displayName) 获取相册数据"
             }
         } catch {
             errorMessage = "拉取失败：\(error.localizedDescription)"
         }
     }
 
-    func pullProjectWithPreviewsFromMac(_ peer: MobileLANSyncPeer) async {
+    func pullProjectWithPreviews(from peer: MobileLANSyncPeer) async {
         isSyncing = true
         errorMessage = nil
         syncProgress = 0
@@ -532,17 +629,17 @@ final class MobileLANSyncManager: ObservableObject {
             try await LANSyncFramer.send(header: req, over: connection)
             let (reply, _) = try await LANSyncFramer.receiveFrame(from: connection)
             guard reply.kind == .projectPack, let pack = reply.handoffPack else {
-                errorMessage = reply.message ?? "未能从 Mac 获取相册索引"
+                errorMessage = reply.message ?? "未能从 \(peer.platform.displayName) 获取相册索引"
                 return
             }
 
             let photoItems = pack.items.filter { $0.assetType.lowercased() == "photo" }
             guard !photoItems.isEmpty else {
-                statusMessage = "Mac 相册「\(pack.projectName)」暂无可拉取的照片预览图"
+                statusMessage = "\(peer.platform.displayName) 相册「\(pack.projectName)」暂无可拉取的照片预览图"
                 return
             }
 
-            let previewDir = Self.previewCacheDirectory(for: pack.projectID)
+            let previewDir = Self.previewCacheDirectory(for: pack.effectiveAlbumSyncID)
             try FileManager.default.createDirectory(at: previewDir, withIntermediateDirectories: true)
 
             struct SyncedPreviewRecord {
@@ -598,7 +695,8 @@ final class MobileLANSyncManager: ObservableObject {
             syncProgress = 1.0
 
             let projects = ProjectStore.loadProjects()
-            let existingIndex = projects.firstIndex(where: { $0.id == pack.projectID })
+            let existingIndex = projects.firstIndex(where: { $0.albumSyncID == pack.effectiveAlbumSyncID })
+                ?? projects.firstIndex(where: { $0.id == pack.projectID })
                 ?? projects.firstIndex(where: {
                     $0.name.caseInsensitiveCompare(pack.projectName) == .orderedSame
                 })
@@ -607,9 +705,10 @@ final class MobileLANSyncManager: ObservableObject {
             if let existingIndex {
                 project = projects[existingIndex]
             } else {
-                let name = VeyoProject.validatedName(pack.projectName) ?? "Mac 同步相册"
+                let name = VeyoProject.validatedName(pack.projectName) ?? "\(peer.platform.displayName) 同步相册"
                 project = VeyoProject(
                     id: pack.projectID,
+                    albumSyncID: pack.effectiveAlbumSyncID,
                     name: name,
                     workflowMode: .photo
                 )
@@ -636,9 +735,6 @@ final class MobileLANSyncManager: ObservableObject {
                 }) {
                     project.entries[entryIdx].assetType = .photo
                     project.entries[entryIdx].source = source
-                    project.entries[entryIdx].rating = clampedRating
-                    let baseGrade = project.entries[entryIdx].photoGrade ?? PhotoGradeSettings()
-                    project.entries[entryIdx].photoGrade = item.photoGrade?.toPhotoGradeSettings(base: baseGrade) ?? baseGrade
                     project.entries[entryIdx].cachedSpecBadge = "2048px 预览"
                     entryID = project.entries[entryIdx].id
                 } else {
@@ -648,6 +744,10 @@ final class MobileLANSyncManager: ObservableObject {
                         rating: clampedRating,
                         grade: .default,
                         photoGrade: item.photoGrade?.toPhotoGradeSettings() ?? PhotoGradeSettings(),
+                        editedAt: item.editedAt ?? pack.exportedAt,
+                        ratingUpdatedAt: item.ratingUpdatedAt ?? (clampedRating > 0 ? (item.editedAt ?? pack.exportedAt) : nil),
+                        gradeUpdatedAt: item.gradeUpdatedAt ?? ((item.photoGrade != nil) ? (item.editedAt ?? pack.exportedAt) : nil),
+                        lastModifiedByDeviceID: item.lastModifiedByDeviceID ?? peer.id,
                         cachedSpecBadge: "2048px 预览"
                     )
                     project.entries.append(entry)
@@ -661,10 +761,18 @@ final class MobileLANSyncManager: ObservableObject {
                 }
             }
 
+            _ = VeyoHandoffPack.apply(pack, to: &project, newestWins: true)
             if project.coverEntryID == nil {
                 project.coverEntryID = project.entries.first?.id
             }
+            project.recordSync(
+                deviceID: peer.id,
+                deviceName: peer.name,
+                platform: peer.platform,
+                itemCount: project.entries.count
+            )
             project.updatedAt = Date()
+            suppressAutoPushUntil = Date().addingTimeInterval(2.0)
             ProjectStore.saveProject(project)
             onProjectsDidUpdate?()
 
@@ -717,7 +825,7 @@ final class MobileLANSyncManager: ObservableObject {
                 )
                 PhotoPresetStore.saveUserPresets(result.merged)
                 onPresetsDidUpdate?()
-                statusMessage = "预设同步完成：共 \(result.merged.count) 个（新增 \(result.addedCount)、更新 \(result.updatedCount)）"
+                statusMessage = "预设同步完成：有效 \(result.activePresets.count) 个（新增 \(result.addedCount)、更新 \(result.updatedCount)、删除 \(result.deletedCount)）"
             } else if reply.kind == .ack {
                 statusMessage = reply.message ?? "已完成预设同步"
             } else {
@@ -728,7 +836,63 @@ final class MobileLANSyncManager: ObservableObject {
         }
     }
 
+    func lastSyncDate(for peer: MobileLANSyncPeer, in projects: [VeyoProject]) -> Date? {
+        projects.compactMap { $0.deviceSyncLedgers[peer.id]?.lastSyncedAt }.max()
+    }
+
+    func isProjectMatched(_ project: VeyoProject, on peer: MobileLANSyncPeer) -> Bool {
+        peer.projects.contains { Self.summaryMatchesProject($0, project: project) }
+    }
+
     // MARK: - Helpers
+
+    private func sortDiscoveredPeers() {
+        discoveredPeers.sort { lhs, rhs in
+            if lhs.platform.isDesktop != rhs.platform.isDesktop {
+                return lhs.platform.isDesktop
+            }
+            if lhs.platform != rhs.platform {
+                return lhs.platform == .macOS
+            }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    nonisolated private static func summaryMatchesProject(_ summary: LANSyncProjectSummary, project: VeyoProject) -> Bool {
+        summary.effectiveAlbumSyncID == project.albumSyncID
+            || summary.id == project.id
+            || summary.name.caseInsensitiveCompare(project.name) == .orderedSame
+    }
+
+    nonisolated private static func packMatchesProject(_ pack: VeyoHandoffPack, project: VeyoProject) -> Bool {
+        if pack.effectiveAlbumSyncID == project.albumSyncID || pack.projectID == project.id {
+            return true
+        }
+        if pack.projectName.caseInsensitiveCompare(project.name) == .orderedSame {
+            return true
+        }
+        let localNames = Set(project.entries.map { $0.source.filename.lowercased() })
+        return pack.items.contains { localNames.contains($0.filename.lowercased()) }
+    }
+
+    private func findMatchingProject(
+        in projects: [VeyoProject],
+        projectID: UUID?,
+        albumSyncID: UUID?,
+        projectName: String?
+    ) -> VeyoProject? {
+        if let albumSyncID, let match = projects.first(where: { $0.albumSyncID == albumSyncID }) {
+            return match
+        }
+        if let projectID, let match = projects.first(where: { $0.id == projectID || $0.albumSyncID == projectID }) {
+            return match
+        }
+        if let projectName,
+           let match = projects.first(where: { $0.name.caseInsensitiveCompare(projectName) == .orderedSame }) {
+            return match
+        }
+        return nil
+    }
 
     private func buildLocalProjectSummaries() -> [LANSyncProjectSummary] {
         ProjectStore.loadProjects().map { project in
@@ -743,6 +907,7 @@ final class MobileLANSyncManager: ObservableObject {
             }.count
             return LANSyncProjectSummary(
                 id: project.id,
+                albumSyncID: project.albumSyncID,
                 name: project.name,
                 photoCount: photoCount,
                 videoCount: videoCount,
@@ -753,49 +918,75 @@ final class MobileLANSyncManager: ObservableObject {
         }
     }
 
-    private func markProjectSyncedToMac(id: UUID, macName: String?) {
+    private func markProjectSynced(
+        id: UUID,
+        deviceID: String,
+        deviceName: String,
+        platform: LANSyncPlatform,
+        itemCount: Int
+    ) {
         var projects = ProjectStore.loadProjects()
         guard let idx = projects.firstIndex(where: { $0.id == id }) else { return }
-        let cleanName = macName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        projects[idx].lastSyncedToMacAt = Date()
-        if let cleanName, !cleanName.isEmpty {
-            projects[idx].lastSyncedMacName = cleanName
-        }
+        projects[idx].recordSync(
+            deviceID: deviceID,
+            deviceName: deviceName,
+            platform: platform,
+            itemCount: itemCount
+        )
         ProjectStore.saveProject(projects[idx])
         onProjectsDidUpdate?()
     }
 
-    private func applyIncomingPackFromMac(_ pack: VeyoHandoffPack, macName: String? = nil) -> String {
+    private func applyIncomingPack(
+        _ pack: VeyoHandoffPack,
+        fromDeviceID: String,
+        deviceName: String?,
+        platform: LANSyncPlatform
+    ) -> String {
         var projects = ProjectStore.loadProjects()
         let packNames = Set(pack.items.map { $0.filename.lowercased() })
 
-        // Find best matching local project: exact ID -> exact name -> highest filename overlap
-        let bestIndex: Int? = projects.firstIndex(where: { $0.id == pack.projectID })
+        // Match order: albumSyncID -> id -> case-insensitive name -> filename overlap (> 0)
+        let bestIndex: Int? = projects.firstIndex(where: { $0.albumSyncID == pack.effectiveAlbumSyncID })
+            ?? projects.firstIndex(where: { $0.id == pack.projectID })
             ?? projects.firstIndex(where: { $0.name.caseInsensitiveCompare(pack.projectName) == .orderedSame })
-            ?? projects.indices.max(by: { lhs, rhs in
-                let lc = projects[lhs].entries.filter { packNames.contains($0.source.filename.lowercased()) }.count
-                let rc = projects[rhs].entries.filter { packNames.contains($0.source.filename.lowercased()) }.count
-                return lc < rc
-            })
+            ?? projects.indices
+                .compactMap { idx -> (idx: Int, overlap: Int)? in
+                    let count = projects[idx].entries.filter { packNames.contains($0.source.filename.lowercased()) }.count
+                    return count > 0 ? (idx, count) : nil
+                }
+                .max(by: { $0.overlap < $1.overlap })?.idx
 
         guard let idx = bestIndex else {
             return "手机端暂无匹配的相册可接收「\(pack.projectName)」"
         }
 
         let summary = VeyoHandoffPack.apply(pack, to: &projects[idx], newestWins: true)
-        let wasMarkedSynced = projects[idx].lastSyncedToMacAt != nil
-        projects[idx].lastSyncedToMacAt = Date()
-        if let macName, !macName.isEmpty {
-            projects[idx].lastSyncedMacName = macName
-        }
+        let resolvedName = (deviceName?.isEmpty == false) ? deviceName! : platform.displayName
+        let hadLedger = projects[idx].deviceSyncLedgers[fromDeviceID] != nil
+        projects[idx].recordSync(
+            deviceID: fromDeviceID,
+            deviceName: resolvedName,
+            platform: platform,
+            itemCount: projects[idx].entries.count
+        )
+
         if summary.totalUpdated > 0 {
             suppressAutoPushUntil = Date().addingTimeInterval(2.0)
             ProjectStore.saveProject(projects[idx])
             onProjectsDidUpdate?()
-            statusMessage = "已同步 Mac「\(pack.projectName)」：更新 \(summary.updatedPhotos) 照片、\(summary.updatedVideos) 视频"
-            return "手机更新 \(summary.updatedPhotos) 张照片、\(summary.updatedVideos) 段视频"
+            var detailParts: [String] = []
+            if summary.ratingOnlyMerged > 0 {
+                detailParts.append("仅星标合并 \(summary.ratingOnlyMerged)")
+            }
+            if summary.conflicts > 0 {
+                detailParts.append("冲突已按最新时间解决 \(summary.conflicts)")
+            }
+            let extra = detailParts.isEmpty ? "" : "（\(detailParts.joined(separator: "、"))）"
+            statusMessage = "已同步 \(resolvedName)「\(pack.projectName)」：更新 \(summary.updatedPhotos) 照片、\(summary.updatedVideos) 视频\(extra)"
+            return "手机更新 \(summary.updatedPhotos) 张照片、\(summary.updatedVideos) 段视频\(extra)"
         } else {
-            if !wasMarkedSynced {
+            if !hadLedger {
                 ProjectStore.saveProject(projects[idx])
                 onProjectsDidUpdate?()
             }

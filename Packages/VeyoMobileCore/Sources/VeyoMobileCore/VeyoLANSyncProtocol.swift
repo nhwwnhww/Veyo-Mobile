@@ -12,10 +12,40 @@ public enum VeyoLANSyncConstants {
 public enum LANSyncPlatform: String, Codable, Sendable {
     case macOS
     case iOS
+    case windows
+
+    public var isDesktop: Bool {
+        self == .macOS || self == .windows
+    }
+
+    public var displayName: String {
+        switch self {
+        case .macOS: "Mac"
+        case .windows: "Windows"
+        case .iOS: "iPhone"
+        }
+    }
+
+    public var shortTag: String {
+        switch self {
+        case .macOS: "Mac"
+        case .windows: "Win"
+        case .iOS: "iPhone"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .macOS: "laptopcomputer"
+        case .windows: "desktopcomputer"
+        case .iOS: "iphone"
+        }
+    }
 }
 
 public struct LANSyncProjectSummary: Codable, Identifiable, Equatable, Sendable {
     public var id: UUID
+    public var albumSyncID: UUID?
     public var name: String
     public var photoCount: Int
     public var videoCount: Int
@@ -25,6 +55,7 @@ public struct LANSyncProjectSummary: Codable, Identifiable, Equatable, Sendable 
 
     public init(
         id: UUID,
+        albumSyncID: UUID? = nil,
         name: String,
         photoCount: Int,
         videoCount: Int,
@@ -33,6 +64,7 @@ public struct LANSyncProjectSummary: Codable, Identifiable, Equatable, Sendable 
         updatedAt: Date
     ) {
         self.id = id
+        self.albumSyncID = albumSyncID
         self.name = name
         self.photoCount = photoCount
         self.videoCount = videoCount
@@ -41,6 +73,7 @@ public struct LANSyncProjectSummary: Codable, Identifiable, Equatable, Sendable 
         self.updatedAt = updatedAt
     }
 
+    public var effectiveAlbumSyncID: UUID { albumSyncID ?? id }
     public var totalMediaCount: Int { photoCount + videoCount }
 }
 
@@ -63,20 +96,25 @@ public struct LANSyncPhotoPreset: Codable, Identifiable, Equatable, Sendable {
     public var category: String
     public var updatedAt: Date
     public var grade: HandoffPhotoGrade
+    public var isDeleted: Bool?
 
     public init(
         id: String,
         name: String,
         category: String,
         updatedAt: Date,
-        grade: HandoffPhotoGrade
+        grade: HandoffPhotoGrade,
+        isDeleted: Bool? = nil
     ) {
         self.id = id
         self.name = name
         self.category = category
         self.updatedAt = updatedAt
         self.grade = grade
+        self.isDeleted = isDeleted
     }
+
+    public var isTombstone: Bool { isDeleted == true }
 }
 
 public struct LANSyncFrameHeader: Codable, Sendable {

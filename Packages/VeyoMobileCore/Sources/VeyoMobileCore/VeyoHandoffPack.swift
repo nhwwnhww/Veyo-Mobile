@@ -11,15 +11,19 @@ public struct VeyoHandoffPack: Codable, Equatable, Sendable {
     public var exportedAt: Date
     public var sourceApp: String
     public var projectID: UUID
+    public var albumSyncID: UUID?
     public var projectName: String
     public var workflowMode: String
     public var items: [VeyoHandoffItem]
+
+    public var effectiveAlbumSyncID: UUID { albumSyncID ?? projectID }
 
     public init(
         schemaVersion: Int = VeyoHandoffPack.currentSchemaVersion,
         exportedAt: Date = Date(),
         sourceApp: String = "VeyoMobile",
         projectID: UUID,
+        albumSyncID: UUID? = nil,
         projectName: String,
         workflowMode: String,
         items: [VeyoHandoffItem]
@@ -28,12 +32,13 @@ public struct VeyoHandoffPack: Codable, Equatable, Sendable {
         self.exportedAt = exportedAt
         self.sourceApp = sourceApp
         self.projectID = projectID
+        self.albumSyncID = albumSyncID ?? projectID
         self.projectName = projectName
         self.workflowMode = workflowMode
         self.items = items
     }
 
-    public static func build(from project: VeyoProject) -> VeyoHandoffPack {
+    public static func build(from project: VeyoProject, sourceDeviceID: String? = nil) -> VeyoHandoffPack {
         let items = project.entries.map { entry -> VeyoHandoffItem in
             let filename: String
             let relativePath: String?
@@ -65,6 +70,9 @@ public struct VeyoHandoffPack: Codable, Equatable, Sendable {
                 rating: entry.rating,
                 isEdited: entry.isEdited,
                 editedAt: entry.editedAt,
+                ratingUpdatedAt: entry.ratingUpdatedAt,
+                gradeUpdatedAt: entry.gradeUpdatedAt,
+                lastModifiedByDeviceID: entry.lastModifiedByDeviceID ?? sourceDeviceID,
                 photoGrade: photoGrade,
                 videoGrade: videoGrade
             )
@@ -72,6 +80,7 @@ public struct VeyoHandoffPack: Codable, Equatable, Sendable {
 
         return VeyoHandoffPack(
             projectID: project.id,
+            albumSyncID: project.albumSyncID,
             projectName: project.name,
             workflowMode: project.workflowMode.rawValue,
             items: items
@@ -116,6 +125,9 @@ public struct VeyoHandoffItem: Codable, Equatable, Sendable {
     public var rating: Int
     public var isEdited: Bool
     public var editedAt: Date?
+    public var ratingUpdatedAt: Date?
+    public var gradeUpdatedAt: Date?
+    public var lastModifiedByDeviceID: String?
     public var photoGrade: HandoffPhotoGrade?
     public var videoGrade: HandoffVideoGrade?
 
@@ -127,6 +139,9 @@ public struct VeyoHandoffItem: Codable, Equatable, Sendable {
         rating: Int,
         isEdited: Bool,
         editedAt: Date? = nil,
+        ratingUpdatedAt: Date? = nil,
+        gradeUpdatedAt: Date? = nil,
+        lastModifiedByDeviceID: String? = nil,
         photoGrade: HandoffPhotoGrade?,
         videoGrade: HandoffVideoGrade?
     ) {
@@ -137,6 +152,9 @@ public struct VeyoHandoffItem: Codable, Equatable, Sendable {
         self.rating = min(max(rating, 0), 5)
         self.isEdited = isEdited
         self.editedAt = editedAt
+        self.ratingUpdatedAt = ratingUpdatedAt
+        self.gradeUpdatedAt = gradeUpdatedAt
+        self.lastModifiedByDeviceID = lastModifiedByDeviceID
         self.photoGrade = photoGrade
         self.videoGrade = videoGrade
     }
@@ -452,38 +470,274 @@ public struct HandoffVideoGrade: Codable, Equatable, Sendable {
 public struct MobileHandoffApplySummary: Equatable, Sendable {
     public let updatedPhotos: Int
     public let updatedVideos: Int
+    public let ratingOnlyMerged: Int
+    public let conflicts: Int
     public let unmatched: Int
+
+    public init(
+        updatedPhotos: Int,
+        updatedVideos: Int,
+        ratingOnlyMerged: Int = 0,
+        conflicts: Int = 0,
+        unmatched: Int
+    ) {
+        self.updatedPhotos = updatedPhotos
+        self.updatedVideos = updatedVideos
+        self.ratingOnlyMerged = ratingOnlyMerged
+        self.conflicts = conflicts
+        self.unmatched = unmatched
+    }
 
     public var totalUpdated: Int { updatedPhotos + updatedVideos }
 }
 
+public struct LANSyncDiffPreview: Equatable, Sendable {
+    public let peerID: String
+    public let peerName: String
+    public let peerPlatform: LANSyncPlatform
+    public let projectID: UUID
+    public let projectName: String
+    public let pushItemCount: Int
+    public let pullItemCount: Int
+    public let ratingOnlyPullCount: Int
+    public let gradePullCount: Int
+    public let conflictCount: Int
+    public let localOnlyCount: Int
+    public let remoteOnlyCount: Int
+    public let remoteHasProject: Bool
+    public let sampleConflictFilenames: [String]
+
+    public init(
+        peerID: String,
+        peerName: String,
+        peerPlatform: LANSyncPlatform,
+        projectID: UUID,
+        projectName: String,
+        pushItemCount: Int,
+        pullItemCount: Int,
+        ratingOnlyPullCount: Int,
+        gradePullCount: Int,
+        conflictCount: Int,
+        localOnlyCount: Int,
+        remoteOnlyCount: Int,
+        remoteHasProject: Bool,
+        sampleConflictFilenames: [String]
+    ) {
+        self.peerID = peerID
+        self.peerName = peerName
+        self.peerPlatform = peerPlatform
+        self.projectID = projectID
+        self.projectName = projectName
+        self.pushItemCount = pushItemCount
+        self.pullItemCount = pullItemCount
+        self.ratingOnlyPullCount = ratingOnlyPullCount
+        self.gradePullCount = gradePullCount
+        self.conflictCount = conflictCount
+        self.localOnlyCount = localOnlyCount
+        self.remoteOnlyCount = remoteOnlyCount
+        self.remoteHasProject = remoteHasProject
+        self.sampleConflictFilenames = sampleConflictFilenames
+    }
+}
+
 extension VeyoHandoffPack {
-    private static func shouldIncomingWin(
-        incoming: VeyoHandoffItem,
-        incomingExportedAt: Date,
-        localIsEdited: Bool,
-        localEditedAt: Date?
+    private static let timestampEpsilonSeconds: TimeInterval = 0.5
+
+    private struct FieldMergeDecision {
+        let shouldApplyRating: Bool
+        let shouldApplyGrade: Bool
+        let ratingChanged: Bool
+        let gradeChanged: Bool
+        let hasRatingConflict: Bool
+        let hasGradeConflict: Bool
+
+        var hasAnyConflict: Bool { hasRatingConflict || hasGradeConflict }
+        var shouldPushLocal: Bool {
+            (ratingChanged && !shouldApplyRating) || (gradeChanged && !shouldApplyGrade)
+        }
+    }
+
+    private static func matchEntryFileSize(_ entry: ProjectMediaEntry) -> Int64? {
+        if case let .fileBookmark(_, _, _, _, size, _) = entry.source {
+            return size
+        }
+        return nil
+    }
+
+    private static func findBestCandidate(
+        for entry: ProjectMediaEntry,
+        in itemsByFilename: [String: [(offset: Int, item: VeyoHandoffItem)]]
+    ) -> (offset: Int, item: VeyoHandoffItem)? {
+        let key = entry.source.filename.lowercased()
+        guard let candidates = itemsByFilename[key], !candidates.isEmpty else { return nil }
+        let entrySize = matchEntryFileSize(entry)
+        if let entrySize, entrySize > 0,
+           let exact = candidates.first(where: { $0.item.fileSizeBytes == entrySize }) {
+            return exact
+        }
+        return candidates[0]
+    }
+
+    private static func mappedVideoGrade(
+        from incoming: HandoffVideoGrade,
+        base: MobileGradeConfiguration
+    ) -> MobileGradeConfiguration {
+        var next = base
+        next.basic.exposure = incoming.exposure
+        next.basic.contrast = incoming.contrast
+        next.basic.highlights = incoming.highlights
+        next.basic.shadows = incoming.shadows
+        next.basic.temperature = incoming.temperature
+        next.basic.tint = incoming.tint
+        next.basic.saturation = incoming.saturation
+        if let incomingCurve = incoming.toneCurve {
+            next.toneCurve = incomingCurve.toToneCurveSettings()
+        }
+        if let incomingMixer = incoming.colorMixer {
+            next.colorMixer = incomingMixer.toPhotoColorMixerSettings()
+        }
+        return next
+    }
+
+    private static func shouldIncomingRatingWin(
+        incomingRating: Int,
+        incomingItem: VeyoHandoffItem,
+        localEntry: ProjectMediaEntry,
+        newestWins: Bool
     ) -> Bool {
-        let incomingHasEdits = incoming.isEdited || incoming.rating > 0
-        if !incomingHasEdits && localIsEdited {
-            if let inDate = incoming.editedAt, let locDate = localEditedAt {
-                return inDate.timeIntervalSince(locDate) > 0.5
+        let localRating = localEntry.rating
+        guard incomingRating != localRating else { return false }
+        if !newestWins { return true }
+
+        let eps = timestampEpsilonSeconds
+        if let inTime = incomingItem.ratingUpdatedAt, let locTime = localEntry.ratingUpdatedAt {
+            return inTime.timeIntervalSince(locTime) > eps
+        }
+        if let inTime = incomingItem.ratingUpdatedAt, localEntry.ratingUpdatedAt == nil {
+            if localRating == 0 { return true }
+            guard let locEdited = localEntry.editedAt else { return true }
+            return inTime.timeIntervalSince(locEdited) > eps
+        }
+        // Incoming has no ratingUpdatedAt: safe fill only, never clear local rating.
+        if localRating == 0 && incomingRating > 0 {
+            return true
+        }
+        if localRating > 0 && incomingRating > 0 && localEntry.ratingUpdatedAt == nil {
+            if let inEdited = incomingItem.editedAt, let locEdited = localEntry.editedAt {
+                return inEdited.timeIntervalSince(locEdited) > eps
+            }
+        }
+        return false
+    }
+
+    private static func shouldIncomingGradeWin(
+        incomingHasGrade: Bool,
+        localHasGrade: Bool,
+        incomingItem: VeyoHandoffItem,
+        localEntry: ProjectMediaEntry,
+        newestWins: Bool
+    ) -> Bool {
+        if !newestWins { return true }
+
+        let eps = timestampEpsilonSeconds
+        if let inTime = incomingItem.gradeUpdatedAt, let locTime = localEntry.gradeUpdatedAt {
+            return inTime.timeIntervalSince(locTime) > eps
+        }
+        if let inTime = incomingItem.gradeUpdatedAt, localEntry.gradeUpdatedAt == nil {
+            if !localHasGrade { return true }
+            guard let locEdited = localEntry.editedAt else { return true }
+            return inTime.timeIntervalSince(locEdited) > eps
+        }
+        // Incoming has no gradeUpdatedAt: safe fill fallback without overwriting local v2 refinement.
+        if !localHasGrade && incomingHasGrade {
+            return true
+        }
+        if localHasGrade && !incomingHasGrade {
+            return false
+        }
+        if localHasGrade && incomingHasGrade {
+            if localEntry.gradeUpdatedAt != nil {
+                return false
+            }
+            if let inEdited = incomingItem.editedAt, let locEdited = localEntry.editedAt {
+                return inEdited.timeIntervalSince(locEdited) > eps
             }
             return false
         }
-        if !localIsEdited && incomingHasEdits {
-            return true
+        return false
+    }
+
+    private static func evaluateFieldMerge(
+        localEntry: ProjectMediaEntry,
+        incomingItem: VeyoHandoffItem,
+        newestWins: Bool
+    ) -> (
+        decision: FieldMergeDecision,
+        clampedRating: Int,
+        mappedPhotoGrade: PhotoGradeSettings?,
+        mappedVideoGrade: MobileGradeConfiguration?
+    ) {
+        let clampedRating = max(0, min(5, incomingItem.rating))
+        let ratingChanged = localEntry.rating != clampedRating
+        let hasRatingConflict = ratingChanged && localEntry.rating > 0 && clampedRating > 0
+        let applyRating = ratingChanged && shouldIncomingRatingWin(
+            incomingRating: clampedRating,
+            incomingItem: incomingItem,
+            localEntry: localEntry,
+            newestWins: newestWins
+        )
+
+        var mappedPhoto: PhotoGradeSettings?
+        var mappedVideo: MobileGradeConfiguration?
+        var gradeChanged = false
+        var hasGradeConflict = false
+        var applyGrade = false
+
+        if localEntry.assetType == .photo, let incomingPhoto = incomingItem.photoGrade {
+            let localBase = localEntry.photoGrade ?? PhotoGradeSettings()
+            let mapped = incomingPhoto.toPhotoGradeSettings(base: localBase)
+            mappedPhoto = mapped
+            gradeChanged = mapped != localBase
+            let localHasGrade = localBase.isEdited
+            let incomingHasGrade = mapped.isEdited
+            hasGradeConflict = gradeChanged && localHasGrade && incomingHasGrade
+            applyGrade = gradeChanged && shouldIncomingGradeWin(
+                incomingHasGrade: incomingHasGrade,
+                localHasGrade: localHasGrade,
+                incomingItem: incomingItem,
+                localEntry: localEntry,
+                newestWins: newestWins
+            )
+        } else if localEntry.assetType == .video, let incomingVideo = incomingItem.videoGrade {
+            let localBase = localEntry.grade
+            let mapped = mappedVideoGrade(from: incomingVideo, base: localBase)
+            mappedVideo = mapped
+            gradeChanged = mapped != localBase
+            let localHasGrade = localBase.isEdited
+            let incomingHasGrade = mapped.isEdited
+            hasGradeConflict = gradeChanged && localHasGrade && incomingHasGrade
+            applyGrade = gradeChanged && shouldIncomingGradeWin(
+                incomingHasGrade: incomingHasGrade,
+                localHasGrade: localHasGrade,
+                incomingItem: incomingItem,
+                localEntry: localEntry,
+                newestWins: newestWins
+            )
         }
-        if let inDate = incoming.editedAt, let locDate = localEditedAt {
-            return inDate.timeIntervalSince(locDate) > 0.5
-        }
-        if incoming.editedAt != nil && localEditedAt == nil {
-            return true
-        }
-        if incoming.editedAt == nil && localEditedAt != nil {
-            return false
-        }
-        return incomingHasEdits && incomingExportedAt > (localEditedAt ?? .distantPast)
+
+        return (
+            decision: FieldMergeDecision(
+                shouldApplyRating: applyRating,
+                shouldApplyGrade: applyGrade,
+                ratingChanged: ratingChanged,
+                gradeChanged: gradeChanged,
+                hasRatingConflict: hasRatingConflict,
+                hasGradeConflict: hasGradeConflict
+            ),
+            clampedRating: clampedRating,
+            mappedPhotoGrade: mappedPhoto,
+            mappedVideoGrade: mappedVideo
+        )
     }
 
     public static func apply(
@@ -491,79 +745,65 @@ extension VeyoHandoffPack {
         to project: inout VeyoProject,
         newestWins: Bool = true
     ) -> MobileHandoffApplySummary {
-        let itemsByFilename = Dictionary(grouping: pack.items) { $0.filename.lowercased() }
+        let indexedItems = pack.items.enumerated().map { (offset: $0.offset, item: $0.element) }
+        let itemsByFilename = Dictionary(grouping: indexedItems) { $0.item.filename.lowercased() }
 
         var updatedPhotos = 0
         var updatedVideos = 0
-        var matchedCount = 0
+        var ratingOnlyMerged = 0
+        var conflicts = 0
+        var matchedOffsets = Set<Int>()
 
         for idx in project.entries.indices {
-            let key = project.entries[idx].source.filename.lowercased()
-            guard let candidates = itemsByFilename[key], !candidates.isEmpty else { continue }
-
-            let entrySize: Int64? = {
-                if case let .fileBookmark(_, _, _, _, size, _) = project.entries[idx].source {
-                    return size
-                }
-                return nil
-            }()
-            let item: VeyoHandoffItem = {
-                if let entrySize, entrySize > 0,
-                   let exact = candidates.first(where: { $0.fileSizeBytes == entrySize }) {
-                    return exact
-                }
-                return candidates[0]
-            }()
-
-            matchedCount += 1
-            let localIsEdited = project.entries[idx].isEdited || project.entries[idx].rating > 0
-            if newestWins,
-               !shouldIncomingWin(
-                   incoming: item,
-                   incomingExportedAt: pack.exportedAt,
-                   localIsEdited: localIsEdited,
-                   localEditedAt: project.entries[idx].editedAt
-               ) {
+            guard let candidate = findBestCandidate(for: project.entries[idx], in: itemsByFilename) else {
                 continue
             }
+            matchedOffsets.insert(candidate.offset)
+            let item = candidate.item
 
-            let syncedTimestamp = item.editedAt ?? pack.exportedAt
-            var changed = false
-            let clampedRating = max(0, min(5, item.rating))
-            if project.entries[idx].rating != clampedRating {
-                project.entries[idx].rating = clampedRating
-                changed = true
+            let evaluation = evaluateFieldMerge(
+                localEntry: project.entries[idx],
+                incomingItem: item,
+                newestWins: newestWins
+            )
+            let d = evaluation.decision
+
+            if d.hasAnyConflict {
+                conflicts += 1
             }
-            if project.entries[idx].assetType == .photo, let incoming = item.photoGrade {
-                let base = project.entries[idx].photoGrade ?? PhotoGradeSettings()
-                let mapped = incoming.toPhotoGradeSettings(base: base)
-                if mapped != project.entries[idx].photoGrade {
-                    project.entries[idx].photoGrade = mapped
-                    changed = true
+
+            var updatedAny = false
+            if d.shouldApplyRating {
+                project.entries[idx].rating = evaluation.clampedRating
+                project.entries[idx].ratingUpdatedAt = item.ratingUpdatedAt ?? item.editedAt ?? pack.exportedAt
+                updatedAny = true
+            }
+
+            if d.shouldApplyGrade {
+                if project.entries[idx].assetType == .photo, let mappedPhoto = evaluation.mappedPhotoGrade {
+                    project.entries[idx].photoGrade = mappedPhoto
+                    project.entries[idx].gradeUpdatedAt = item.gradeUpdatedAt ?? item.editedAt ?? pack.exportedAt
+                    updatedAny = true
+                } else if project.entries[idx].assetType == .video, let mappedVideo = evaluation.mappedVideoGrade {
+                    project.entries[idx].grade = mappedVideo
+                    project.entries[idx].gradeUpdatedAt = item.gradeUpdatedAt ?? item.editedAt ?? pack.exportedAt
+                    updatedAny = true
                 }
-                if changed {
-                    project.entries[idx].editedAt = syncedTimestamp
-                    updatedPhotos += 1
+            }
+
+            if updatedAny {
+                project.entries[idx].editedAt = [
+                    project.entries[idx].ratingUpdatedAt,
+                    project.entries[idx].gradeUpdatedAt,
+                    project.entries[idx].editedAt
+                ].compactMap { $0 }.max()
+                if let srcDevice = item.lastModifiedByDeviceID, !srcDevice.isEmpty {
+                    project.entries[idx].lastModifiedByDeviceID = srcDevice
                 }
-            } else if project.entries[idx].assetType == .video, let incoming = item.videoGrade {
-                var newBasic = project.entries[idx].grade.basic
-                newBasic.exposure = incoming.exposure
-                newBasic.contrast = incoming.contrast
-                newBasic.highlights = incoming.highlights
-                newBasic.shadows = incoming.shadows
-                newBasic.temperature = incoming.temperature
-                newBasic.tint = incoming.tint
-                newBasic.saturation = incoming.saturation
-                if newBasic != project.entries[idx].grade.basic {
-                    project.entries[idx].grade.basic = newBasic
-                    changed = true
+
+                if d.shouldApplyRating && !d.shouldApplyGrade {
+                    ratingOnlyMerged += 1
                 }
-                if changed {
-                    project.entries[idx].editedAt = syncedTimestamp
-                    updatedVideos += 1
-                }
-            } else if changed {
-                project.entries[idx].editedAt = syncedTimestamp
                 if project.entries[idx].assetType == .photo {
                     updatedPhotos += 1
                 } else {
@@ -575,11 +815,105 @@ extension VeyoHandoffPack {
         if updatedPhotos > 0 || updatedVideos > 0 {
             project.updatedAt = Date()
         }
-        let unmatched = max(0, pack.items.count - matchedCount)
+        let unmatched = max(0, pack.items.count - matchedOffsets.count)
         return MobileHandoffApplySummary(
             updatedPhotos: updatedPhotos,
             updatedVideos: updatedVideos,
+            ratingOnlyMerged: ratingOnlyMerged,
+            conflicts: conflicts,
             unmatched: unmatched
+        )
+    }
+
+    public static func previewDiff(
+        localProject: VeyoProject,
+        remotePack: VeyoHandoffPack?,
+        peerID: String,
+        peerName: String,
+        peerPlatform: LANSyncPlatform
+    ) -> LANSyncDiffPreview {
+        guard let remotePack else {
+            return LANSyncDiffPreview(
+                peerID: peerID,
+                peerName: peerName,
+                peerPlatform: peerPlatform,
+                projectID: localProject.id,
+                projectName: localProject.name,
+                pushItemCount: localProject.entries.count,
+                pullItemCount: 0,
+                ratingOnlyPullCount: 0,
+                gradePullCount: 0,
+                conflictCount: 0,
+                localOnlyCount: localProject.entries.count,
+                remoteOnlyCount: 0,
+                remoteHasProject: false,
+                sampleConflictFilenames: []
+            )
+        }
+
+        let indexedItems = remotePack.items.enumerated().map { (offset: $0.offset, item: $0.element) }
+        let itemsByFilename = Dictionary(grouping: indexedItems) { $0.item.filename.lowercased() }
+
+        var matchedOffsets = Set<Int>()
+        var localOnlyCount = 0
+        var pullItemCount = 0
+        var ratingOnlyPullCount = 0
+        var gradePullCount = 0
+        var pushMatchedCount = 0
+        var conflictCount = 0
+        var sampleConflictFilenames: [String] = []
+
+        for entry in localProject.entries {
+            guard let candidate = findBestCandidate(for: entry, in: itemsByFilename) else {
+                localOnlyCount += 1
+                continue
+            }
+            matchedOffsets.insert(candidate.offset)
+            let evaluation = evaluateFieldMerge(
+                localEntry: entry,
+                incomingItem: candidate.item,
+                newestWins: true
+            )
+            let d = evaluation.decision
+
+            if d.shouldApplyRating || d.shouldApplyGrade {
+                pullItemCount += 1
+                if d.shouldApplyRating && !d.shouldApplyGrade {
+                    ratingOnlyPullCount += 1
+                }
+                if d.shouldApplyGrade {
+                    gradePullCount += 1
+                }
+            }
+            if d.shouldPushLocal {
+                pushMatchedCount += 1
+            }
+            if d.hasAnyConflict {
+                conflictCount += 1
+                if sampleConflictFilenames.count < 5 {
+                    sampleConflictFilenames.append(entry.source.filename)
+                }
+            }
+        }
+
+        let remoteOnlyCount = max(0, remotePack.items.count - matchedOffsets.count)
+        let pushItemCount = localOnlyCount + pushMatchedCount
+
+        return LANSyncDiffPreview(
+            peerID: peerID,
+            peerName: peerName,
+            peerPlatform: peerPlatform,
+            projectID: localProject.id,
+            projectName: localProject.name,
+            pushItemCount: pushItemCount,
+            pullItemCount: pullItemCount,
+            ratingOnlyPullCount: ratingOnlyPullCount,
+            gradePullCount: gradePullCount,
+            conflictCount: conflictCount,
+            localOnlyCount: localOnlyCount,
+            remoteOnlyCount: remoteOnlyCount,
+            remoteHasProject: true,
+            sampleConflictFilenames: sampleConflictFilenames
         )
     }
 }

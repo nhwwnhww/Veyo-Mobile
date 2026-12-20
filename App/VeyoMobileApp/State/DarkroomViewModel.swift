@@ -170,6 +170,7 @@ public final class DarkroomViewModel {
 
     // Photo Presets state
     public var userPresets: [PhotoPreset] = []
+    public var activeUserPresets: [PhotoPreset] { userPresets.filter { !$0.isDeleted } }
     public var builtInPresets: [PhotoPreset] { PhotoPreset.builtInPresets }
     public var presetThumbnails: [String: UIImage] = [:]
     public var presetThumbnailsClipID: UUID?
@@ -891,22 +892,30 @@ public final class DarkroomViewModel {
                 ? (photoSpecByClipID[item.id] ?? item.photoFormatBadge)
                 : item.metadata?.compactBadgeText
 
+            let now = Date()
             let prev = previousByID[item.id]
-            let didEditChange: Bool = {
+            let didRatingChange: Bool = {
+                guard let prev else { return item.rating > 0 }
+                return prev.rating != item.rating
+            }()
+            let didGradeChange: Bool = {
                 guard let prev else {
-                    return item.rating > 0 || (item.assetType == .photo ? (entryPhotoGrade?.isEdited ?? false) : entryGrade.isEdited)
+                    return item.assetType == .photo ? (entryPhotoGrade?.isEdited ?? false) : entryGrade.isEdited
                 }
-                if prev.rating != item.rating { return true }
                 if item.assetType == .photo {
                     return prev.photoGrade != entryPhotoGrade
                 } else {
                     return prev.grade != entryGrade
                 }
             }()
+            let didEditChange = didRatingChange || didGradeChange
             if didEditChange {
                 anyEditChanged = true
             }
-            let entryEditedAt: Date? = didEditChange ? Date() : prev?.editedAt
+            let entryRatingUpdatedAt: Date? = didRatingChange ? now : prev?.ratingUpdatedAt
+            let entryGradeUpdatedAt: Date? = didGradeChange ? now : prev?.gradeUpdatedAt
+            let entryEditedAt: Date? = didEditChange ? now : prev?.editedAt
+            let entryModifiedBy: String? = didEditChange ? lanSync.deviceID : prev?.lastModifiedByDeviceID
 
             entries.append(ProjectMediaEntry(
                 id: item.id,
@@ -918,6 +927,9 @@ public final class DarkroomViewModel {
                 grade: entryGrade,
                 photoGrade: entryPhotoGrade,
                 editedAt: entryEditedAt,
+                ratingUpdatedAt: entryRatingUpdatedAt,
+                gradeUpdatedAt: entryGradeUpdatedAt,
+                lastModifiedByDeviceID: entryModifiedBy,
                 lastPlayheadSeconds: resumeSec,
                 cachedDurationSeconds: item.metadata?.durationSeconds,
                 cachedSpecBadge: cachedBadge
@@ -3632,7 +3644,7 @@ public final class DarkroomViewModel {
         if let builtIn = builtInPresets.first(where: { $0.id == presetID }) {
             return builtIn.recipe
         }
-        if let user = userPresets.first(where: { $0.id == presetID }) {
+        if let user = activeUserPresets.first(where: { $0.id == presetID }) {
             return user.recipe
         }
         return nil
@@ -3925,7 +3937,9 @@ public final class DarkroomViewModel {
     }
 
     public func deleteUserPreset(id: String) {
-        userPresets.removeAll { $0.id == id }
+        guard let idx = userPresets.firstIndex(where: { $0.id == id }) else { return }
+        userPresets[idx].isDeleted = true
+        userPresets[idx].updatedAt = Date()
         PhotoPresetStore.saveUserPresets(userPresets)
         presetThumbnails.removeValue(forKey: id)
         if photoGrade.activePresetID == id {
@@ -3957,7 +3971,7 @@ public final class DarkroomViewModel {
               activePhotoProxyClipID == clipID else { return }
 
         let crop = photoGrade.crop
-        let userIDs = userPresets.map(\.id).joined(separator: ",")
+        let userIDs = activeUserPresets.map(\.id).joined(separator: ",")
         let sig = "\(clipID.uuidString)|\(photoGrade.rotationQuarterTurns)|\(crop.x)|\(crop.y)|\(crop.width)|\(crop.height)|\(userIDs)"
         if !force && presetThumbnailSignature == sig && presetThumbnailsClipID == clipID && !presetThumbnails.isEmpty {
             return
@@ -3973,7 +3987,7 @@ public final class DarkroomViewModel {
         let rotationTurns = photoGrade.rotationQuarterTurns
         let cropAspect = photoGrade.cropAspect
         let builtIns = builtInPresets
-        let customPresets = userPresets
+        let customPresets = activeUserPresets
         let existingAuto = cachedAutoEnhanceRecipe
 
         let worker = Task.detached(priority: .utility) { [weak self] in

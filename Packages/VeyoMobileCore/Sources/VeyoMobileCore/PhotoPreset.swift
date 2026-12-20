@@ -235,6 +235,7 @@ public struct PhotoPreset: Identifiable, Codable, Equatable, Hashable, Sendable 
     public var recipe: PhotoPresetRecipe
     public var createdAt: Date
     public var updatedAt: Date
+    public var isDeleted: Bool
 
     public static let originalID = "builtin.original"
     public static let autoEnhanceID = "builtin.auto_enhance"
@@ -246,7 +247,8 @@ public struct PhotoPreset: Identifiable, Codable, Equatable, Hashable, Sendable 
         isBuiltIn: Bool = false,
         recipe: PhotoPresetRecipe,
         createdAt: Date = Date(),
-        updatedAt: Date? = nil
+        updatedAt: Date? = nil,
+        isDeleted: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -255,10 +257,11 @@ public struct PhotoPreset: Identifiable, Codable, Equatable, Hashable, Sendable 
         self.recipe = recipe
         self.createdAt = createdAt
         self.updatedAt = updatedAt ?? createdAt
+        self.isDeleted = isDeleted
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, subtitle, isBuiltIn, recipe, createdAt, updatedAt
+        case id, name, subtitle, isBuiltIn, recipe, createdAt, updatedAt, isDeleted
     }
 
     public init(from decoder: Decoder) throws {
@@ -271,6 +274,7 @@ public struct PhotoPreset: Identifiable, Codable, Equatable, Hashable, Sendable 
         let decodedCreatedAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         self.createdAt = decodedCreatedAt
         self.updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? decodedCreatedAt
+        self.isDeleted = try container.decodeIfPresent(Bool.self, forKey: .isDeleted) ?? false
     }
 
     // MARK: - 6 Built-in Film / Vintage / Dreamy / B&W Presets
@@ -541,6 +545,10 @@ public enum PhotoPresetStore {
         return (try? decoder.decode([PhotoPreset].self, from: data)) ?? []
     }
 
+    public static func loadActiveUserPresets() -> [PhotoPreset] {
+        loadUserPresets().filter { !$0.isDeleted }
+    }
+
     public static func saveUserPresets(_ presets: [PhotoPreset]) {
         let url = presetsFileURL
         let encoder = JSONEncoder()
@@ -557,11 +565,17 @@ public struct PhotoPresetMergeResult: Equatable, Sendable {
     public let merged: [PhotoPreset]
     public let addedCount: Int
     public let updatedCount: Int
+    public let deletedCount: Int
 
-    public init(merged: [PhotoPreset], addedCount: Int, updatedCount: Int) {
+    public init(merged: [PhotoPreset], addedCount: Int, updatedCount: Int, deletedCount: Int = 0) {
         self.merged = merged
         self.addedCount = addedCount
         self.updatedCount = updatedCount
+        self.deletedCount = deletedCount
+    }
+
+    public var activePresets: [PhotoPreset] {
+        merged.filter { !$0.isDeleted }
     }
 }
 
@@ -585,7 +599,8 @@ extension PhotoPreset {
             name: name,
             category: subtitle.isEmpty ? "自定义" : subtitle,
             updatedAt: updatedAt,
-            grade: HandoffPhotoGrade.from(settings)
+            grade: HandoffPhotoGrade.from(settings),
+            isDeleted: isDeleted ? true : nil
         )
     }
 
@@ -598,11 +613,12 @@ extension PhotoPreset {
             isBuiltIn: false,
             recipe: syncPreset.grade.toPhotoPresetRecipe(),
             createdAt: syncPreset.updatedAt,
-            updatedAt: syncPreset.updatedAt
+            updatedAt: syncPreset.updatedAt,
+            isDeleted: syncPreset.isDeleted ?? false
         )
     }
 
-    /// Merges only user-defined presets by `id` and `updatedAt`, preserving local order and leaving built-in presets untouched.
+    /// Merges only user-defined presets by `id` and `updatedAt`, preserving soft-delete tombstones across devices.
     public static func mergeUserPresets(local: [PhotoPreset], incoming: [PhotoPreset]) -> PhotoPresetMergeResult {
         var result: [PhotoPreset] = local.filter { !$0.isProtectedBuiltIn }
         var indexByID: [String: Int] = [:]
@@ -612,11 +628,13 @@ extension PhotoPreset {
 
         var addedCount = 0
         var updatedCount = 0
+        var deletedCount = 0
 
         for remote in incoming where !remote.isProtectedBuiltIn {
             if let existingIdx = indexByID[remote.id] {
                 let existing = result[existingIdx]
-                if remote.updatedAt > existing.updatedAt {
+                let delta = remote.updatedAt.timeIntervalSince(existing.updatedAt)
+                if delta > 0.001 {
                     result[existingIdx] = PhotoPreset(
                         id: existing.id,
                         name: remote.name,
@@ -624,9 +642,18 @@ extension PhotoPreset {
                         isBuiltIn: false,
                         recipe: remote.recipe,
                         createdAt: min(existing.createdAt, remote.createdAt),
-                        updatedAt: remote.updatedAt
+                        updatedAt: remote.updatedAt,
+                        isDeleted: remote.isDeleted
                     )
-                    updatedCount += 1
+                    if !existing.isDeleted && remote.isDeleted {
+                        deletedCount += 1
+                    } else {
+                        updatedCount += 1
+                    }
+                } else if abs(delta) <= 0.001 && !existing.isDeleted && remote.isDeleted {
+                    result[existingIdx].isDeleted = true
+                    result[existingIdx].updatedAt = max(existing.updatedAt, remote.updatedAt)
+                    deletedCount += 1
                 }
             } else {
                 indexByID[remote.id] = result.count
@@ -638,17 +665,21 @@ extension PhotoPreset {
                         isBuiltIn: false,
                         recipe: remote.recipe,
                         createdAt: remote.createdAt,
-                        updatedAt: remote.updatedAt
+                        updatedAt: remote.updatedAt,
+                        isDeleted: remote.isDeleted
                     )
                 )
-                addedCount += 1
+                if !remote.isDeleted {
+                    addedCount += 1
+                }
             }
         }
 
         return PhotoPresetMergeResult(
             merged: result,
             addedCount: addedCount,
-            updatedCount: updatedCount
+            updatedCount: updatedCount,
+            deletedCount: deletedCount
         )
     }
 

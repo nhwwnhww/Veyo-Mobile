@@ -1006,7 +1006,7 @@ struct PhotoDevelopView: View {
         let clipKey = viewModel.selectedClipID?.uuidString ?? "none"
         let proxyKey = viewModel.activePhotoProxyClipID?.uuidString ?? "loading"
         let crop = viewModel.photoGrade.crop
-        let userIDs = viewModel.userPresets.map(\.id).joined(separator: ",")
+        let userIDs = viewModel.activeUserPresets.map(\.id).joined(separator: ",")
         return "\(activeDeckMode == .presets)|\(clipKey)|\(proxyKey)|\(viewModel.photoGrade.rotationQuarterTurns)|\(crop.x)|\(crop.y)|\(crop.width)|\(crop.height)|\(userIDs)"
     }
 
@@ -1054,7 +1054,7 @@ struct PhotoDevelopView: View {
                         }
                     }
 
-                    ForEach(viewModel.userPresets) { preset in
+                    ForEach(viewModel.activeUserPresets) { preset in
                         presetCardButton(
                             title: preset.name,
                             badge: "自定",

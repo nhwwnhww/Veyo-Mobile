@@ -405,18 +405,42 @@ struct ProjectsHomeView: View {
             Button {
                 isShowingLANSyncSheet = true
             } label: {
+                let onlineCount = lanSync.discoveredPeers.count
+                let hasMacOnline = lanSync.discoveredPeers.contains { $0.platform == .macOS }
+                let hasWinOnline = lanSync.discoveredPeers.contains { $0.platform == .windows }
                 HStack(spacing: 4) {
-                    Image(systemName: "wifi")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(lanSync.discoveredPeers.isEmpty ? VeyoTheme.textPrimary : .green)
-                    Text(lanSync.discoveredPeers.isEmpty ? "同步" : "Mac 在线")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(VeyoTheme.textPrimary)
+                    if onlineCount == 0 {
+                        Image(systemName: "wifi")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                        Text("同步")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                    } else {
+                        if hasMacOnline {
+                            Image(systemName: LANSyncPlatform.macOS.systemImage)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.green)
+                        }
+                        if hasWinOnline {
+                            Image(systemName: LANSyncPlatform.windows.systemImage)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.green)
+                        }
+                        if !hasMacOnline && !hasWinOnline {
+                            Image(systemName: "wifi")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.green)
+                        }
+                        Text("同步 · \(onlineCount) 台在线")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
                 .background(
-                    lanSync.discoveredPeers.isEmpty ? VeyoTheme.surface : Color.green.opacity(0.18),
+                    onlineCount == 0 ? VeyoTheme.surface : Color.green.opacity(0.18),
                     in: Capsule()
                 )
             }
@@ -526,14 +550,65 @@ struct ProjectsHomeView: View {
         .padding(28)
     }
 
-    private func projectCard(_ project: VeyoProject) -> some View {
-        let mode = project.workflowMode
-        let isLiveOnMac = lanSync.discoveredPeers.contains { peer in
-            peer.platform == .macOS && peer.projects.contains {
-                $0.id == project.id || $0.name.caseInsensitiveCompare(project.name) == .orderedSame
+    private struct ProjectSyncBadge: Identifiable {
+        let id: String
+        let platform: LANSyncPlatform
+        let isOnline: Bool
+        let isPending: Bool
+    }
+
+    private func projectSyncBadges(for project: VeyoProject) -> [ProjectSyncBadge] {
+        var badgesByID: [String: ProjectSyncBadge] = [:]
+
+        for (deviceID, record) in project.deviceSyncLedgers {
+            guard record.platform.isDesktop else { continue }
+            let isOnline = lanSync.discoveredPeers.contains { $0.id == deviceID }
+            let isPending = project.hasLocalChangesSinceSync(for: deviceID)
+            badgesByID[deviceID] = ProjectSyncBadge(
+                id: deviceID,
+                platform: record.platform,
+                isOnline: isOnline,
+                isPending: isPending
+            )
+        }
+
+        for peer in lanSync.desktopPeers where lanSync.isProjectMatched(project, on: peer) {
+            if let existing = badgesByID[peer.id] {
+                badgesByID[peer.id] = ProjectSyncBadge(
+                    id: existing.id,
+                    platform: peer.platform,
+                    isOnline: true,
+                    isPending: existing.isPending
+                )
+            } else {
+                badgesByID[peer.id] = ProjectSyncBadge(
+                    id: peer.id,
+                    platform: peer.platform,
+                    isOnline: true,
+                    isPending: project.hasLocalChangesSinceSync(for: peer.id)
+                )
             }
         }
-        let isImportedToMac = (project.lastSyncedToMacAt != nil) || isLiveOnMac
+
+        if badgesByID.isEmpty && project.lastSyncedToMacAt != nil {
+            badgesByID["legacy-mac"] = ProjectSyncBadge(
+                id: "legacy-mac",
+                platform: .macOS,
+                isOnline: false,
+                isPending: false
+            )
+        }
+
+        return badgesByID.values.sorted { lhs, rhs in
+            if lhs.isOnline != rhs.isOnline { return lhs.isOnline }
+            if lhs.platform != rhs.platform { return lhs.platform == .macOS }
+            return lhs.id < rhs.id
+        }
+    }
+
+    private func projectCard(_ project: VeyoProject) -> some View {
+        let mode = project.workflowMode
+        let syncBadges = projectSyncBadges(for: project)
 
         return HStack(spacing: 0) {
             Button {
@@ -582,38 +657,33 @@ struct ProjectsHomeView: View {
                         }
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(VeyoTheme.textSecondary)
-                    }
 
-                    Spacer(minLength: 6)
-
-                    if isImportedToMac {
-                        HStack(spacing: 4) {
-                            if isLiveOnMac {
-                                Circle()
-                                    .fill(Color.green)
-                                    .frame(width: 5, height: 5)
-                            } else {
-                                Image(systemName: "laptopcomputer")
-                                    .font(.system(size: 9, weight: .semibold))
+                        if !syncBadges.isEmpty {
+                            HStack(spacing: 5) {
+                                ForEach(syncBadges.prefix(3)) { badge in
+                                    let tint: Color = badge.isPending
+                                        ? .orange
+                                        : (badge.isOnline ? .green : VeyoTheme.accent)
+                                    HStack(spacing: 3) {
+                                        Image(systemName: badge.platform.systemImage)
+                                            .font(.system(size: 8, weight: .semibold))
+                                        Text("\(badge.platform.shortTag) · \(badge.isPending ? "待同步" : "已同步")")
+                                            .font(.system(size: 9, weight: .semibold))
+                                    }
+                                    .foregroundStyle(tint)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(tint.opacity(0.14), in: Capsule())
+                                    .overlay(
+                                        Capsule()
+                                            .stroke(tint.opacity(0.28), lineWidth: 0.75)
+                                    )
+                                }
                             }
-                            Text("已导入电脑")
-                                .font(.system(size: 10, weight: .medium))
                         }
-                        .foregroundStyle(isLiveOnMac ? Color.green : VeyoTheme.accent)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            (isLiveOnMac ? Color.green.opacity(0.14) : VeyoTheme.accent.opacity(0.12)),
-                            in: Capsule()
-                        )
-                        .overlay(
-                            Capsule()
-                                .stroke(
-                                    isLiveOnMac ? Color.green.opacity(0.32) : VeyoTheme.accent.opacity(0.24),
-                                    lineWidth: 0.75
-                                )
-                        )
                     }
+
+                    Spacer(minLength: 4)
                 }
                 .padding(.vertical, 10)
                 .padding(.leading, 10)

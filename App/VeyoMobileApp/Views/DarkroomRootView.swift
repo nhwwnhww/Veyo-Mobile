@@ -279,18 +279,7 @@ struct DarkroomRootView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.horizontal, 12)
 
-            TimelineScrubberView(
-                isPlaying: viewModel.isPlaying,
-                canPlay: viewModel.hasPlayableVideo,
-                currentTime: viewModel.currentTimeSeconds,
-                duration: viewModel.durationSeconds,
-                fps: viewModel.metadata?.nominalFrameRate ?? 24.0,
-                onTogglePlay: { viewModel.togglePlayPause() },
-                onScrubStart: { viewModel.beginScrubbing() },
-                onScrubChange: { viewModel.scrub(to: $0) },
-                onScrubEnd: { viewModel.endScrubbing(at: $0) }
-            )
-            .padding(.horizontal, 16)
+            DevelopZoomableTimelineView(viewModel: viewModel)
 
             GradingControlsDeckView(
                 grade: viewModel.grade,

@@ -6443,6 +6443,36 @@ public final class DarkroomViewModel {
         }
     }
 
+    /// Switches Video Develop to a specific clip from the Develop zoomable multi-clip timeline,
+    /// keeping the bottom grading deck (LUT / Basic / Curve / Mixer / Trim / Rating) synchronized.
+    public func switchDevelopToWorkspaceClip(
+        _ clip: WorkspaceTimelineClip,
+        targetSourceTime: Double? = nil
+    ) {
+        guard let item = mediaItems.first(where: { $0.id == clip.mediaItemID }) else { return }
+        selectedWorkspaceClipID = clip.id
+        if selectedClipID == item.id {
+            if let targetSourceTime {
+                let clamped = min(max(0, targetSourceTime), max(0, durationSeconds))
+                endScrubbing(at: clamped)
+            }
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            await self.selectAndDevelop(item: item)
+            if let targetSourceTime, self.selectedClipID == item.id {
+                let clamped = min(max(0, targetSourceTime), max(0, self.durationSeconds))
+                self.endScrubbing(at: clamped)
+            }
+        }
+    }
+
+    public func ensureDevelopTimelineFilmstripsLoaded() {
+        generateWorkspaceFilmstripsIfNeeded()
+        ensureVideoTrimFilmstripLoaded()
+    }
+
     public func seekWorkspace(to seconds: Double, accurate: Bool) {
         let clamped = min(max(0, seconds), workspaceTotalDuration)
         workspacePlayheadSeconds = clamped

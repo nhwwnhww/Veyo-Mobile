@@ -79,6 +79,411 @@ struct TimelineScrubberView: View {
     }
 }
 
+// MARK: - Zoomable Multi-Clip Color-Grading Timeline (Video Develop)
+
+struct DevelopZoomableTimelineView: View {
+    @Bindable var viewModel: DarkroomViewModel
+
+    @State private var pixelsPerSecond: CGFloat = 52
+    @State private var pinchBasePPS: CGFloat = 52
+    @State private var isGlobalOverview: Bool = false
+    @State private var scrollPosition = ScrollPosition(x: 0)
+    @State private var isUserDragging: Bool = false
+    @State private var isProgrammaticScroll: Bool = false
+    @State private var viewportWidth: CGFloat = 340
+    @State private var lastHighlightedClipID: UUID? = nil
+    @State private var pendingCrossedClip: (clip: WorkspaceTimelineClip, sourceTime: Double)? = nil
+    @State private var hasAutoFittedInitialClip: Bool = false
+
+    private let trackHeight: CGFloat = 44
+
+    /// Uses the project's full multi-clip Workspace sequence when available;
+    /// otherwise wraps the active standalone clip so single clips also get a rich zoomable filmstrip.
+    private var timelineSequence: WorkspaceTimelineSequence {
+        if !viewModel.workspaceTimeline.clips.isEmpty {
+            return viewModel.workspaceTimeline
+        }
+        if let clipID = viewModel.selectedClipID {
+            let dur = max(0.5, viewModel.durationSeconds)
+            return WorkspaceTimelineSequence(clips: [
+                WorkspaceTimelineClip(
+                    id: clipID,
+                    mediaItemID: clipID,
+                    sourceStartSeconds: 0,
+                    sourceEndSeconds: dur
+                )
+            ])
+        }
+        return .empty
+    }
+
+    private var isMultiClipSequence: Bool {
+        timelineSequence.clips.count > 1
+    }
+
+    private var activeTimelineClipIndex: Int? {
+        let clips = timelineSequence.clips
+        guard !clips.isEmpty else { return nil }
+        if let wsID = viewModel.selectedWorkspaceClipID,
+           let idx = clips.firstIndex(where: { $0.id == wsID && $0.mediaItemID == viewModel.selectedClipID }) {
+            return idx
+        }
+        if let mediaID = viewModel.selectedClipID,
+           let idx = clips.firstIndex(where: { $0.mediaItemID == mediaID }) {
+            return idx
+        }
+        return 0
+    }
+
+    private var activeTimelineClip: WorkspaceTimelineClip? {
+        guard let idx = activeTimelineClipIndex, idx < timelineSequence.clips.count else { return nil }
+        return timelineSequence.clips[idx]
+    }
+
+    /// Maps the current Develop playhead (`viewModel.currentTimeSeconds`) onto the unified sequence timeline.
+    private var currentSequenceSeconds: Double {
+        guard let clip = activeTimelineClip,
+              let clipStart = timelineSequence.startTime(for: clip.id) else {
+            return min(max(0, viewModel.currentTimeSeconds), max(0.01, timelineSequence.totalDurationSeconds))
+        }
+        let localSourceOffset = max(0, viewModel.currentTimeSeconds - clip.sourceStartSeconds)
+        let localTimelineOffset = min(localSourceOffset / max(0.25, clip.speed), clip.timelineDurationSeconds)
+        return clipStart + localTimelineOffset
+    }
+
+    private var minPPS: CGFloat {
+        let total = max(0.5, timelineSequence.totalDurationSeconds)
+        return max(6, min(28, (viewportWidth * 0.84) / CGFloat(total)))
+    }
+
+    private var maxPPS: CGFloat {
+        240
+    }
+
+    private func fitActiveClipPPS(for width: CGFloat) -> CGFloat {
+        let safeW = max(120, width)
+        let activeDur = max(0.5, activeTimelineClip?.timelineDurationSeconds ?? max(1.0, viewModel.durationSeconds))
+        let target = (safeW * 0.86) / CGFloat(activeDur)
+        return min(max(target, minPPS), maxPPS)
+    }
+
+    private func fitGlobalSequencePPS(for width: CGFloat) -> CGFloat {
+        let safeW = max(120, width)
+        let totalDur = max(0.5, timelineSequence.totalDurationSeconds)
+        let target = (safeW * 0.88) / CGFloat(totalDur)
+        return min(max(target, minPPS), maxPPS)
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            // Compact Top Row: Play/Pause + Clip Index Badge + Focus/Global Toggle + Timecode
+            HStack(spacing: 10) {
+                Button {
+                    viewModel.togglePlayPause()
+                } label: {
+                    Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(viewModel.hasPlayableVideo ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                        .frame(width: 32, height: 28)
+                        .background(VeyoTheme.controlSurface, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!viewModel.hasPlayableVideo)
+
+                if let idx = activeTimelineClipIndex, isMultiClipSequence {
+                    Text("片段 \(idx + 1)/\(timelineSequence.clips.count)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(VeyoTheme.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(VeyoTheme.accent.opacity(0.14), in: Capsule())
+                }
+
+                if isMultiClipSequence {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        toggleZoomOverviewMode()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: isGlobalOverview ? "arrow.up.left.and.arrow.down.right" : "rectangle.compress.vertical")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(isGlobalOverview ? "聚焦当前" : "全局时间线")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(VeyoTheme.controlSurface, in: Capsule())
+                        .overlay(Capsule().stroke(VeyoTheme.border, lineWidth: 0.8))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 4) {
+                    Text(VideoClipMetadata.formatTimecode(
+                        seconds: viewModel.currentTimeSeconds,
+                        fps: viewModel.metadata?.nominalFrameRate ?? 24.0
+                    ))
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(VeyoTheme.textPrimary)
+
+                    Text("/")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(VeyoTheme.textMuted)
+
+                    Text(VideoClipMetadata.formatDuration(viewModel.durationSeconds))
+                        .font(.system(size: 10, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(VeyoTheme.textSecondary.opacity(0.8))
+                }
+            }
+            .padding(.horizontal, 14)
+
+            // Zoomable Filmstrip Track with Fixed-Center White Playhead
+            GeometryReader { geo in
+                let width = max(1, geo.size.width)
+                let halfWidth = width * 0.5
+
+                ZStack {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 0) {
+                            ForEach(Array(timelineSequence.clips.enumerated()), id: \.element.id) { index, clip in
+                                let clipWidth = max(24, CGFloat(clip.timelineDurationSeconds) * pixelsPerSecond)
+                                let isActive = (lastHighlightedClipID ?? activeTimelineClip?.id) == clip.id
+                                developClipTile(
+                                    clip: clip,
+                                    index: index,
+                                    width: clipWidth,
+                                    isActive: isActive
+                                )
+                                .onTapGesture {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    if clip.mediaItemID != viewModel.selectedClipID || clip.id != activeTimelineClip?.id {
+                                        viewModel.switchDevelopToWorkspaceClip(clip, targetSourceTime: clip.sourceStartSeconds)
+                                    } else if isGlobalOverview {
+                                        toggleZoomOverviewMode()
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, halfWidth)
+                        .frame(height: trackHeight)
+                    }
+                    .scrollPosition($scrollPosition)
+                    .onScrollPhaseChange { _, newPhase in
+                        switch newPhase {
+                        case .interacting:
+                            if !isUserDragging {
+                                isUserDragging = true
+                                viewModel.beginScrubbing()
+                            }
+                        case .idle:
+                            if isUserDragging {
+                                isUserDragging = false
+                                commitPendingClipSwitchOrEndScrub()
+                            }
+                        default:
+                            break
+                        }
+                    }
+                    .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                        geometry.contentOffset.x + geometry.contentInsets.leading
+                    } action: { _, offsetX in
+                        guard isUserDragging, !isProgrammaticScroll else { return }
+                        handleScrollOffsetChange(offsetX)
+                    }
+                    .simultaneousGesture(
+                        MagnificationGesture()
+                            .onChanged { value in
+                                let next = min(max(pinchBasePPS * value, minPPS), maxPPS)
+                                pixelsPerSecond = next
+                                isGlobalOverview = next <= fitGlobalSequencePPS(for: width) * 1.18
+                                syncScrollToSequenceSeconds(currentSequenceSeconds, animated: false)
+                            }
+                            .onEnded { _ in
+                                pinchBasePPS = pixelsPerSecond
+                            }
+                    )
+
+                    // Fixed-Center Playhead
+                    Capsule()
+                        .fill(Color.white)
+                        .frame(width: 2.5, height: trackHeight + 8)
+                        .shadow(color: .black.opacity(0.65), radius: 2)
+                        .allowsHitTesting(false)
+                }
+                .onAppear {
+                    viewportWidth = width
+                    viewModel.ensureDevelopTimelineFilmstripsLoaded()
+                    if !hasAutoFittedInitialClip {
+                        hasAutoFittedInitialClip = true
+                        autoFitActiveClip(width: width, animated: false)
+                    } else {
+                        syncScrollToSequenceSeconds(currentSequenceSeconds, animated: false)
+                    }
+                }
+                .onChange(of: width) { _, newW in
+                    viewportWidth = newW
+                }
+                .onChange(of: viewModel.selectedClipID) { _, _ in
+                    lastHighlightedClipID = activeTimelineClip?.id
+                    pendingCrossedClip = nil
+                    if !isGlobalOverview {
+                        autoFitActiveClip(width: viewportWidth, animated: true)
+                    } else {
+                        syncScrollToSequenceSeconds(currentSequenceSeconds, animated: true)
+                    }
+                }
+                .onChange(of: viewModel.currentTimeSeconds) { _, _ in
+                    guard !isUserDragging else { return }
+                    syncScrollToSequenceSeconds(currentSequenceSeconds, animated: false)
+                }
+            }
+            .frame(height: trackHeight + 10)
+            .background(VeyoTheme.surface.opacity(0.7), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(VeyoTheme.border.opacity(0.8), lineWidth: 1)
+            )
+            .padding(.horizontal, 12)
+        }
+    }
+
+    private func developClipTile(
+        clip: WorkspaceTimelineClip,
+        index: Int,
+        width: CGFloat,
+        isActive: Bool
+    ) -> some View {
+        let frames: [UIImage] = {
+            if let wsFrames = viewModel.workspaceFilmstrips[clip.mediaItemID], !wsFrames.isEmpty {
+                return wsFrames
+            }
+            if clip.mediaItemID == viewModel.selectedClipID && !viewModel.videoTrimFilmstrip.isEmpty {
+                return viewModel.videoTrimFilmstrip
+            }
+            if let thumb = viewModel.thumbnails[clip.mediaItemID] {
+                return [thumb]
+            }
+            return []
+        }()
+        let tileCount = max(1, Int(ceil(width / 38)))
+        let isGraded = viewModel.mediaItems.first(where: { $0.id == clip.mediaItemID })
+            .map { viewModel.isWorkspaceItemEdited($0) } ?? false
+
+        return ZStack(alignment: .topLeading) {
+            HStack(spacing: 0) {
+                ForEach(0..<tileCount, id: \.self) { idx in
+                    if !frames.isEmpty {
+                        let mapped = min(frames.count - 1, (idx * frames.count) / tileCount)
+                        Image(uiImage: frames[mapped])
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: width / CGFloat(tileCount), height: trackHeight)
+                            .clipped()
+                    } else {
+                        Rectangle()
+                            .fill(VeyoTheme.controlSurface)
+                            .frame(width: width / CGFloat(tileCount), height: trackHeight)
+                    }
+                }
+            }
+            .frame(width: width, height: trackHeight)
+            .opacity(isActive ? 1.0 : 0.62)
+
+            // Compact Clip Index & Graded Dot Badge
+            if width >= 34 {
+                HStack(spacing: 3) {
+                    Text("#\(index + 1)")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.white)
+                    if isGraded {
+                        Circle()
+                            .fill(VeyoTheme.accent)
+                            .frame(width: 5, height: 5)
+                    }
+                }
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(.black.opacity(0.62), in: Capsule())
+                .padding(4)
+            }
+        }
+        .frame(width: width, height: trackHeight)
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(isActive ? VeyoTheme.accent : VeyoTheme.border.opacity(0.65), lineWidth: isActive ? 2 : 1)
+        )
+    }
+
+    private func toggleZoomOverviewMode() {
+        isGlobalOverview.toggle()
+        let nextPPS = isGlobalOverview
+            ? fitGlobalSequencePPS(for: viewportWidth)
+            : fitActiveClipPPS(for: viewportWidth)
+        withAnimation(.developPanelSpring) {
+            pixelsPerSecond = nextPPS
+            pinchBasePPS = nextPPS
+        }
+        syncScrollToSequenceSeconds(currentSequenceSeconds, animated: true)
+    }
+
+    private func autoFitActiveClip(width: CGFloat, animated: Bool) {
+        let targetPPS = fitActiveClipPPS(for: width)
+        isGlobalOverview = false
+        pixelsPerSecond = targetPPS
+        pinchBasePPS = targetPPS
+        syncScrollToSequenceSeconds(currentSequenceSeconds, animated: animated)
+    }
+
+    private func syncScrollToSequenceSeconds(_ seconds: Double, animated: Bool) {
+        let targetX = max(0, CGFloat(seconds) * pixelsPerSecond)
+        isProgrammaticScroll = true
+        if animated {
+            withAnimation(.easeOut(duration: 0.22)) {
+                scrollPosition.scrollTo(x: targetX)
+            }
+        } else {
+            scrollPosition.scrollTo(x: targetX)
+        }
+        DispatchQueue.main.async {
+            isProgrammaticScroll = false
+        }
+    }
+
+    private func handleScrollOffsetChange(_ offsetX: CGFloat) {
+        let total = max(0.01, timelineSequence.totalDurationSeconds)
+        let seqSec = min(max(0, Double(offsetX / max(1, pixelsPerSecond))), total)
+        guard let hit = timelineSequence.hitTest(timelineSeconds: seqSec) else { return }
+
+        if hit.clip.id != lastHighlightedClipID {
+            lastHighlightedClipID = hit.clip.id
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
+
+        if hit.clip.mediaItemID == viewModel.selectedClipID {
+            pendingCrossedClip = nil
+            viewModel.scrub(to: hit.sourceTimeSeconds)
+        } else {
+            pendingCrossedClip = (hit.clip, hit.sourceTimeSeconds)
+        }
+    }
+
+    private func commitPendingClipSwitchOrEndScrub() {
+        if let pending = pendingCrossedClip {
+            pendingCrossedClip = nil
+            viewModel.switchDevelopToWorkspaceClip(pending.clip, targetSourceTime: pending.sourceTime)
+        } else {
+            viewModel.endScrubbing(at: viewModel.currentTimeSeconds)
+        }
+    }
+}
+
 // MARK: - Portrait Multi-Clip Timeline Editor (Workspace)
 
 struct WorkspaceTimelineView: View {

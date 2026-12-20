@@ -422,6 +422,7 @@ final class CameraDualPathViewfinderView: UIView {
     private let previewState: CameraMetalPreviewState
     private var showsPresetOverlay: Bool = false
     private var didNotifyMount: Bool = false
+    private var didApplyInitialRotation: Bool = false
     private var onViewfinderMounted: (() -> Void)?
 
     init(
@@ -444,6 +445,8 @@ final class CameraDualPathViewfinderView: UIView {
 
         isOpaque = true
         backgroundColor = .black
+        isUserInteractionEnabled = false
+        clipsToBounds = true
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -471,6 +474,10 @@ final class CameraDualPathViewfinderView: UIView {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        nil
     }
 
     func applyHDRConfiguration(_ hdr: Bool) {
@@ -506,10 +513,11 @@ final class CameraDualPathViewfinderView: UIView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         previewLayer.frame = bounds
-        if let conn = previewLayer.connection,
-           conn.isVideoRotationAngleSupported(90),
-           conn.videoRotationAngle != 90 {
-            conn.videoRotationAngle = 90
+        if !didApplyInitialRotation, let conn = previewLayer.connection {
+            if conn.isVideoRotationAngleSupported(90), conn.videoRotationAngle != 90 {
+                conn.videoRotationAngle = 90
+            }
+            didApplyInitialRotation = true
         }
         CATransaction.commit()
 

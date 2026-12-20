@@ -24,9 +24,11 @@ struct VeyoCameraView: View {
                 // Full-bleed edge-to-edge ultra-large viewfinder with floating translucent HUD
                 fullBleedViewfinder
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
 
                 // Apple-style minimalist bottom bar: Thumbnail | Mode Pill | Flip Camera
                 bottomModeBar
+                    .zIndex(20)
             }
         }
         .preferredColorScheme(.dark)
@@ -59,8 +61,10 @@ struct VeyoCameraView: View {
                         controller: controller,
                         size: size
                     )
+                    .zIndex(0)
                 } else {
                     permissionFallbackView
+                        .zIndex(0)
                 }
 
                 // Aspect ratio guide overlay (non-4:3 framing scrims)
@@ -122,6 +126,7 @@ struct VeyoCameraView: View {
                     floatingLowerHUD
                         .padding(.bottom, 16)
                 }
+                .zIndex(10)
             }
         }
     }
@@ -668,53 +673,58 @@ private struct CameraViewfinderStageView: View {
     @State private var evDragStartBias: Double = 0
 
     var body: some View {
-        VeyoCameraViewfinderView(
-            previewLayer: controller.previewLayer,
-            photoEngine: viewModel.photoEngine,
-            previewState: controller.previewState,
-            isHDREnabled: controller.isHDREnabled,
-            showsPresetOverlay: controller.hasActivePreset,
-            onViewfinderMounted: {
-                controller.startupMetrics.recordViewfinderMounted()
-            }
-        )
+        ZStack {
+            VeyoCameraViewfinderView(
+                previewLayer: controller.previewLayer,
+                photoEngine: viewModel.photoEngine,
+                previewState: controller.previewState,
+                isHDREnabled: controller.isHDREnabled,
+                showsPresetOverlay: controller.hasActivePreset,
+                onViewfinderMounted: {
+                    controller.startupMetrics.recordViewfinderMounted()
+                }
+            )
+            .allowsHitTesting(false)
+
+            Color.clear
+                .contentShape(Rectangle())
+                .gesture(
+                    SpatialTapGesture()
+                        .onEnded { value in
+                            let norm = CGPoint(
+                                x: min(max(value.location.x / max(1, size.width), 0), 1),
+                                y: min(max(value.location.y / max(1, size.height), 0), 1)
+                            )
+                            controller.tapToFocus(atNormalizedPoint: norm, lock: false)
+                        }
+                )
+                .simultaneousGesture(
+                    MagnificationGesture()
+                        .onChanged { value in
+                            controller.updatePinchZoom(scale: value)
+                        }
+                        .onEnded { _ in
+                            controller.beginPinchZoom()
+                        }
+                )
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 24)
+                        .onChanged { value in
+                            guard controller.focusPointNormalized != nil else { return }
+                            if !controller.isDraggingEV {
+                                controller.isDraggingEV = true
+                                evDragStartBias = controller.evBias
+                            }
+                            let deltaY = -Double(value.translation.height) / 140.0
+                            controller.adjustEVBias(evDragStartBias + deltaY * 2.0)
+                        }
+                        .onEnded { _ in
+                            controller.isDraggingEV = false
+                        }
+                )
+        }
         .frame(width: size.width, height: size.height)
         .clipped()
-        .contentShape(Rectangle())
-        .gesture(
-            SpatialTapGesture()
-                .onEnded { value in
-                    let norm = CGPoint(
-                        x: min(max(value.location.x / max(1, size.width), 0), 1),
-                        y: min(max(value.location.y / max(1, size.height), 0), 1)
-                    )
-                    controller.tapToFocus(atNormalizedPoint: norm, lock: false)
-                }
-        )
-        .simultaneousGesture(
-            MagnificationGesture()
-                .onChanged { value in
-                    controller.updatePinchZoom(scale: value)
-                }
-                .onEnded { _ in
-                    controller.beginPinchZoom()
-                }
-        )
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 24)
-                .onChanged { value in
-                    guard controller.focusPointNormalized != nil else { return }
-                    if !controller.isDraggingEV {
-                        controller.isDraggingEV = true
-                        evDragStartBias = controller.evBias
-                    }
-                    let deltaY = -Double(value.translation.height) / 140.0
-                    controller.adjustEVBias(evDragStartBias + deltaY * 2.0)
-                }
-                .onEnded { _ in
-                    controller.isDraggingEV = false
-                }
-        )
     }
 }
 

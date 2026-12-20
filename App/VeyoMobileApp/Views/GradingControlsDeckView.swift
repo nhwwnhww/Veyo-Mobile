@@ -261,6 +261,13 @@ struct GradingControlsDeckView: View {
     let onSetTrimStartToCurrent: () -> Void
     let onSetTrimEndToCurrent: () -> Void
     let onResetTrimRange: () -> Void
+    let activeFilmLookID: UUID?
+    let filmLookIntensity: Double
+    let filmLookPreserveBalance: Bool
+    let onSelectFilmLook: (VideoFilmLookPreset) -> Void
+    let onChangeFilmLookIntensity: (Double) -> Void
+    let onToggleFilmLookPreserveBalance: () -> Void
+    let onOpenSmartGrade: () -> Void
 
     @State private var activeMode: VideoDeckMode = .lut
     @Namespace private var videoDeckModeNamespace
@@ -271,7 +278,7 @@ struct GradingControlsDeckView: View {
     }
 
     private var hasAnyLUTChange: Bool {
-        grade.inputProfile != .off || grade.lookPresetID != nil
+        grade.inputProfile != .off || grade.lookPresetID != nil || activeFilmLookID != nil
     }
 
     private var isVideoTrimmed: Bool {
@@ -474,6 +481,51 @@ struct GradingControlsDeckView: View {
 
     private var videoLUTContent: some View {
         VStack(spacing: 10) {
+            // Row 0: Smart Auto-Grade & Balance-Preserve Toggle
+            HStack(spacing: 8) {
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    onOpenSmartGrade()
+                } label: {
+                    Label("智能调色", systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.onAccent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(VeyoTheme.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!isEnabled)
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onToggleFilmLookPreserveBalance()
+                } label: {
+                    Label(
+                        filmLookPreserveBalance ? "保留平衡" : "覆盖平衡",
+                        systemImage: filmLookPreserveBalance ? "lock.fill" : "lock.open"
+                    )
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(filmLookPreserveBalance ? VeyoTheme.accent : VeyoTheme.textSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        filmLookPreserveBalance ? VeyoTheme.accent.opacity(0.14) : VeyoTheme.controlSurface,
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule().stroke(
+                            filmLookPreserveBalance ? VeyoTheme.accent.opacity(0.6) : VeyoTheme.border,
+                            lineWidth: 1
+                        )
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(!isEnabled)
+
+                Spacer()
+            }
+
             // Row 1: Technical CST One-Tap Profile Switcher
             HStack(spacing: 6) {
                 ForEach(ColorInputProfile.allCases) { profile in
@@ -503,7 +555,7 @@ struct GradingControlsDeckView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     // None / No Look card
-                    let isNoneSelected = grade.lookPresetID == nil
+                    let isNoneSelected = grade.lookPresetID == nil && activeFilmLookID == nil
                     Button {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         onSelectLookPreset(nil)
@@ -529,6 +581,50 @@ struct GradingControlsDeckView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(!isEnabled)
+
+                    // 6 Modern Parametric Film Looks (macOS Parity)
+                    ForEach(VideoFilmLookPreset.builtInPresets) { preset in
+                        let isSelected = activeFilmLookID == preset.id
+                        let swatchColors = preset.swatchHexes.map { Color(hex: $0) }
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            onSelectFilmLook(preset)
+                        } label: {
+                            VStack(spacing: 5) {
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(
+                                        LinearGradient(
+                                            colors: swatchColors.isEmpty ? [VeyoTheme.accent] : swatchColors,
+                                            startPoint: .leading,
+                                            endPoint: .trailing
+                                        )
+                                    )
+                                    .frame(width: 60, height: 18)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .stroke(VeyoTheme.border.opacity(0.8), lineWidth: 0.75)
+                                    )
+
+                                Text(preset.name)
+                                    .font(.caption2.weight(isSelected ? .semibold : .medium))
+                                    .foregroundStyle(isSelected ? VeyoTheme.textPrimary : VeyoTheme.textSecondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.72)
+                                    .padding(.horizontal, 4)
+                            }
+                            .frame(width: 82, height: 54)
+                            .background(
+                                isSelected ? VeyoTheme.accent.opacity(0.14) : VeyoTheme.controlSurface,
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(isSelected ? VeyoTheme.accent : VeyoTheme.border, lineWidth: isSelected ? 1.5 : 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!isEnabled)
+                    }
 
                     // 5 Built-in Cinema Looks
                     ForEach(VideoBuiltInLook.allCases) { look in
@@ -645,17 +741,19 @@ struct GradingControlsDeckView: View {
                 .padding(.horizontal, 2)
             }
 
-            // Row 3: LUT Intensity Slider (0%–100%), always rendered to keep drawer height fixed
-            let hasActiveLook = grade.lookPresetID != nil
+            // Row 3: Film Look / LUT Intensity Slider (0%–100%), always rendered to keep drawer height fixed
+            let hasActiveFilmLook = activeFilmLookID != nil
+            let hasActiveLook = hasActiveFilmLook || grade.lookPresetID != nil
+            let activeIntensity = hasActiveFilmLook ? filmLookIntensity : grade.lutIntensity
             VStack(spacing: 4) {
                 HStack {
-                    Text("LUT 强度")
+                    Text(hasActiveFilmLook ? "风格强度" : "LUT 强度")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(VeyoTheme.textPrimary)
 
                     Spacer()
 
-                    Text("\(Int((grade.lutIntensity * 100).rounded()))%")
+                    Text("\(Int((activeIntensity * 100).rounded()))%")
                         .font(.system(size: 13, weight: .semibold, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(hasActiveLook ? VeyoTheme.accent : VeyoTheme.textMuted)
@@ -663,8 +761,14 @@ struct GradingControlsDeckView: View {
 
                 VeyoPrecisionSlider(
                     value: Binding(
-                        get: { grade.lutIntensity },
-                        set: { onChangeLUTIntensity($0) }
+                        get: { hasActiveFilmLook ? filmLookIntensity : grade.lutIntensity },
+                        set: { newVal in
+                            if hasActiveFilmLook {
+                                onChangeFilmLookIntensity(newVal)
+                            } else {
+                                onChangeLUTIntensity(newVal)
+                            }
+                        }
                     ),
                     range: 0.0...1.0,
                     step: 0.01,
@@ -1247,5 +1351,263 @@ private struct VideoTrimPanelView: View {
         let mins = totalSecs / 60
         let secs = totalSecs % 60
         return String(format: "%02d:%02d.%d", mins, secs, tenths)
+    }
+}
+
+// MARK: - Video Smart Auto-Grade Sheet (macOS Parity, Mobile Touch Redesign)
+
+struct VideoSmartGradeSheetView: View {
+    @Bindable var viewModel: DarkroomViewModel
+
+    var body: some View {
+        VStack(spacing: 14) {
+            // Header
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(VeyoTheme.accent)
+                    Text("视频智能调色")
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                }
+
+                if let analysis = viewModel.videoSmartGradeAnalysis {
+                    Label(analysis.sceneTag.displayName, systemImage: analysis.sceneTag.symbolName)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(VeyoTheme.accent.opacity(0.14), in: Capsule())
+                }
+
+                Spacer()
+
+                Button("取消") {
+                    viewModel.cancelVideoSmartGrade()
+                }
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(VeyoTheme.textSecondary)
+
+                Button("应用方案") {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    viewModel.commitVideoSmartGrade()
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(VeyoTheme.onAccent)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(
+                    viewModel.videoSmartGradeAnalysis != nil ? VeyoTheme.accent : VeyoTheme.controlSurface,
+                    in: Capsule()
+                )
+                .disabled(viewModel.videoSmartGradeAnalysis == nil || viewModel.isAnalyzingVideoSmartGrade)
+            }
+
+            if viewModel.isAnalyzingVideoSmartGrade {
+                VStack(spacing: 12) {
+                    ProgressView()
+                        .tint(VeyoTheme.accent)
+                        .scaleEffect(1.15)
+                    Text("正在分析视频光比与场景…")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                    Text("自动采样关键帧，结合 CST 色彩空间与人像/夜景语义特征生成方案")
+                        .font(.caption2)
+                        .foregroundStyle(VeyoTheme.textMuted)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.vertical, 32)
+            } else if let analysis = viewModel.videoSmartGradeAnalysis {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        // Diagnosis Tags
+                        if !analysis.diagnosisTags.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(analysis.diagnosisTags, id: \.self) { tag in
+                                        Text(tag)
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(VeyoTheme.textSecondary)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .background(VeyoTheme.controlSurface, in: Capsule())
+                                            .overlay(Capsule().stroke(VeyoTheme.border, lineWidth: 0.75))
+                                    }
+                                }
+                            }
+                        }
+
+                        // Optional lighting variance warning
+                        if let warning = analysis.lightingVarianceWarning {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(VeyoTheme.warningAmber)
+                                Text(warning)
+                                    .font(.caption2)
+                                    .foregroundStyle(VeyoTheme.textPrimary)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(VeyoTheme.warningAmber.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(VeyoTheme.warningAmber.opacity(0.45), lineWidth: 1)
+                            )
+                        }
+
+                        // Balance-only card
+                        let isBalanceSelected = viewModel.videoSmartGradeSelectedProposalID == "balance"
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            viewModel.selectVideoSmartGradeBalanceOnly()
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "dial.medium")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(isBalanceSelected ? VeyoTheme.accent : VeyoTheme.textSecondary)
+                                    .frame(width: 34, height: 34)
+                                    .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("仅基础平衡")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(VeyoTheme.textPrimary)
+                                    Text("仅修正曝光、白平衡与反差，不叠加胶片风格")
+                                        .font(.caption2)
+                                        .foregroundStyle(VeyoTheme.textSecondary)
+                                        .lineLimit(1)
+                                }
+
+                                Spacer()
+
+                                if isBalanceSelected {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(VeyoTheme.accent)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(
+                                isBalanceSelected ? VeyoTheme.accent.opacity(0.12) : VeyoTheme.controlSurface.opacity(0.75),
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(isBalanceSelected ? VeyoTheme.accent : VeyoTheme.border, lineWidth: isBalanceSelected ? 1.5 : 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+
+                        // 3 Scene-Matched Proposals
+                        VStack(spacing: 8) {
+                            ForEach(analysis.proposals) { proposal in
+                                let isSelected = viewModel.videoSmartGradeSelectedProposalID == proposal.id
+                                let swatchColors = proposal.swatchHexes.map { Color(hex: $0) }
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    viewModel.selectVideoSmartGradeProposal(proposal.id)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(
+                                                LinearGradient(
+                                                    colors: swatchColors.isEmpty ? [VeyoTheme.accent] : swatchColors,
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
+                                                )
+                                            )
+                                            .frame(width: 44, height: 34)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                    .stroke(VeyoTheme.border, lineWidth: 0.75)
+                                            )
+
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(proposal.title)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(VeyoTheme.textPrimary)
+                                            Text(proposal.subtitle)
+                                                .font(.caption2)
+                                                .foregroundStyle(VeyoTheme.textSecondary)
+                                                .lineLimit(2)
+                                        }
+
+                                        Spacer()
+
+                                        if isSelected {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .foregroundStyle(VeyoTheme.accent)
+                                        }
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 10)
+                                    .background(
+                                        isSelected ? VeyoTheme.accent.opacity(0.12) : VeyoTheme.controlSurface.opacity(0.75),
+                                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .stroke(isSelected ? VeyoTheme.accent : VeyoTheme.border, lineWidth: isSelected ? 1.5 : 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        // Intensity Slider & Preserve Balance Toggle (when a Look proposal is active)
+                        if let selectedID = viewModel.videoSmartGradeSelectedProposalID, selectedID != "balance" {
+                            VStack(spacing: 8) {
+                                HStack {
+                                    Text("风格强度")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(VeyoTheme.textPrimary)
+                                    Spacer()
+                                    Text("\(Int((viewModel.videoSmartGradeIntensity * 100).rounded()))%")
+                                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                        .monospacedDigit()
+                                        .foregroundStyle(VeyoTheme.accent)
+                                }
+
+                                VeyoPrecisionSlider(
+                                    value: Binding(
+                                        get: { viewModel.videoSmartGradeIntensity },
+                                        set: { viewModel.updateVideoSmartGradeIntensity($0) }
+                                    ),
+                                    range: 0.0...1.0,
+                                    step: 0.01,
+                                    showsTicks: false
+                                )
+
+                                Toggle(isOn: Binding(
+                                    get: { viewModel.videoSmartGradePreserveBalance },
+                                    set: { _ in viewModel.toggleVideoSmartGradePreserveBalance() }
+                                )) {
+                                    Text("保留自动平衡的曝光与白平衡")
+                                        .font(.caption)
+                                        .foregroundStyle(VeyoTheme.textSecondary)
+                                }
+                                .tint(VeyoTheme.accent)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(VeyoTheme.canvas.opacity(0.6), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(VeyoTheme.border, lineWidth: 1)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 18)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(VeyoTheme.surface.ignoresSafeArea())
     }
 }

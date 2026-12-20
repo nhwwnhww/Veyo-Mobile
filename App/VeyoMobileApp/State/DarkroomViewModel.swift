@@ -132,6 +132,15 @@ public final class DarkroomViewModel {
     public var videoSamplingContentAspect: CGFloat = 16.0 / 9.0
     public var isBeforeAfterHeld: Bool = false
     public var importedVideoLUTs: [ImportedVideoLUT] = []
+    public var activeVideoFilmLookID: UUID? = nil
+    public var videoFilmLookIntensity: Double = 0.85
+    public var videoFilmLookPreserveBalance: Bool = true
+    public var isVideoSmartGradeSheetPresented: Bool = false
+    public var isAnalyzingVideoSmartGrade: Bool = false
+    public var videoSmartGradeAnalysis: VideoSmartGradeAnalysis? = nil
+    public var videoSmartGradeSelectedProposalID: String? = nil
+    public var videoSmartGradeIntensity: Double = 0.80
+    public var videoSmartGradePreserveBalance: Bool = true
 
     // Photo Develop state
     public var photoGrade: PhotoGradeSettings = .default
@@ -289,6 +298,11 @@ public final class DarkroomViewModel {
     private var smartEnhanceBaselineBaseRecipe: PhotoPresetRecipe?
     private var smartEnhanceDidCommit: Bool = false
     private var smartEnhanceClipID: UUID?
+    private var videoFilmLookBaselineGrade: MobileGradeConfiguration?
+    private var videoSmartGradeTask: Task<Void, Never>?
+    private var videoSmartGradeBaselineGrade: MobileGradeConfiguration?
+    private var videoSmartGradeClipID: UUID?
+    private var videoSmartGradeDidCommit: Bool = false
     private var trimFilmstripTask: Task<Void, Never>?
     private var presetThumbnailSignature: String?
     private var photoRenderGeneration: Int = 0
@@ -766,6 +780,9 @@ public final class DarkroomViewModel {
         presetThumbnailSignature = nil
         isComputingAutoEnhance = false
         resetSmartEnhanceState(revertIfNeeded: false)
+        resetVideoSmartGradeState(revertIfNeeded: false)
+        activeVideoFilmLookID = nil
+        videoFilmLookBaselineGrade = nil
         isTransitioningVideoFrame = false
         gradesByClipID.removeAll()
         photoGradesByClipID.removeAll()
@@ -995,6 +1012,7 @@ public final class DarkroomViewModel {
             presetThumbTask?.cancel()
             presetThumbTask = nil
             resetSmartEnhanceState(revertIfNeeded: true)
+            resetVideoSmartGradeState(revertIfNeeded: true)
             developPreviewCache.removeAll()
             isTransitioningVideoFrame = false
             flushPendingPersist()
@@ -1671,6 +1689,9 @@ public final class DarkroomViewModel {
         presetThumbnailSignature = nil
         isComputingAutoEnhance = false
         resetSmartEnhanceState(revertIfNeeded: true)
+        resetVideoSmartGradeState(revertIfNeeded: true)
+        activeVideoFilmLookID = nil
+        videoFilmLookBaselineGrade = nil
         activeTab = .develop
 
         if item.assetType == .photo {
@@ -3070,6 +3091,16 @@ public final class DarkroomViewModel {
 
     public func setVideoLookPreset(_ presetID: String?) {
         let normalizedID = (presetID?.isEmpty == true) ? nil : presetID
+        let hadFilmLook = activeVideoFilmLookID != nil
+        activeVideoFilmLookID = nil
+        if hadFilmLook, let baseline = videoFilmLookBaselineGrade {
+            let preservedInput = grade.inputProfile
+            let preservedTrim = grade.trimRange
+            grade = baseline
+            grade.inputProfile = preservedInput
+            grade.trimRange = preservedTrim
+        }
+        videoFilmLookBaselineGrade = nil
         grade.lookPresetID = normalizedID
         if normalizedID != nil && grade.lutIntensity <= 1e-4 {
             grade.lutIntensity = 1.0
@@ -3091,12 +3122,262 @@ public final class DarkroomViewModel {
     }
 
     public func resetVideoLUT() {
+        let hadFilmLook = activeVideoFilmLookID != nil
+        activeVideoFilmLookID = nil
+        if hadFilmLook {
+            if let baseline = videoFilmLookBaselineGrade {
+                let preservedTrim = grade.trimRange
+                grade = baseline
+                grade.trimRange = preservedTrim
+            } else {
+                grade.basic = .default
+                grade.toneCurve = .default
+                grade.colorMixer = .default
+            }
+        }
+        videoFilmLookBaselineGrade = nil
         grade.inputProfile = .off
         grade.lookPresetID = nil
         grade.lutIntensity = 1.0
         if let selectedClipID { gradesByClipID[selectedClipID] = grade }
         renderer?.updateGrade(grade)
         persistActiveProject()
+    }
+
+    // MARK: - Modern Film Look Presets & Video Smart Auto-Grade (macOS Parity)
+
+    public func applyVideoFilmLook(_ preset: VideoFilmLookPreset) {
+        guard hasPlayableVideo else { return }
+        if activeVideoFilmLookID == nil {
+            videoFilmLookBaselineGrade = grade
+        }
+        let base = videoFilmLookBaselineGrade ?? grade
+        var updatedBase = base
+        updatedBase.inputProfile = grade.inputProfile
+        updatedBase.trimRange = grade.trimRange
+        updatedBase.pointColor = grade.pointColor
+        videoFilmLookBaselineGrade = updatedBase
+
+        activeVideoFilmLookID = preset.id
+        let nextGrade = preset.apply(
+            to: updatedBase,
+            intensity: videoFilmLookIntensity,
+            preserveBalance: videoFilmLookPreserveBalance
+        )
+        grade = nextGrade
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        renderer?.updateGrade(grade)
+        persistActiveProject()
+    }
+
+    public func updateVideoFilmLookIntensity(_ newValue: Double) {
+        let clamped = min(max(newValue, 0.0), 1.0)
+        videoFilmLookIntensity = clamped
+        guard let activeID = activeVideoFilmLookID,
+              let preset = VideoFilmLookPreset.preset(id: activeID) else { return }
+        let base = videoFilmLookBaselineGrade ?? grade
+        var updatedBase = base
+        updatedBase.inputProfile = grade.inputProfile
+        updatedBase.trimRange = grade.trimRange
+        updatedBase.pointColor = grade.pointColor
+        grade = preset.apply(
+            to: updatedBase,
+            intensity: clamped,
+            preserveBalance: videoFilmLookPreserveBalance
+        )
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        renderer?.updateGrade(grade)
+        schedulePersistActiveProject()
+    }
+
+    public func toggleVideoFilmLookPreserveBalance() {
+        videoFilmLookPreserveBalance.toggle()
+        guard let activeID = activeVideoFilmLookID,
+              let preset = VideoFilmLookPreset.preset(id: activeID) else { return }
+        let base = videoFilmLookBaselineGrade ?? grade
+        var updatedBase = base
+        updatedBase.inputProfile = grade.inputProfile
+        updatedBase.trimRange = grade.trimRange
+        updatedBase.pointColor = grade.pointColor
+        grade = preset.apply(
+            to: updatedBase,
+            intensity: videoFilmLookIntensity,
+            preserveBalance: videoFilmLookPreserveBalance
+        )
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        renderer?.updateGrade(grade)
+        persistActiveProject()
+    }
+
+    public func openVideoSmartGradeSheet() {
+        guard hasPlayableVideo, let clipID = selectedClipID else {
+            showToast("请先选择一个可播放的视频片段")
+            return
+        }
+        let resolvedAsset: AVAsset? = activePhotoAsset ?? activeSourceURL.map { AVURLAsset(url: $0) }
+        guard let asset = resolvedAsset else {
+            showToast("无法读取当前视频素材")
+            return
+        }
+
+        videoSmartGradeTask?.cancel()
+        let baseline = grade
+        videoSmartGradeBaselineGrade = baseline
+        videoSmartGradeClipID = clipID
+        videoSmartGradeDidCommit = false
+        videoSmartGradeAnalysis = nil
+        videoSmartGradeSelectedProposalID = nil
+        isAnalyzingVideoSmartGrade = true
+        isVideoSmartGradeSheetPresented = true
+
+        let bounds = baseline.trimRange.resolved(forDuration: durationSeconds)
+        let trimStart = bounds.start
+        let trimEnd: Double? = durationSeconds > 0 ? bounds.end : nil
+        let assetBox = SendableAVAssetBox(asset: asset)
+
+        videoSmartGradeTask = Task.detached(priority: .userInitiated) {
+            guard let targetAsset = assetBox.asset else { return }
+            let analysis = await VideoSmartGradeAnalyzer.analyzeClip(
+                clipID: clipID,
+                asset: targetAsset,
+                trimStartSeconds: trimStart,
+                trimEndSeconds: trimEnd,
+                baseGrade: baseline
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self,
+                      self.videoSmartGradeClipID == clipID,
+                      self.isVideoSmartGradeSheetPresented else { return }
+                self.isAnalyzingVideoSmartGrade = false
+                self.videoSmartGradeAnalysis = analysis
+                if let first = analysis.proposals.first {
+                    self.selectVideoSmartGradeProposal(first.id)
+                } else {
+                    self.selectVideoSmartGradeBalanceOnly()
+                }
+            }
+        }
+    }
+
+    public func selectVideoSmartGradeBalanceOnly() {
+        guard let analysis = videoSmartGradeAnalysis else { return }
+        videoSmartGradeSelectedProposalID = "balance"
+        applyVideoSmartGradePreview(analysis.balanceGrade)
+    }
+
+    public func selectVideoSmartGradeProposal(_ proposalID: String) {
+        guard let analysis = videoSmartGradeAnalysis,
+              let proposal = analysis.proposals.first(where: { $0.id == proposalID }),
+              let preset = VideoFilmLookPreset.preset(id: proposal.presetID) else { return }
+        videoSmartGradeSelectedProposalID = proposal.id
+        videoSmartGradeIntensity = proposal.defaultIntensity
+        let preview = VideoSmartGradePredictor.blendProposal(
+            balanceGrade: analysis.balanceGrade,
+            preset: preset,
+            intensity: videoSmartGradeIntensity,
+            preserveBalance: videoSmartGradePreserveBalance
+        )
+        applyVideoSmartGradePreview(preview)
+    }
+
+    public func updateVideoSmartGradeIntensity(_ value: Double) {
+        let clamped = min(max(value, 0.0), 1.0)
+        videoSmartGradeIntensity = clamped
+        reapplySelectedVideoSmartGradeProposal()
+    }
+
+    public func toggleVideoSmartGradePreserveBalance() {
+        videoSmartGradePreserveBalance.toggle()
+        reapplySelectedVideoSmartGradeProposal()
+    }
+
+    public func commitVideoSmartGrade() {
+        guard videoSmartGradeAnalysis != nil else {
+            cancelVideoSmartGrade()
+            return
+        }
+        videoSmartGradeDidCommit = true
+        if let analysis = videoSmartGradeAnalysis,
+           let selectedID = videoSmartGradeSelectedProposalID,
+           selectedID != "balance",
+           let proposal = analysis.proposals.first(where: { $0.id == selectedID }) {
+            activeVideoFilmLookID = proposal.presetID
+            videoFilmLookIntensity = videoSmartGradeIntensity
+            videoFilmLookPreserveBalance = videoSmartGradePreserveBalance
+            videoFilmLookBaselineGrade = analysis.balanceGrade
+        } else {
+            activeVideoFilmLookID = nil
+            videoFilmLookBaselineGrade = nil
+        }
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        renderer?.updateGrade(grade)
+        persistActiveProject()
+        isVideoSmartGradeSheetPresented = false
+        cleanupVideoSmartGradeSession()
+        showToast("已应用智能调色方案")
+    }
+
+    public func cancelVideoSmartGrade() {
+        isVideoSmartGradeSheetPresented = false
+        resetVideoSmartGradeState(revertIfNeeded: true)
+    }
+
+    public func handleVideoSmartGradeSheetDismissed() {
+        if !videoSmartGradeDidCommit {
+            resetVideoSmartGradeState(revertIfNeeded: true)
+        } else {
+            cleanupVideoSmartGradeSession()
+        }
+    }
+
+    private func reapplySelectedVideoSmartGradeProposal() {
+        guard let analysis = videoSmartGradeAnalysis,
+              let selectedID = videoSmartGradeSelectedProposalID,
+              selectedID != "balance",
+              let proposal = analysis.proposals.first(where: { $0.id == selectedID }),
+              let preset = VideoFilmLookPreset.preset(id: proposal.presetID) else { return }
+        let preview = VideoSmartGradePredictor.blendProposal(
+            balanceGrade: analysis.balanceGrade,
+            preset: preset,
+            intensity: videoSmartGradeIntensity,
+            preserveBalance: videoSmartGradePreserveBalance
+        )
+        applyVideoSmartGradePreview(preview)
+    }
+
+    private func applyVideoSmartGradePreview(_ previewGrade: MobileGradeConfiguration) {
+        grade = previewGrade
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        renderer?.updateGrade(grade)
+    }
+
+    private func resetVideoSmartGradeState(revertIfNeeded: Bool) {
+        videoSmartGradeTask?.cancel()
+        videoSmartGradeTask = nil
+        if revertIfNeeded,
+           !videoSmartGradeDidCommit,
+           let baseline = videoSmartGradeBaselineGrade,
+           let clipID = videoSmartGradeClipID {
+            gradesByClipID[clipID] = baseline
+            if selectedClipID == clipID {
+                grade = baseline
+                renderer?.updateGrade(baseline)
+            }
+        }
+        isVideoSmartGradeSheetPresented = false
+        isAnalyzingVideoSmartGrade = false
+        cleanupVideoSmartGradeSession()
+    }
+
+    private func cleanupVideoSmartGradeSession() {
+        videoSmartGradeTask?.cancel()
+        videoSmartGradeTask = nil
+        videoSmartGradeAnalysis = nil
+        videoSmartGradeSelectedProposalID = nil
+        videoSmartGradeBaselineGrade = nil
+        videoSmartGradeClipID = nil
+        videoSmartGradeDidCommit = false
     }
 
     public func importCubeLUTs(from urls: [URL]) {

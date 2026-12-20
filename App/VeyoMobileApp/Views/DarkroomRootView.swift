@@ -167,6 +167,14 @@ struct DarkroomRootView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
+        .sheet(
+            isPresented: $viewModel.isVideoSmartGradeSheetPresented,
+            onDismiss: { viewModel.handleVideoSmartGradeSheetDismissed() }
+        ) {
+            VideoSmartGradeSheetView(viewModel: viewModel)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
         .alert("提示", isPresented: Binding(
             get: { viewModel.importErrorMessage != nil || viewModel.engineStartupError != nil },
             set: { if !$0 { viewModel.importErrorMessage = nil; viewModel.engineStartupError = nil } }
@@ -346,7 +354,14 @@ struct DarkroomRootView: View {
                 onScrubEnd: { viewModel.endScrubbing(at: $0) },
                 onSetTrimStartToCurrent: { viewModel.setVideoTrimStartToCurrentTime() },
                 onSetTrimEndToCurrent: { viewModel.setVideoTrimEndToCurrentTime() },
-                onResetTrimRange: { viewModel.resetVideoTrimRange() }
+                onResetTrimRange: { viewModel.resetVideoTrimRange() },
+                activeFilmLookID: viewModel.activeVideoFilmLookID,
+                filmLookIntensity: viewModel.videoFilmLookIntensity,
+                filmLookPreserveBalance: viewModel.videoFilmLookPreserveBalance,
+                onSelectFilmLook: { viewModel.applyVideoFilmLook($0) },
+                onChangeFilmLookIntensity: { viewModel.updateVideoFilmLookIntensity($0) },
+                onToggleFilmLookPreserveBalance: { viewModel.toggleVideoFilmLookPreserveBalance() },
+                onOpenSmartGrade: { viewModel.openVideoSmartGradeSheet() }
             )
             .padding(.horizontal, 12)
             .padding(.bottom, 6)

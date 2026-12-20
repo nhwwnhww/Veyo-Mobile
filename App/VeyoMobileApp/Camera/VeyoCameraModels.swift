@@ -1,0 +1,239 @@
+import Foundation
+import VeyoMobileCore
+
+/// Shooting mode: beginner-friendly Auto mode vs. Pro manual control mode.
+public enum CameraShootingMode: String, CaseIterable, Identifiable, Sendable {
+    case auto
+    case pro
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .auto: "普通"
+        case .pro: "专业"
+        }
+    }
+}
+
+/// Photo capture file format.
+public enum CameraCaptureFormat: String, CaseIterable, Identifiable, Sendable {
+    case heif
+    case raw
+    case live
+
+    public var id: String { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .heif: "HEIF"
+        case .raw: "RAW"
+        case .live: "LIVE"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .heif: "HEIF 高效原片"
+        case .raw: "Apple ProRAW"
+        case .live: "实况照片 Live"
+        }
+    }
+
+    public var fileExtension: String {
+        switch self {
+        case .heif: "heic"
+        case .raw: "dng"
+        case .live: "heic"
+        }
+    }
+}
+
+/// Viewfinder framing aspect ratio guide (non-destructive crop or framing guide).
+public enum CameraAspectRatio: String, CaseIterable, Identifiable, Sendable {
+    case fourThree
+    case threeTwo
+    case sixteenNine
+    case square
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .fourThree: "4:3"
+        case .threeTwo: "3:2"
+        case .sixteenNine: "16:9"
+        case .square: "1:1"
+        }
+    }
+
+    /// Portrait width / height ratio (e.g. 4:3 vertical photo is 3/4 = 0.75).
+    public var portraitWidthOverHeight: CGFloat {
+        switch self {
+        case .fourThree: 3.0 / 4.0
+        case .threeTwo: 2.0 / 3.0
+        case .sixteenNine: 9.0 / 16.0
+        case .square: 1.0
+        }
+    }
+
+    public var photoCropAspect: PhotoCropAspectRatio {
+        switch self {
+        case .fourThree: .fourThree
+        case .threeTwo: .threeTwo
+        case .sixteenNine: .sixteenNine
+        case .square: .oneOne
+        }
+    }
+}
+
+/// Flash mode for still capture.
+public enum CameraFlashMode: String, CaseIterable, Identifiable, Sendable {
+    case auto
+    case on
+    case off
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .auto: "自动"
+        case .on: "开启"
+        case .off: "关闭"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .auto: "bolt.badge.automatic"
+        case .on: "bolt.fill"
+        case .off: "bolt.slash"
+        }
+    }
+
+    public var next: CameraFlashMode {
+        switch self {
+        case .auto: .on
+        case .on: .off
+        case .off: .auto
+        }
+    }
+}
+
+/// Preset category tab in the camera's live preset drawer.
+public enum CameraPresetCategory: String, CaseIterable, Identifiable, Sendable {
+    case builtIn
+    case user
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .builtIn: "微影胶片"
+        case .user: "我的预设"
+        }
+    }
+}
+
+/// Active Pro-mode manual adjustment parameter.
+public enum CameraProParameter: String, CaseIterable, Identifiable, Sendable {
+    case ev
+    case iso
+    case shutter
+    case whiteBalance
+    case focus
+
+    public var id: String { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .ev: "EV"
+        case .iso: "ISO"
+        case .shutter: "快门"
+        case .whiteBalance: "色温"
+        case .focus: "对焦"
+        }
+    }
+}
+
+/// Preset lens zoom stop shown in the viewfinder lens strip.
+public struct CameraZoomPreset: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let label: String
+    public let displayFactor: CGFloat
+    public let deviceZoomFactor: CGFloat
+
+    public init(id: String, label: String, displayFactor: CGFloat, deviceZoomFactor: CGFloat) {
+        self.id = id
+        self.label = label
+        self.displayFactor = displayFactor
+        self.deviceZoomFactor = deviceZoomFactor
+    }
+}
+
+/// Simulated / depth-assisted portrait aperture stops (when device supports depth data delivery).
+public enum CameraApertureStop: Double, CaseIterable, Identifiable, Sendable {
+    case f1_4 = 1.4
+    case f1_8 = 1.8
+    case f2_0 = 2.0
+    case f2_8 = 2.8
+    case f4_0 = 4.0
+    case f5_6 = 5.6
+    case f8_0 = 8.0
+
+    public var id: Double { rawValue }
+
+    public var label: String {
+        String(format: "f/%.1f", rawValue)
+    }
+}
+
+/// Live telemetry readout from the active camera device.
+public struct CameraTelemetry: Equatable, Sendable {
+    public var iso: Float = 100
+    public var shutterSeconds: Double = 1.0 / 120.0
+    public var lensAperture: Float = 1.78
+    public var whiteBalanceKelvin: Double = 5200
+    public var lensPosition: Float = 0.5
+    public var evBias: Float = 0
+
+    public var formattedShutter: String {
+        guard shutterSeconds > 0 else { return "AUTO" }
+        if shutterSeconds >= 0.5 {
+            return String(format: "%.1f\"", shutterSeconds)
+        }
+        let denom = max(1, Int((1.0 / shutterSeconds).rounded()))
+        return "1/\(denom)s"
+    }
+
+    public var formattedAperture: String {
+        guard lensAperture > 0 else { return "f/1.8" }
+        return String(format: "f/%.1f", lensAperture)
+    }
+}
+
+/// Result returned after a capture is saved to Photos and indexed into a Veyo project.
+public struct CameraLastCapture: Identifiable, Sendable {
+    public let id: UUID
+    public let projectID: UUID
+    public let entryID: UUID
+    public let localIdentifier: String
+    public let filename: String
+    public let formatLabel: String
+
+    public init(
+        id: UUID = UUID(),
+        projectID: UUID,
+        entryID: UUID,
+        localIdentifier: String,
+        filename: String,
+        formatLabel: String
+    ) {
+        self.id = id
+        self.projectID = projectID
+        self.entryID = entryID
+        self.localIdentifier = localIdentifier
+        self.filename = filename
+        self.formatLabel = formatLabel
+    }
+}

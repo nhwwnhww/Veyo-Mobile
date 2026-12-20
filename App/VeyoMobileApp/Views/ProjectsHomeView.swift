@@ -80,6 +80,7 @@ struct ProjectsHomeView: View {
     @State private var handoffProject: VeyoProject?
     @State private var isShowingLANSyncSheet = false
     @State private var activeSafariBookmark: InspirationBookmark?
+    @State private var isShowingCamera = false
     @ObservedObject private var lanSync: MobileLANSyncManager
     @Namespace private var filterPillNamespace
     @Namespace private var bottomTabNamespace
@@ -152,6 +153,9 @@ struct ProjectsHomeView: View {
         .fullScreenCover(item: $activeSafariBookmark) { bookmark in
             InAppSafariView(url: bookmark.url)
                 .ignoresSafeArea()
+        }
+        .fullScreenCover(isPresented: $isShowingCamera) {
+            VeyoCameraView(viewModel: viewModel)
         }
         .onAppear {
             lanSync.start()
@@ -344,34 +348,29 @@ struct ProjectsHomeView: View {
     }
 
     private var homeBottomTabBar: some View {
-        HStack(spacing: 8) {
-            ForEach(HomeRootTab.allCases) { tab in
-                let isSelected = activeRootTab == tab
-                Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                        activeRootTab = tab
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: isSelected ? tab.activeSystemImage : tab.systemImage)
-                            .font(.system(size: 14, weight: .semibold))
-                        Text(tab.title)
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .foregroundStyle(isSelected ? VeyoTheme.accent : VeyoTheme.textSecondary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background {
-                        if isSelected {
-                            Capsule()
-                                .fill(VeyoTheme.accent.opacity(0.14))
-                                .matchedGeometryEffect(id: "homeBottomTabPill", in: bottomTabNamespace)
-                        }
-                    }
-                    .contentShape(Rectangle())
+        HStack(spacing: 10) {
+            homeTabButton(.develop)
+
+            Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                isShowingCamera = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "camera.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("相机")
+                        .font(.subheadline.weight(.bold))
                 }
-                .buttonStyle(.plain)
+                .foregroundStyle(VeyoTheme.onAccent)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(VeyoTheme.accent, in: Capsule())
+                .shadow(color: VeyoTheme.accent.opacity(0.28), radius: 8, y: 2)
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("打开微影相机")
+
+            homeTabButton(.inspiration)
         }
         .padding(.horizontal, 14)
         .padding(.top, 8)
@@ -385,6 +384,34 @@ struct ProjectsHomeView: View {
                 .fill(VeyoTheme.border)
                 .frame(height: 0.75)
         }
+    }
+
+    private func homeTabButton(_ tab: HomeRootTab) -> some View {
+        let isSelected = activeRootTab == tab
+        return Button {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                activeRootTab = tab
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: isSelected ? tab.activeSystemImage : tab.systemImage)
+                    .font(.system(size: 14, weight: .semibold))
+                Text(tab.title)
+                    .font(.subheadline.weight(.semibold))
+            }
+            .foregroundStyle(isSelected ? VeyoTheme.accent : VeyoTheme.textSecondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .background {
+                if isSelected {
+                    Capsule()
+                        .fill(VeyoTheme.accent.opacity(0.14))
+                        .matchedGeometryEffect(id: "homeBottomTabPill", in: bottomTabNamespace)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var headerBar: some View {

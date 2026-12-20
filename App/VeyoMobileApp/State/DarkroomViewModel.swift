@@ -586,6 +586,128 @@ public final class DarkroomViewModel {
         refreshProjectsList()
     }
 
+    // MARK: - Built-In Camera Album Integration
+
+    public var photoWorkflowProjects: [VeyoProject] {
+        projects.filter { $0.workflowMode == .photo }
+    }
+
+    public func ensureDefaultCameraProject() -> VeyoProject {
+        if let existing = projects.first(where: { $0.workflowMode == .photo && $0.name == "微影相机" }) {
+            return existing
+        }
+        if let created = ProjectStore.createProject(name: "微影相机", workflowMode: .photo) {
+            refreshProjectsList()
+            return created
+        }
+        if let fallback = projects.first(where: { $0.workflowMode == .photo }) {
+            return fallback
+        }
+        let emergency = VeyoProject(name: "微影相机", workflowMode: .photo)
+        ProjectStore.saveProject(emergency)
+        refreshProjectsList()
+        return emergency
+    }
+
+    @discardableResult
+    public func recordCameraCapture(
+        projectID: UUID,
+        localIdentifier: String,
+        filename: String,
+        photoGrade: PhotoGradeSettings,
+        thumbnail: UIImage?,
+        specBadge: String?
+    ) -> UUID? {
+        var targetProject: VeyoProject?
+        if let current = activeProject, current.id == projectID {
+            targetProject = buildUpdatedProjectSnapshot() ?? current
+        } else {
+            targetProject = ProjectStore.loadProjects().first(where: { $0.id == projectID })
+                ?? projects.first(where: { $0.id == projectID })
+        }
+        guard var project = targetProject else { return nil }
+
+        let now = Date()
+        let isEdited = photoGrade.isEdited
+        let entry = ProjectMediaEntry(
+            assetType: .photo,
+            source: .photoLibrary(localIdentifier: localIdentifier, filename: filename),
+            captureDate: now,
+            importedDate: now,
+            rating: 0,
+            grade: .default,
+            photoGrade: photoGrade,
+            editedAt: isEdited ? now : nil,
+            ratingUpdatedAt: nil,
+            gradeUpdatedAt: isEdited ? now : nil,
+            lastModifiedByDeviceID: isEdited ? lanSync.deviceID : nil,
+            lastPlayheadSeconds: 0,
+            cachedDurationSeconds: nil,
+            cachedSpecBadge: specBadge
+        )
+
+        project.entries.insert(entry, at: 0)
+        project.coverEntryID = entry.id
+        project.updatedAt = now
+
+        if let thumbnail {
+            ProjectStore.saveThumbnail(thumbnail, projectID: projectID, entryID: entry.id)
+        }
+        ProjectStore.saveProject(project)
+        lanSync.scheduleSilentAutoPush(project: project)
+
+        if activeProject?.id == projectID {
+            activeProject = project
+            let virtualURL = URL(fileURLWithPath: "/photos/\(localIdentifier)/\(filename)")
+            let formatBadge = specBadge ?? PhotoSupportedFormats.formatBadge(
+                forFileExtension: (filename as NSString).pathExtension
+            )
+            let binItem = MediaBinItem(
+                id: entry.id,
+                url: virtualURL,
+                filename: filename,
+                containerKind: .standardVideo,
+                assetType: .photo,
+                captureDate: now,
+                importedDate: now,
+                rating: 0,
+                metadata: nil,
+                fileSizeBytes: nil,
+                isTemporaryCopy: false,
+                scopeRootID: nil,
+                availability: .available,
+                relativePath: nil,
+                bookmarkData: nil,
+                folderBookmarkKey: nil,
+                photoLocalIdentifier: localIdentifier,
+                photoFormatBadge: formatBadge
+            )
+            mediaItems.insert(binItem, at: 0)
+            photoGradesByClipID[entry.id] = photoGrade
+            if let specBadge {
+                photoSpecByClipID[entry.id] = specBadge
+            }
+            if let thumbnail {
+                thumbnails[entry.id] = thumbnail
+            }
+        }
+
+        refreshProjectsList()
+        return entry.id
+    }
+
+    public func openCapturedPhotoInDarkroom(projectID: UUID, entryID: UUID) async {
+        if activeProject?.id != projectID {
+            let target = projects.first(where: { $0.id == projectID })
+                ?? ProjectStore.loadProjects().first(where: { $0.id == projectID })
+            guard let target else { return }
+            openProject(target)
+        }
+        if let item = mediaItems.first(where: { $0.id == entryID }) {
+            await selectAndDevelop(item: item)
+        }
+    }
+
     public func openProject(_ project: VeyoProject) {
         if activeProject != nil {
             closeActiveProject(saveFirst: true)

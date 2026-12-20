@@ -173,6 +173,12 @@ public final class DarkroomViewModel {
     public var presetThumbnailsClipID: UUID?
     public var cachedAutoEnhanceRecipe: PhotoPresetRecipe?
     public var isComputingAutoEnhance: Bool = false
+    public var isSmartEnhanceSheetPresented: Bool = false
+    public var isAnalyzingSmartEnhance: Bool = false
+    public var smartEnhanceSession: AutoEnhanceSessionResult?
+    public var smartEnhanceSelectedStyleID: String?
+    public var smartEnhanceIntensity: Double = 0.90
+    public var smartEnhanceThumbnails: [String: UIImage] = [:]
 
     public var isFullscreenPreviewPresented: Bool = false
     public var isDevelopDrawerExpanded: Bool = false
@@ -267,6 +273,11 @@ public final class DarkroomViewModel {
     @ObservationIgnored private let photoRenderQueue = DispatchQueue(label: "com.veyo.mobile.photoRender", qos: .userInteractive)
     private var activePresetBaseRecipe: PhotoPresetRecipe?
     private var presetThumbTask: Task<Void, Never>?
+    private var smartEnhanceTask: Task<Void, Never>?
+    private var smartEnhanceBaselineGrade: PhotoGradeSettings?
+    private var smartEnhanceBaselineBaseRecipe: PhotoPresetRecipe?
+    private var smartEnhanceDidCommit: Bool = false
+    private var smartEnhanceClipID: UUID?
     private var trimFilmstripTask: Task<Void, Never>?
     private var presetThumbnailSignature: String?
     private var photoRenderGeneration: Int = 0
@@ -743,6 +754,7 @@ public final class DarkroomViewModel {
         activePresetBaseRecipe = nil
         presetThumbnailSignature = nil
         isComputingAutoEnhance = false
+        resetSmartEnhanceState(revertIfNeeded: false)
         isTransitioningVideoFrame = false
         gradesByClipID.removeAll()
         photoGradesByClipID.removeAll()
@@ -956,6 +968,7 @@ public final class DarkroomViewModel {
             activeDevelopLoadTask = nil
             presetThumbTask?.cancel()
             presetThumbTask = nil
+            resetSmartEnhanceState(revertIfNeeded: true)
             developPreviewCache.removeAll()
             isTransitioningVideoFrame = false
             flushPendingPersist()
@@ -1623,6 +1636,7 @@ public final class DarkroomViewModel {
         activePresetBaseRecipe = nil
         presetThumbnailSignature = nil
         isComputingAutoEnhance = false
+        resetSmartEnhanceState(revertIfNeeded: true)
         activeTab = .develop
 
         if item.assetType == .photo {
@@ -3397,33 +3411,171 @@ public final class DarkroomViewModel {
     }
 
     public func applyAutoEnhancePreset() {
-        guard let proxy = activePhotoProxy, let clipID = selectedClipID else { return }
-        if let cached = cachedAutoEnhanceRecipe {
-            activePresetBaseRecipe = cached
-            photoGrade.applyPresetRecipe(cached, presetID: PhotoPreset.autoEnhanceID, intensity: 1.0)
-            photoGradesByClipID[clipID] = photoGrade
-            refreshPhotoPreview()
-            schedulePersistActiveProject()
+        openSmartEnhanceSheet()
+    }
+
+    public func openSmartEnhanceSheet() {
+        guard activeAssetType == .photo,
+              let proxy = activePhotoProxy,
+              let clipID = selectedClipID,
+              activePhotoProxyClipID == clipID else {
             return
         }
 
-        guard !isComputingAutoEnhance else { return }
-        isComputingAutoEnhance = true
+        smartEnhanceTask?.cancel()
+        smartEnhanceBaselineGrade = photoGrade
+        smartEnhanceBaselineBaseRecipe = activePresetBaseRecipe
+        smartEnhanceDidCommit = false
+        smartEnhanceClipID = clipID
+
+        isSmartEnhanceSheetPresented = true
+        isAnalyzingSmartEnhance = true
+        smartEnhanceSession = nil
+        smartEnhanceSelectedStyleID = nil
+        smartEnhanceIntensity = 0.90
+        smartEnhanceThumbnails = [:]
+
+        let hasPortrait = photoGrade.masks.contains { $0.kind == .people }
+        let hasSky = photoGrade.masks.contains { $0.kind == .sky }
+        let baselineGrade = photoGrade
         let engine = photoEngine
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let recipe = engine.computeAutoEnhanceRecipe(for: proxy)
+
+        smartEnhanceTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let session = engine.analyzeAndRecommendAutoStyles(
+                for: proxy,
+                hasPortrait: hasPortrait,
+                hasSky: hasSky
+            )
+            if Task.isCancelled { return }
+
             await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.isComputingAutoEnhance = false
-                guard self.selectedClipID == clipID else { return }
-                self.cachedAutoEnhanceRecipe = recipe
-                self.activePresetBaseRecipe = recipe
-                self.photoGrade.applyPresetRecipe(recipe, presetID: PhotoPreset.autoEnhanceID, intensity: 1.0)
-                self.photoGradesByClipID[clipID] = self.photoGrade
-                self.refreshPhotoPreview()
-                self.schedulePersistActiveProject()
+                guard let self,
+                      self.isSmartEnhanceSheetPresented,
+                      self.smartEnhanceClipID == clipID,
+                      self.selectedClipID == clipID else { return }
+                self.smartEnhanceSession = session
+                self.smartEnhanceIntensity = session.defaultIntensity
+                self.isAnalyzingSmartEnhance = false
+                if let first = session.recommendations.first {
+                    self.smartEnhanceSelectedStyleID = first.id
+                    self.applySmartEnhancePreview(recommendation: first, intensity: session.defaultIntensity)
+                }
+            }
+
+            guard let baseCI = engine.makePresetPreviewBase(from: proxy, maxLongEdge: 220) else { return }
+            for rec in session.recommendations {
+                if Task.isCancelled { return }
+                var previewGrade = baselineGrade
+                previewGrade.applyPresetRecipe(
+                    rec.synthesizedRecipe,
+                    presetID: PhotoPreset.autoEnhanceID,
+                    intensity: session.defaultIntensity
+                )
+                let box = SendableCGImageBox(image: engine.renderPresetThumbnailCGImage(baseCI: baseCI, grade: previewGrade))
+                await MainActor.run { [weak self] in
+                    guard let self,
+                          self.isSmartEnhanceSheetPresented,
+                          self.smartEnhanceClipID == clipID,
+                          let cgImage = box.image else { return }
+                    self.smartEnhanceThumbnails[rec.id] = UIImage(cgImage: cgImage)
+                }
             }
         }
+    }
+
+    public func selectSmartEnhanceStyle(_ styleID: String) {
+        guard let recommendation = smartEnhanceSession?.recommendations.first(where: { $0.id == styleID }) else {
+            return
+        }
+        smartEnhanceSelectedStyleID = styleID
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        applySmartEnhancePreview(recommendation: recommendation, intensity: smartEnhanceIntensity)
+    }
+
+    public func updateSmartEnhanceIntensity(_ value: Double) {
+        let clamped = min(max(value, 0.0), 1.0)
+        smartEnhanceIntensity = clamped
+        guard let selectedID = smartEnhanceSelectedStyleID,
+              let recommendation = smartEnhanceSession?.recommendations.first(where: { $0.id == selectedID }) else {
+            return
+        }
+        applySmartEnhancePreview(recommendation: recommendation, intensity: clamped)
+    }
+
+    public func commitSmartEnhance() {
+        guard let selectedID = smartEnhanceSelectedStyleID,
+              let recommendation = smartEnhanceSession?.recommendations.first(where: { $0.id == selectedID }) else {
+            cancelSmartEnhance()
+            return
+        }
+        smartEnhanceDidCommit = true
+        cachedAutoEnhanceRecipe = recommendation.synthesizedRecipe
+        activePresetBaseRecipe = recommendation.synthesizedRecipe
+        schedulePersistActiveProject()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        showToast("已应用「\(recommendation.name)」")
+        isSmartEnhanceSheetPresented = false
+        cleanupSmartEnhanceSession()
+    }
+
+    public func cancelSmartEnhance() {
+        revertSmartEnhanceBaseline()
+        isSmartEnhanceSheetPresented = false
+        cleanupSmartEnhanceSession()
+    }
+
+    public func handleSmartEnhanceSheetDismissed() {
+        if !smartEnhanceDidCommit {
+            revertSmartEnhanceBaseline()
+        }
+        cleanupSmartEnhanceSession()
+    }
+
+    private func applySmartEnhancePreview(recommendation: AutoStyleRecommendation, intensity: Double) {
+        guard let clipID = smartEnhanceClipID, selectedClipID == clipID else { return }
+        let clamped = min(max(intensity, 0.0), 1.0)
+        var next = smartEnhanceBaselineGrade ?? photoGrade
+        next.applyPresetRecipe(
+            recommendation.synthesizedRecipe,
+            presetID: PhotoPreset.autoEnhanceID,
+            intensity: clamped
+        )
+        photoGrade = next
+        photoGradesByClipID[clipID] = next
+        activePresetBaseRecipe = recommendation.synthesizedRecipe
+        refreshPhotoPreview()
+    }
+
+    private func revertSmartEnhanceBaseline() {
+        guard let baseline = smartEnhanceBaselineGrade,
+              let clipID = smartEnhanceClipID else { return }
+        photoGradesByClipID[clipID] = baseline
+        if selectedClipID == clipID {
+            photoGrade = baseline
+            activePresetBaseRecipe = smartEnhanceBaselineBaseRecipe
+            refreshPhotoPreview()
+        }
+    }
+
+    private func resetSmartEnhanceState(revertIfNeeded: Bool) {
+        if revertIfNeeded && isSmartEnhanceSheetPresented && !smartEnhanceDidCommit {
+            revertSmartEnhanceBaseline()
+        }
+        isSmartEnhanceSheetPresented = false
+        cleanupSmartEnhanceSession()
+    }
+
+    private func cleanupSmartEnhanceSession() {
+        smartEnhanceTask?.cancel()
+        smartEnhanceTask = nil
+        isAnalyzingSmartEnhance = false
+        smartEnhanceSession = nil
+        smartEnhanceSelectedStyleID = nil
+        smartEnhanceThumbnails = [:]
+        smartEnhanceBaselineGrade = nil
+        smartEnhanceBaselineBaseRecipe = nil
+        smartEnhanceClipID = nil
+        smartEnhanceDidCommit = false
     }
 
     public func applyPhotoPreset(_ preset: PhotoPreset) {

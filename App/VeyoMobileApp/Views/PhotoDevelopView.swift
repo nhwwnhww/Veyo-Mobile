@@ -125,6 +125,15 @@ struct PhotoDevelopView: View {
         } message: {
             Text("将当前照片的色彩、曲线、混色器与氛围效果存为可复用预设。")
         }
+        .sheet(
+            isPresented: $viewModel.isSmartEnhanceSheetPresented,
+            onDismiss: { viewModel.handleSmartEnhanceSheetDismissed() }
+        ) {
+            SmartEnhanceSheetView(viewModel: viewModel)
+                .presentationDetents([.height(340)])
+                .presentationBackgroundInteraction(.enabled)
+                .presentationDragIndicator(.visible)
+        }
     }
 
     // MARK: - Header

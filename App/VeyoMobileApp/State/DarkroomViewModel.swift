@@ -5654,7 +5654,7 @@ public final class DarkroomViewModel {
         selectedWorkspaceClipID = id
     }
 
-    public func appendMediaItemsToWorkspace(_ ids: [UUID]) {
+    public func appendMediaItemsToWorkspace(_ ids: [UUID], showConfirmationToast: Bool = false) {
         let itemsToAdd = ids.compactMap { id in
             mediaItems.first(where: { $0.id == id && ($0.assetType == .photo || $0.containerKind != .canonCRM) })
         }
@@ -5708,6 +5708,9 @@ public final class DarkroomViewModel {
             self.schedulePersistActiveProject()
             self.generateWorkspaceFilmstripsIfNeeded()
             self.renderWorkspaceFrameAtPlayhead(accurate: true)
+            if showConfirmationToast {
+                self.showToast("已将 \(newClips.count) 个素材加入时间轴")
+            }
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         }
     }

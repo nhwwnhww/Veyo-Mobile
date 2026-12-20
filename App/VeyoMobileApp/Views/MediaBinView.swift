@@ -384,7 +384,10 @@ struct MediaBinView: View {
     // MARK: - Bottom Multi-Select Action Bar
 
     private var multiSelectBottomActionBar: some View {
-        HStack(spacing: 12) {
+        let canBatchInsertToTimeline = viewModel.activeProjectWorkflowMode != .photo
+        let timelineInsertableIDs = selectedTimelineInsertableIDs
+
+        return HStack(spacing: 8) {
             Menu {
                 ForEach((1...5).reversed(), id: \.self) { stars in
                     Button {
@@ -400,10 +403,11 @@ struct MediaBinView: View {
                     Label("清除评分 (0 星)", systemImage: "star.slash")
                 }
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Image(systemName: "star.fill")
                         .foregroundStyle(selectedIDs.isEmpty ? VeyoTheme.textMuted : VeyoTheme.ratingStar)
-                    Text("批量评分")
+                    Text(canBatchInsertToTimeline ? "评分" : "批量评分")
+                        .lineLimit(1)
                 }
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(selectedIDs.isEmpty ? VeyoTheme.textMuted : VeyoTheme.textPrimary)
@@ -413,10 +417,33 @@ struct MediaBinView: View {
             }
             .disabled(selectedIDs.isEmpty || isPerformingBatchDelete)
 
+            if canBatchInsertToTimeline {
+                Button {
+                    performBatchInsertToTimeline()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "plus.rectangle.on.rectangle")
+                        Text(timelineInsertableIDs.isEmpty ? "加入时间轴" : "时间轴 (\(timelineInsertableIDs.count))")
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(timelineInsertableIDs.isEmpty ? VeyoTheme.textMuted : VeyoTheme.onAccent)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(
+                        timelineInsertableIDs.isEmpty ? VeyoTheme.accent.opacity(0.28) : VeyoTheme.accent,
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(timelineInsertableIDs.isEmpty || isPerformingBatchDelete)
+            }
+
             Button {
                 isShowingBatchDeleteDialog = true
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     if isPerformingBatchDelete {
                         ProgressView()
                             .tint(VeyoTheme.textPrimary)
@@ -426,6 +453,7 @@ struct MediaBinView: View {
                     }
                     Text(selectedIDs.isEmpty ? "删除" : "删除 (\(selectedIDs.count))")
                         .monospacedDigit()
+                        .lineLimit(1)
                 }
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(selectedIDs.isEmpty ? VeyoTheme.textMuted : VeyoTheme.textPrimary)
@@ -445,6 +473,22 @@ struct MediaBinView: View {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .stroke(VeyoTheme.border, lineWidth: 1)
         )
+    }
+
+    private var selectedTimelineInsertableIDs: [UUID] {
+        viewModel.filteredAndSortedItems.compactMap { item in
+            guard selectedIDs.contains(item.id), (item.assetType == .photo || item.containerKind != .canonCRM) else {
+                return nil
+            }
+            return item.id
+        }
+    }
+
+    private func performBatchInsertToTimeline() {
+        let orderedIDs = selectedTimelineInsertableIDs
+        guard !orderedIDs.isEmpty else { return }
+        viewModel.appendMediaItemsToWorkspace(orderedIDs, showConfirmationToast: true)
+        exitSelectionMode()
     }
 
     // MARK: - Selection Helpers

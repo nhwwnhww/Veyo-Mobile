@@ -57,7 +57,7 @@ public enum PhotoGradeParameter: String, CaseIterable, Identifiable, Codable, Se
     public var systemImage: String {
         switch self {
         case .temperature: return "thermometer.medium"
-        case .tint: return "eyedropper.halffull"
+        case .tint: return "paintpalette"
         case .exposure: return "sun.max"
         case .contrast: return "circle.lefthalf.filled"
         case .highlights: return "sparkles"
@@ -101,6 +101,71 @@ public enum PhotoGradeParameter: String, CaseIterable, Identifiable, Codable, Se
             let rounded = Int(value.rounded())
             return rounded > 0 ? "+\(rounded)" : "\(rounded)"
         }
+    }
+}
+
+/// Camera-style White Balance presets aligned with Veyo's `CITemperatureAndTint` pipeline.
+public enum PhotoWhiteBalancePreset: String, CaseIterable, Identifiable, Codable, Sendable {
+    case asShot
+    case auto
+    case daylight
+    case cloudy
+    case shade
+    case flash
+    case tungsten
+    case fluorescent
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .asShot: return "原片"
+        case .auto: return "自动"
+        case .daylight: return "日光"
+        case .cloudy: return "阴天"
+        case .shade: return "阴影"
+        case .flash: return "闪光灯"
+        case .tungsten: return "钨丝灯"
+        case .fluorescent: return "荧光灯"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .asShot: return "camera.aperture"
+        case .auto: return "wand.and.stars"
+        case .daylight: return "sun.max"
+        case .cloudy: return "cloud"
+        case .shade: return "cloud.sun"
+        case .flash: return "bolt.fill"
+        case .tungsten: return "lightbulb"
+        case .fluorescent: return "light.strip.2"
+        }
+    }
+
+    /// Relative `(temperature, tint)` values in `-100...100`, or `nil` for `.auto` (computed dynamically).
+    public var fixedParameters: (temperature: Double, tint: Double)? {
+        switch self {
+        case .asShot: return (0, 0)
+        case .auto: return nil
+        case .daylight: return (4, 2)
+        case .cloudy: return (16, 4)
+        case .shade: return (28, 6)
+        case .flash: return (10, 2)
+        case .tungsten: return (-45, -4)
+        case .fluorescent: return (-18, 16)
+        }
+    }
+
+    /// Returns the matching fixed preset for the current `(temperature, tint)` pair, if any.
+    public static func matching(temperature: Double, tint: Double) -> PhotoWhiteBalancePreset? {
+        for preset in allCases {
+            guard let params = preset.fixedParameters else { continue }
+            if abs(temperature - params.temperature) <= 0.5 && abs(tint - params.tint) <= 0.5 {
+                return preset
+            }
+        }
+        return nil
     }
 }
 

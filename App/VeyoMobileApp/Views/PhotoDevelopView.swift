@@ -224,11 +224,11 @@ struct PhotoDevelopView: View {
                         padding: viewModel.isCroppingPhoto ? 18 : 6
                     )
                     let pageStep = proxy.size.width + DevelopPagingPhysics.pageSpacing
-                    let isDirectCanvasInteractive = !viewModel.isCroppingPhoto && !viewModel.isSamplingPointColor && !viewModel.isPaintingMask
-                    let currentXOffset: CGFloat = (viewModel.isCroppingPhoto || viewModel.isSamplingPointColor)
+                    let isDirectCanvasInteractive = !viewModel.isCroppingPhoto && !viewModel.isSamplingPointColor && !viewModel.isSamplingWhiteBalance && !viewModel.isPaintingMask
+                    let currentXOffset: CGFloat = (viewModel.isCroppingPhoto || viewModel.isSamplingPointColor || viewModel.isSamplingWhiteBalance)
                         ? 0
                         : (panOffset.width + (isDirectCanvasInteractive ? pagingOffset : 0))
-                    let currentYOffset: CGFloat = (viewModel.isCroppingPhoto || viewModel.isSamplingPointColor)
+                    let currentYOffset: CGFloat = (viewModel.isCroppingPhoto || viewModel.isSamplingPointColor || viewModel.isSamplingWhiteBalance)
                         ? 0
                         : panOffset.height
 
@@ -248,7 +248,7 @@ struct PhotoDevelopView: View {
                             .aspectRatio(contentMode: .fit)
                             .frame(width: imageRect.width, height: imageRect.height)
                             .position(x: imageRect.midX, y: imageRect.midY)
-                            .scaleEffect((viewModel.isCroppingPhoto || viewModel.isSamplingPointColor) ? 1.0 : zoomScale)
+                            .scaleEffect((viewModel.isCroppingPhoto || viewModel.isSamplingPointColor || viewModel.isSamplingWhiteBalance) ? 1.0 : zoomScale)
                             .offset(x: currentXOffset, y: currentYOffset)
 
                         if isDirectCanvasInteractive, let nextItem = viewModel.nextMediaItem, pagingOffset < -0.5 {
@@ -282,6 +282,19 @@ struct PhotoDevelopView: View {
                                 containerSize: proxy.size,
                                 onSampled: { hsl in
                                     viewModel.addPointColorSwatch(hsl: hsl)
+                                }
+                            )
+                        } else if viewModel.isSamplingWhiteBalance {
+                            WhiteBalanceLoupeOverlay(
+                                previewImage: previewImage,
+                                imageRect: imageRect,
+                                containerSize: proxy.size,
+                                boundaryWarning: viewModel.whiteBalanceBoundaryWarning,
+                                onSampleDebounced: { normalizedPoint in
+                                    viewModel.sampleWhiteBalance(at: normalizedPoint, triggerHaptic: false)
+                                },
+                                onSampleEnded: { normalizedPoint in
+                                    viewModel.sampleWhiteBalance(at: normalizedPoint, triggerHaptic: true)
                                 }
                             )
                         } else if viewModel.isPaintingMask {
@@ -422,7 +435,7 @@ struct PhotoDevelopView: View {
                     .clipped()
                 }
 
-                if viewModel.activeClipAvailability == .available && !viewModel.isCroppingPhoto && !viewModel.isSamplingPointColor && !viewModel.isPaintingMask {
+                if viewModel.activeClipAvailability == .available && !viewModel.isCroppingPhoto && !viewModel.isSamplingPointColor && !viewModel.isSamplingWhiteBalance && !viewModel.isPaintingMask {
                     if viewModel.isBeforeAfterHeld {
                         VStack {
                             Text("原图")
@@ -576,6 +589,31 @@ struct PhotoDevelopView: View {
                     Spacer()
                 }
                 .allowsHitTesting(false)
+            } else if viewModel.isSamplingWhiteBalance {
+                let warning = viewModel.whiteBalanceBoundaryWarning
+                VStack {
+                    HStack(spacing: 6) {
+                        Image(systemName: warning != nil ? "exclamationmark.triangle.fill" : "eyedropper.halffull")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(warning != nil ? VeyoTheme.warningAmber : VeyoTheme.accent)
+                        Text(warning?.message ?? "拖动准星对准白色或中性灰区域")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(warning != nil ? VeyoTheme.warningAmber : VeyoTheme.textPrimary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(VeyoTheme.surface.opacity(0.94), in: Capsule())
+                    .overlay(
+                        Capsule().stroke(
+                            warning != nil ? VeyoTheme.warningAmber.opacity(0.8) : VeyoTheme.border,
+                            lineWidth: 1
+                        )
+                    )
+                    .padding(.top, 12)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+                .animation(.easeInOut(duration: 0.16), value: warning)
             } else if viewModel.isPaintingMask {
                 VStack {
                     Text(maskBrushHintText)
@@ -944,6 +982,9 @@ struct PhotoDevelopView: View {
                 if viewModel.isSamplingPointColor {
                     viewModel.setSamplingPointColor(false)
                 }
+                if viewModel.isSamplingWhiteBalance {
+                    viewModel.cancelWhiteBalanceEyedropper(restoreSnapshot: true)
+                }
                 if viewModel.isVisualizingPointColorRange {
                     viewModel.toggleVisualizePointColorRange()
                 }
@@ -1216,6 +1257,9 @@ struct PhotoDevelopView: View {
                     Button {
                         if group != activeGroup, let first = PhotoGradeParameter.parameters(in: group).first {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            if group != .whiteBalance && viewModel.isSamplingWhiteBalance {
+                                viewModel.cancelWhiteBalanceEyedropper(restoreSnapshot: true)
+                            }
                             withAnimation(.developPanelSpring) {
                                 viewModel.selectedPhotoParameter = first
                             }
@@ -1242,84 +1286,282 @@ struct PhotoDevelopView: View {
                 }
             }
 
-            HStack {
-                Label(param.title, systemImage: param.systemImage)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(VeyoTheme.textPrimary)
+            if viewModel.isSamplingWhiteBalance && !viewModel.isEditingPhotoMasks && activeGroup == .whiteBalance {
+                whiteBalanceEyedropperActionBar
+            } else {
+                HStack {
+                    Label(param.title, systemImage: param.systemImage)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
 
-                Spacer()
+                    Spacer()
 
-                Text(param.formattedValue(currentValue))
-                    .font(.system(.subheadline, design: .monospaced).weight(.semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(VeyoTheme.accent)
+                    Text(param.formattedValue(currentValue))
+                        .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(VeyoTheme.accent)
 
-                Button {
-                    onResetParameter()
-                } label: {
-                    Image(systemName: "arrow.counterclockwise")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(abs(currentValue) > 0.001 ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
-                        .padding(6)
-                        .background(VeyoTheme.controlSurface, in: Circle())
-                }
-                .disabled(abs(currentValue) <= 0.001)
-                .accessibilityLabel(resetLabel)
-            }
-
-            VeyoPrecisionSlider(
-                value: value,
-                range: param.range,
-                step: param.step,
-                onEditingChanged: { editing in
-                    if editing {
-                        onDragStart?()
-                    } else {
-                        viewModel.commitPhotoParameterEdit()
+                    Button {
+                        onResetParameter()
+                    } label: {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(abs(currentValue) > 0.001 ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                            .padding(6)
+                            .background(VeyoTheme.controlSurface, in: Circle())
                     }
+                    .disabled(abs(currentValue) <= 0.001)
+                    .accessibilityLabel(resetLabel)
                 }
-            )
 
-            photoParameterStrip(group: activeGroup, isModified: isModified)
+                VeyoPrecisionSlider(
+                    value: value,
+                    range: param.range,
+                    step: param.step,
+                    onEditingChanged: { editing in
+                        if editing {
+                            onDragStart?()
+                        } else {
+                            viewModel.commitPhotoParameterEdit()
+                        }
+                    }
+                )
+
+                photoParameterStrip(group: activeGroup, isModified: isModified)
+            }
         }
     }
 
+    private var whiteBalanceEyedropperActionBar: some View {
+        let isModifiedWB = abs(viewModel.photoGrade.temperature) > 0.001 || abs(viewModel.photoGrade.tint) > 0.001
+        return VStack(spacing: 10) {
+            HStack(spacing: 12) {
+                HStack(spacing: 5) {
+                    Image(systemName: PhotoGradeParameter.temperature.systemImage)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                    Text("色温")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                    Text(PhotoGradeParameter.temperature.formattedValue(viewModel.photoGrade.temperature))
+                        .font(.system(.caption, design: .monospaced).weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(VeyoTheme.accent)
+                }
+
+                Spacer()
+
+                HStack(spacing: 5) {
+                    Image(systemName: PhotoGradeParameter.tint.systemImage)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                    Text("色调")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                    Text(PhotoGradeParameter.tint.formattedValue(viewModel.photoGrade.tint))
+                        .font(.system(.caption, design: .monospaced).weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(VeyoTheme.accent)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.developPanelSpring) {
+                        viewModel.cancelWhiteBalanceEyedropper(restoreSnapshot: true)
+                    }
+                } label: {
+                    Text("取消")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    viewModel.resetWhiteBalanceToAsShotInEyedropper()
+                } label: {
+                    Label("原片", systemImage: "arrow.counterclockwise")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isModifiedWB ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(!isModifiedWB)
+
+                Button {
+                    withAnimation(.developPanelSpring) {
+                        viewModel.confirmWhiteBalanceEyedropper()
+                    }
+                } label: {
+                    Text("完成")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(VeyoTheme.onAccent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(VeyoTheme.accent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    @ViewBuilder
     private func photoParameterStrip(
         group: BasicGradeGroup,
         isModified: @escaping (PhotoGradeParameter) -> Bool
     ) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(PhotoGradeParameter.parameters(in: group)) { item in
-                    let isSelected = item == viewModel.selectedPhotoParameter
-                    let modified = isModified(item)
+        if group == .whiteBalance && !viewModel.isEditingPhotoMasks {
+            whiteBalanceSymmetricalStrip(isModified: isModified)
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(PhotoGradeParameter.parameters(in: group)) { item in
+                        photoParameterCard(item: item, isModified: isModified(item))
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    private func photoParameterCard(item: PhotoGradeParameter, isModified: Bool) -> some View {
+        let isSelected = item == viewModel.selectedPhotoParameter
+        return Button {
+            viewModel.selectedPhotoParameter = item
+        } label: {
+            VStack(spacing: 4) {
+                Image(systemName: item.systemImage)
+                    .font(.system(size: 16, weight: .medium))
+                Text(item.title)
+                    .font(.caption2.weight(isSelected ? .semibold : .regular))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Circle()
+                    .fill(isModified ? VeyoTheme.accent : Color.clear)
+                    .frame(width: 4, height: 4)
+            }
+            .padding(.horizontal, 6)
+            .frame(minWidth: 56, minHeight: 54, maxHeight: 54)
+            .foregroundStyle(isSelected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+            .background(
+                isSelected ? VeyoTheme.activePill : VeyoTheme.controlSurface,
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func whiteBalanceSymmetricalStrip(
+        isModified: @escaping (PhotoGradeParameter) -> Bool
+    ) -> some View {
+        let matchedPreset = viewModel.matchedWhiteBalancePreset
+        let presetLabel = matchedPreset?.title ?? "自定"
+        let presetIcon = matchedPreset?.systemImage ?? "slider.horizontal.3"
+        let isNonDefaultWB = abs(viewModel.photoGrade.temperature) > 0.001 || abs(viewModel.photoGrade.tint) > 0.001
+
+        return HStack(spacing: 8) {
+            // Bottom-Left: Camera White Balance Presets Menu
+            Menu {
+                Button {
+                    viewModel.applyWhiteBalancePreset(.asShot)
+                } label: {
+                    Label(
+                        PhotoWhiteBalancePreset.asShot.title,
+                        systemImage: matchedPreset == .asShot ? "checkmark" : PhotoWhiteBalancePreset.asShot.systemImage
+                    )
+                }
+
+                Button {
+                    viewModel.applyWhiteBalancePreset(.auto)
+                } label: {
+                    Label(PhotoWhiteBalancePreset.auto.title, systemImage: PhotoWhiteBalancePreset.auto.systemImage)
+                }
+
+                Divider()
+
+                ForEach([PhotoWhiteBalancePreset.daylight, .cloudy, .shade, .flash, .tungsten, .fluorescent]) { preset in
                     Button {
-                        viewModel.selectedPhotoParameter = item
+                        viewModel.applyWhiteBalancePreset(preset)
                     } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: item.systemImage)
-                                .font(.system(size: 16, weight: .medium))
-                            Text(item.title)
-                                .font(.caption2.weight(isSelected ? .semibold : .regular))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                            Circle()
-                                .fill(modified ? VeyoTheme.accent : Color.clear)
-                                .frame(width: 4, height: 4)
-                        }
-                        .padding(.horizontal, 6)
-                        .frame(minWidth: 56, minHeight: 54, maxHeight: 54)
-                        .foregroundStyle(isSelected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
-                        .background(
-                            isSelected ? VeyoTheme.activePill : VeyoTheme.controlSurface,
-                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        Label(
+                            preset.title,
+                            systemImage: matchedPreset == preset ? "checkmark" : preset.systemImage
                         )
                     }
-                    .buttonStyle(.plain)
+                }
+            } label: {
+                VStack(spacing: 4) {
+                    Image(systemName: presetIcon)
+                        .font(.system(size: 16, weight: .medium))
+                    Text(presetLabel)
+                        .font(.caption2.weight(isNonDefaultWB ? .semibold : .regular))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Circle()
+                        .fill(isNonDefaultWB ? VeyoTheme.accent : Color.clear)
+                        .frame(width: 4, height: 4)
+                }
+                .padding(.horizontal, 6)
+                .frame(width: 58, height: 54)
+                .foregroundStyle(isNonDefaultWB ? VeyoTheme.textPrimary : VeyoTheme.textSecondary)
+                .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(isNonDefaultWB ? VeyoTheme.accent.opacity(0.45) : VeyoTheme.border, lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("白平衡预设")
+
+            Spacer(minLength: 4)
+
+            // Center: 色温 & 色调
+            HStack(spacing: 8) {
+                ForEach(PhotoGradeParameter.parameters(in: .whiteBalance)) { item in
+                    photoParameterCard(item: item, isModified: isModified(item))
                 }
             }
-            .padding(.vertical, 2)
+
+            Spacer(minLength: 4)
+
+            // Bottom-Right: White Balance Eyedropper
+            Button {
+                withAnimation(.developPanelSpring) {
+                    viewModel.beginWhiteBalanceEyedropper()
+                }
+            } label: {
+                VStack(spacing: 4) {
+                    Image(systemName: "eyedropper.halffull")
+                        .font(.system(size: 16, weight: .medium))
+                    Text("吸管")
+                        .font(.caption2.weight(.medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Circle()
+                        .fill(Color.clear)
+                        .frame(width: 4, height: 4)
+                }
+                .padding(.horizontal, 6)
+                .frame(width: 58, height: 54)
+                .foregroundStyle(VeyoTheme.textPrimary)
+                .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(VeyoTheme.border, lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("白平衡吸管")
         }
+        .padding(.vertical, 2)
     }
 
     private var maskToolbar: some View {

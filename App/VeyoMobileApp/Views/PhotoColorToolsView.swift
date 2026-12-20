@@ -1093,3 +1093,235 @@ struct PointColorLoupeOverlay: View {
         }
     }
 }
+
+// MARK: - Touch White Balance Eyedropper Overlay (Draggable Crosshair + Offset Loupe)
+
+struct WhiteBalanceLoupeOverlay: View {
+    let previewImage: UIImage
+    let imageRect: CGRect
+    let containerSize: CGSize
+    let boundaryWarning: PhotoWhiteBalanceBoundaryWarning?
+    let onSampleDebounced: (CGPoint) -> Void
+    let onSampleEnded: (CGPoint) -> Void
+
+    @State private var normalizedPoint: CGPoint = CGPoint(x: 0.5, y: 0.5)
+    @State private var isDragging: Bool = false
+    @State private var sampledRGB: (r: Double, g: Double, b: Double) = (0.5, 0.5, 0.5)
+    @State private var loupePatch: UIImage?
+    @State private var debounceTask: Task<Void, Never>?
+
+    private var targetPosition: CGPoint {
+        CGPoint(
+            x: imageRect.minX + normalizedPoint.x * imageRect.width,
+            y: imageRect.minY + normalizedPoint.y * imageRect.height
+        )
+    }
+
+    var body: some View {
+        let target = targetPosition
+        let ringColor = Color(red: sampledRGB.r, green: sampledRGB.g, blue: sampledRGB.b)
+        let isWarning = boundaryWarning != nil
+
+        ZStack(alignment: .topLeading) {
+            Color.clear
+                .contentShape(Rectangle())
+
+            // Persistent draggable crosshair reticle on the photo
+            ZStack {
+                Circle()
+                    .stroke(isWarning ? VeyoTheme.warningAmber : Color.white, lineWidth: isDragging ? 2.0 : 1.8)
+                    .frame(width: 28, height: 28)
+                    .shadow(color: .black.opacity(0.65), radius: 2)
+
+                Circle()
+                    .fill(ringColor)
+                    .frame(width: 7, height: 7)
+                    .overlay(Circle().stroke(Color.white, lineWidth: 1))
+
+                Path { p in
+                    p.move(to: CGPoint(x: 18, y: 2))
+                    p.addLine(to: CGPoint(x: 18, y: 11))
+                    p.move(to: CGPoint(x: 18, y: 25))
+                    p.addLine(to: CGPoint(x: 18, y: 34))
+                    p.move(to: CGPoint(x: 2, y: 18))
+                    p.addLine(to: CGPoint(x: 11, y: 18))
+                    p.move(to: CGPoint(x: 25, y: 18))
+                    p.addLine(to: CGPoint(x: 34, y: 18))
+                }
+                .stroke(isWarning ? VeyoTheme.warningAmber : Color.white.opacity(0.95), lineWidth: 1.4)
+                .frame(width: 36, height: 36)
+                .shadow(color: .black.opacity(0.7), radius: 1.5)
+            }
+            .position(target)
+            .allowsHitTesting(false)
+
+            // Elevated 3x circular magnifier loupe + RGB readout while dragging
+            if isDragging {
+                let loupePos = clampedLoupePosition(for: target)
+                let rInt = Int((sampledRGB.r * 255.0).rounded())
+                let gInt = Int((sampledRGB.g * 255.0).rounded())
+                let bInt = Int((sampledRGB.b * 255.0).rounded())
+
+                VStack(spacing: 5) {
+                    ZStack {
+                        if let loupePatch {
+                            Image(uiImage: loupePatch)
+                                .resizable()
+                                .interpolation(.none)
+                                .scaledToFill()
+                        } else {
+                            ringColor
+                        }
+
+                        Path { p in
+                            p.move(to: CGPoint(x: 38, y: 27))
+                            p.addLine(to: CGPoint(x: 38, y: 49))
+                            p.move(to: CGPoint(x: 27, y: 38))
+                            p.addLine(to: CGPoint(x: 49, y: 38))
+                        }
+                        .stroke(Color.white.opacity(0.92), lineWidth: 1.2)
+                        .shadow(color: .black.opacity(0.65), radius: 1)
+                    }
+                    .frame(width: 76, height: 76)
+                    .clipShape(Circle())
+                    .overlay(
+                        Circle()
+                            .stroke(isWarning ? VeyoTheme.warningAmber : ringColor, lineWidth: 5)
+                    )
+                    .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                    .shadow(color: .black.opacity(0.55), radius: 8, y: 3)
+
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(ringColor)
+                            .frame(width: 8, height: 8)
+                            .overlay(Circle().stroke(Color.white.opacity(0.8), lineWidth: 0.8))
+                        Text("R \(rInt) · G \(gInt) · B \(bInt)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(isWarning ? VeyoTheme.warningAmber : VeyoTheme.textPrimary)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(VeyoTheme.surface.opacity(0.92), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(isWarning ? VeyoTheme.warningAmber.opacity(0.8) : VeyoTheme.border, lineWidth: 1)
+                    )
+                }
+                .position(loupePos)
+                .allowsHitTesting(false)
+            }
+        }
+        .frame(width: containerSize.width, height: containerSize.height)
+        .onAppear {
+            updateLoupePatch(for: normalizedPoint)
+        }
+        .onDisappear {
+            debounceTask?.cancel()
+            debounceTask = nil
+        }
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    isDragging = true
+                    let nextNorm = clampedNormalizedPoint(for: value.location)
+                    normalizedPoint = nextNorm
+                    updateLoupePatch(for: nextNorm)
+                    scheduleDebouncedSolve(for: nextNorm)
+                }
+                .onEnded { value in
+                    debounceTask?.cancel()
+                    debounceTask = nil
+                    let finalNorm = clampedNormalizedPoint(for: value.location)
+                    normalizedPoint = finalNorm
+                    updateLoupePatch(for: finalNorm)
+                    isDragging = false
+                    onSampleEnded(finalNorm)
+                }
+        )
+    }
+
+    private func clampedNormalizedPoint(for location: CGPoint) -> CGPoint {
+        guard imageRect.width > 1, imageRect.height > 1 else {
+            return CGPoint(x: 0.5, y: 0.5)
+        }
+        let clampedX = min(max(location.x, imageRect.minX), imageRect.maxX)
+        let clampedY = min(max(location.y, imageRect.minY), imageRect.maxY)
+        return CGPoint(
+            x: (clampedX - imageRect.minX) / imageRect.width,
+            y: (clampedY - imageRect.minY) / imageRect.height
+        )
+    }
+
+    private func clampedLoupePosition(for target: CGPoint) -> CGPoint {
+        let halfW: CGFloat = 68
+        let x = min(max(target.x, halfW), max(halfW, containerSize.width - halfW))
+        let preferredY = target.y - 84
+        let y = preferredY >= 58 ? preferredY : min(containerSize.height - 58, target.y + 84)
+        return CGPoint(x: x, y: y)
+    }
+
+    private func scheduleDebouncedSolve(for point: CGPoint) {
+        debounceTask?.cancel()
+        debounceTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled else { return }
+            onSampleDebounced(point)
+        }
+    }
+
+    private func updateLoupePatch(for norm: CGPoint) {
+        guard let cgImage = previewImage.cgImage,
+              cgImage.width > 0,
+              cgImage.height > 0 else { return }
+
+        let px = min(max(Int((Double(norm.x) * Double(cgImage.width)).rounded()), 0), cgImage.width - 1)
+        let py = min(max(Int((Double(norm.y) * Double(cgImage.height)).rounded()), 0), cgImage.height - 1)
+
+        // 1. Sample 5x5 average RGB in Display P3 for live ring + RGB readout
+        let left = max(0, px - 2)
+        let top = max(0, py - 2)
+        let sampleRect = CGRect(
+            x: left,
+            y: top,
+            width: min(5, cgImage.width - left),
+            height: min(5, cgImage.height - top)
+        )
+        if let patch5 = cgImage.cropping(to: sampleRect) {
+            var pixel = [UInt8](repeating: 0, count: 4)
+            let cs = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+            if let ctx = CGContext(
+                data: &pixel,
+                width: 1,
+                height: 1,
+                bitsPerComponent: 8,
+                bytesPerRow: 4,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) {
+                ctx.interpolationQuality = .high
+                ctx.draw(patch5, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+                sampledRGB = (
+                    Double(pixel[0]) / 255.0,
+                    Double(pixel[1]) / 255.0,
+                    Double(pixel[2]) / 255.0
+                )
+            }
+        }
+
+        // 2. Crop 24x24 patch around pixel for 3x magnified circular loupe
+        let zoomHalf = 12
+        let zoomX = max(0, min(cgImage.width - zoomHalf * 2, px - zoomHalf))
+        let zoomY = max(0, min(cgImage.height - zoomHalf * 2, py - zoomHalf))
+        let zoomRect = CGRect(
+            x: zoomX,
+            y: zoomY,
+            width: min(zoomHalf * 2, cgImage.width),
+            height: min(zoomHalf * 2, cgImage.height)
+        )
+        if let patch = cgImage.cropping(to: zoomRect) {
+            loupePatch = UIImage(cgImage: patch)
+        }
+    }
+}

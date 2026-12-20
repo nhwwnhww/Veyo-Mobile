@@ -124,6 +124,7 @@ public final class PhotoEngine: @unchecked Sendable {
     private let autoEnhancer = PhotoAutoEnhancer()
     private let lensCorrectionProcessor = PhotoLensCorrectionProcessor()
     private let clippingOverlayProcessor = PhotoClippingOverlayProcessor()
+    private let whiteBalanceSolver = PhotoWhiteBalanceSolver()
 
     public init(device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
         guard let device else {
@@ -1432,6 +1433,69 @@ public final class PhotoEngine: @unchecked Sendable {
                 displayP3ColorSpace: displayP3ColorSpace,
                 showShadowClipping: showShadowClipping,
                 showHighlightClipping: showHighlightClipping
+            )
+        }
+    }
+
+    /// Renders a WB-neutral (temperature = 0, tint = 0) preview image preserving rotation, crop, lens correction,
+    /// and exposure so white balance eyedropper sampling is 100% deterministic at any coordinate.
+    public func renderWhiteBalanceBaseCGImage(
+        proxy: PhotoProxyPayload,
+        grade: PhotoGradeSettings
+    ) -> CGImage? {
+        autoreleasepool {
+            var neutralGrade = PhotoGradeSettings(
+                exposure: grade.exposure,
+                crop: grade.crop,
+                cropAspect: grade.cropAspect,
+                rotationQuarterTurns: grade.rotationQuarterTurns,
+                lensCorrection: grade.lensCorrection
+            )
+            neutralGrade.temperature = 0
+            neutralGrade.tint = 0
+            let ci = applyGrade(
+                neutralGrade,
+                to: proxy.proxyCIImage,
+                applyColorAdjustments: true,
+                applyCrop: true,
+                maskImages: [:],
+                overlayMaskLayerID: nil,
+                visualizeRangeSwatchID: nil,
+                isPreview: true,
+                refineSmartBrushEdges: false,
+                lensMetadata: proxy.lensMetadata
+            )
+            return ciContext.createCGImage(
+                ci,
+                from: ci.extent,
+                format: .RGBA8,
+                colorSpace: displayP3ColorSpace
+            )
+        }
+    }
+
+    /// Solves `(temperature, tint)` from a 5x5 average patch at `normalizedPoint` on a WB-neutral base image.
+    public func solveWhiteBalance(
+        at normalizedPoint: CGPoint,
+        in baseCGImage: CGImage
+    ) -> PhotoWhiteBalanceSampleResult {
+        autoreleasepool {
+            whiteBalanceSolver.solve(
+                at: normalizedPoint,
+                in: baseCGImage,
+                ciContext: ciContext,
+                displayP3ColorSpace: displayP3ColorSpace
+            )
+        }
+    }
+
+    /// Estimates natural Auto White Balance from a WB-neutral base image.
+    public func solveAutoWhiteBalance(in baseCGImage: CGImage) -> (temperature: Double, tint: Double) {
+        autoreleasepool {
+            whiteBalanceSolver.solveAutoWhiteBalance(
+                in: baseCGImage,
+                ciContext: ciContext,
+                displayP3ColorSpace: displayP3ColorSpace
             )
         }
     }

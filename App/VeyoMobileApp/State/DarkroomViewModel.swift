@@ -143,6 +143,8 @@ public final class DarkroomViewModel {
     public var selectedPointColorID: UUID?
     public var isSamplingPointColor: Bool = false
     public var isVisualizingPointColorRange: Bool = false
+    public var isSamplingWhiteBalance: Bool = false
+    public var whiteBalanceBoundaryWarning: PhotoWhiteBalanceBoundaryWarning? = nil
     public var activePhotoHistogram: [Float] = []
     public var isPhotoHistogramVisible: Bool = UserDefaults.standard.bool(forKey: "veyo.photo.histogramVisible")
     public var activePhotoRGBHistogram: PhotoRGBHistogram = .empty
@@ -271,6 +273,11 @@ public final class DarkroomViewModel {
     @ObservationIgnored private var isPhotoRenderLoopRunning: Bool = false
     @ObservationIgnored private var isActivelyBrushingStroke: Bool = false
     @ObservationIgnored private let photoRenderQueue = DispatchQueue(label: "com.veyo.mobile.photoRender", qos: .userInteractive)
+    private var preEyedropperTemperature: Double = 0
+    private var preEyedropperTint: Double = 0
+    @ObservationIgnored private var whiteBalanceBaseCGImage: CGImage?
+    @ObservationIgnored private var whiteBalanceSolveTask: Task<Void, Never>?
+    @ObservationIgnored private var whiteBalanceAutoTask: Task<Void, Never>?
     private var activePresetBaseRecipe: PhotoPresetRecipe?
     private var presetThumbTask: Task<Void, Never>?
     private var smartEnhanceTask: Task<Void, Never>?
@@ -794,6 +801,7 @@ public final class DarkroomViewModel {
         isActivelyBrushingStroke = false
         isSamplingPointColor = false
         isVisualizingPointColorRange = false
+        clearWhiteBalanceEyedropperState()
         selectedPointColorID = nil
         selectedMaskPointColorID = nil
         isSamplingVideoPointColor = false
@@ -948,6 +956,9 @@ public final class DarkroomViewModel {
             if isPlaying {
                 pause()
             }
+            if isSamplingWhiteBalance {
+                cancelWhiteBalanceEyedropper(restoreSnapshot: true)
+            }
             if isPaintingMask {
                 isPaintingMask = false
                 isActivelyBrushingStroke = false
@@ -1034,6 +1045,9 @@ public final class DarkroomViewModel {
         if isSamplingPointColor {
             isSamplingPointColor = false
         }
+        if isSamplingWhiteBalance {
+            cancelWhiteBalanceEyedropper(restoreSnapshot: true)
+        }
         if isVisualizingPointColorRange {
             isVisualizingPointColorRange = false
             if activeAssetType == .photo {
@@ -1088,6 +1102,9 @@ public final class DarkroomViewModel {
             }
             if isSamplingPointColor {
                 setSamplingPointColor(false)
+            }
+            if isSamplingWhiteBalance {
+                cancelWhiteBalanceEyedropper(restoreSnapshot: true)
             }
             if isVisualizingPointColorRange {
                 toggleVisualizePointColorRange()
@@ -1335,6 +1352,7 @@ public final class DarkroomViewModel {
         isGeneratingMask = false
         isSamplingPointColor = false
         isVisualizingPointColorRange = false
+        clearWhiteBalanceEyedropperState()
         selectedPointColorID = nil
         selectedMaskPointColorID = nil
         isSamplingVideoPointColor = false
@@ -1612,6 +1630,7 @@ public final class DarkroomViewModel {
         isMaskOverlayVisible = false
         isSamplingPointColor = false
         isVisualizingPointColorRange = false
+        clearWhiteBalanceEyedropperState()
         selectedPointColorID = nil
         selectedMaskPointColorID = nil
         isSamplingVideoPointColor = false
@@ -3240,6 +3259,7 @@ public final class DarkroomViewModel {
             isActivelyBrushingStroke = false
             isSamplingPointColor = false
             isVisualizingPointColorRange = false
+            clearWhiteBalanceEyedropperState()
             isBeforeAfterHeld = false
             isCroppingPhoto = false
 
@@ -3317,6 +3337,220 @@ public final class DarkroomViewModel {
         }
         refreshPhotoPreview()
         schedulePersistActiveProject()
+    }
+
+    // MARK: - White Balance Eyedropper & Camera Presets
+
+    public var matchedWhiteBalancePreset: PhotoWhiteBalancePreset? {
+        PhotoWhiteBalancePreset.matching(
+            temperature: photoGrade.temperature,
+            tint: photoGrade.tint
+        )
+    }
+
+    private func clearWhiteBalanceEyedropperState() {
+        isSamplingWhiteBalance = false
+        whiteBalanceBoundaryWarning = nil
+        whiteBalanceBaseCGImage = nil
+        whiteBalanceSolveTask?.cancel()
+        whiteBalanceSolveTask = nil
+        whiteBalanceAutoTask?.cancel()
+        whiteBalanceAutoTask = nil
+    }
+
+    public func beginWhiteBalanceEyedropper() {
+        guard activeAssetType == .photo,
+              let proxy = activePhotoProxy,
+              let engine = photoEngine else {
+            return
+        }
+
+        if isSamplingWhiteBalance {
+            cancelWhiteBalanceEyedropper(restoreSnapshot: true)
+            return
+        }
+
+        preEyedropperTemperature = photoGrade.temperature
+        preEyedropperTint = photoGrade.tint
+        whiteBalanceBoundaryWarning = nil
+        whiteBalanceSolveTask?.cancel()
+        whiteBalanceSolveTask = nil
+        whiteBalanceAutoTask?.cancel()
+        whiteBalanceAutoTask = nil
+
+        isCroppingPhoto = false
+        isPaintingMask = false
+        isActivelyBrushingStroke = false
+        isBeforeAfterHeld = false
+        isSamplingPointColor = false
+        isVisualizingPointColorRange = false
+        maskOverlayHideTask?.cancel()
+        maskOverlayHideTask = nil
+        isMaskOverlayVisible = false
+
+        isSamplingWhiteBalance = true
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        refreshPhotoPreview()
+
+        let currentGrade = photoGrade
+        let clipID = selectedClipID
+        let queue = photoRenderQueue
+        whiteBalanceBaseCGImage = nil
+
+        whiteBalanceSolveTask = Task { [weak self] in
+            let baseBox: SendableCGImageBox = await withCheckedContinuation { continuation in
+                queue.async {
+                    let img = engine.renderWhiteBalanceBaseCGImage(proxy: proxy, grade: currentGrade)
+                    continuation.resume(returning: SendableCGImageBox(image: img))
+                }
+            }
+            guard !Task.isCancelled, let self else { return }
+            guard self.isSamplingWhiteBalance, self.selectedClipID == clipID else { return }
+            self.whiteBalanceBaseCGImage = baseBox.image
+        }
+    }
+
+    public func sampleWhiteBalance(at normalizedPoint: CGPoint, triggerHaptic: Bool = true) {
+        guard isSamplingWhiteBalance,
+              activeAssetType == .photo,
+              let proxy = activePhotoProxy,
+              let engine = photoEngine else {
+            return
+        }
+
+        let clipID = selectedClipID
+        let currentGrade = photoGrade
+        let existingBase = SendableCGImageBox(image: whiteBalanceBaseCGImage)
+        let queue = photoRenderQueue
+
+        whiteBalanceSolveTask?.cancel()
+        whiteBalanceSolveTask = Task { [weak self] in
+            let outcome: (baseBox: SendableCGImageBox, result: PhotoWhiteBalanceSampleResult?) = await withCheckedContinuation { continuation in
+                queue.async {
+                    let baseImage = existingBase.image ?? engine.renderWhiteBalanceBaseCGImage(proxy: proxy, grade: currentGrade)
+                    guard let baseImage else {
+                        continuation.resume(returning: (SendableCGImageBox(image: nil), nil))
+                        return
+                    }
+                    let solved = engine.solveWhiteBalance(at: normalizedPoint, in: baseImage)
+                    continuation.resume(returning: (SendableCGImageBox(image: baseImage), solved))
+                }
+            }
+
+            guard !Task.isCancelled, let self else { return }
+            guard self.isSamplingWhiteBalance, self.selectedClipID == clipID else { return }
+
+            if self.whiteBalanceBaseCGImage == nil {
+                self.whiteBalanceBaseCGImage = outcome.baseBox.image
+            }
+            guard let result = outcome.result else { return }
+
+            self.whiteBalanceBoundaryWarning = result.boundaryWarning
+            if result.boundaryWarning != nil {
+                if triggerHaptic {
+                    UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                }
+                return
+            }
+
+            self.photoGrade.temperature = result.temperature
+            self.photoGrade.tint = result.tint
+            if let clipID = self.selectedClipID {
+                self.photoGradesByClipID[clipID] = self.photoGrade
+            }
+            if triggerHaptic {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+            self.refreshPhotoPreview()
+        }
+    }
+
+    public func resetWhiteBalanceToAsShotInEyedropper() {
+        whiteBalanceBoundaryWarning = nil
+        photoGrade.temperature = 0
+        photoGrade.tint = 0
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        refreshPhotoPreview()
+    }
+
+    public func confirmWhiteBalanceEyedropper() {
+        guard isSamplingWhiteBalance else { return }
+        clearWhiteBalanceEyedropperState()
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        refreshPhotoPreview()
+        commitPhotoParameterEdit()
+    }
+
+    public func cancelWhiteBalanceEyedropper(restoreSnapshot: Bool = true) {
+        guard isSamplingWhiteBalance else { return }
+        let snapshotTemp = preEyedropperTemperature
+        let snapshotTint = preEyedropperTint
+        clearWhiteBalanceEyedropperState()
+        if restoreSnapshot {
+            photoGrade.temperature = snapshotTemp
+            photoGrade.tint = snapshotTint
+            if let selectedClipID {
+                photoGradesByClipID[selectedClipID] = photoGrade
+            }
+        }
+        refreshPhotoPreview()
+    }
+
+    public func applyWhiteBalancePreset(_ preset: PhotoWhiteBalancePreset) {
+        guard activeAssetType == .photo else { return }
+        if isSamplingWhiteBalance {
+            clearWhiteBalanceEyedropperState()
+        }
+
+        if let fixed = preset.fixedParameters {
+            whiteBalanceAutoTask?.cancel()
+            whiteBalanceAutoTask = nil
+            photoGrade.temperature = fixed.temperature
+            photoGrade.tint = fixed.tint
+            if let selectedClipID {
+                photoGradesByClipID[selectedClipID] = photoGrade
+            }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            refreshPhotoPreview()
+            commitPhotoParameterEdit()
+            return
+        }
+
+        guard let proxy = activePhotoProxy, let engine = photoEngine else { return }
+        let clipID = selectedClipID
+        let currentGrade = photoGrade
+        let queue = photoRenderQueue
+
+        whiteBalanceAutoTask?.cancel()
+        whiteBalanceAutoTask = Task { [weak self] in
+            let solved: (temperature: Double, tint: Double)? = await withCheckedContinuation { continuation in
+                queue.async {
+                    guard let baseImage = engine.renderWhiteBalanceBaseCGImage(proxy: proxy, grade: currentGrade) else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let wb = engine.solveAutoWhiteBalance(in: baseImage)
+                    continuation.resume(returning: wb)
+                }
+            }
+            guard !Task.isCancelled, let self, let solved else { return }
+            guard self.selectedClipID == clipID else { return }
+
+            self.photoGrade.temperature = solved.temperature
+            self.photoGrade.tint = solved.tint
+            if let selectedClipID = self.selectedClipID {
+                self.photoGradesByClipID[selectedClipID] = self.photoGrade
+            }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            self.refreshPhotoPreview()
+            self.commitPhotoParameterEdit()
+        }
     }
 
     // MARK: - Photo Lens Correction (Optics)
@@ -3744,6 +3978,9 @@ public final class DarkroomViewModel {
             isBeforeAfterHeld = false
             isSamplingPointColor = false
             isVisualizingPointColorRange = false
+            if isSamplingWhiteBalance {
+                cancelWhiteBalanceEyedropper(restoreSnapshot: true)
+            }
         }
         refreshPhotoPreview()
     }
@@ -3809,6 +4046,9 @@ public final class DarkroomViewModel {
 
     public func setGradeSubTab(_ tab: PhotoGradeSubTab) {
         selectedGradeSubTab = tab
+        if tab != .basic && isSamplingWhiteBalance {
+            cancelWhiteBalanceEyedropper(restoreSnapshot: true)
+        }
         if tab != .mixer {
             var needsRefresh = false
             if isSamplingPointColor {
@@ -3943,6 +4183,9 @@ public final class DarkroomViewModel {
     public func setSamplingPointColor(_ sampling: Bool) {
         isSamplingPointColor = sampling
         if sampling {
+            if isSamplingWhiteBalance {
+                cancelWhiteBalanceEyedropper(restoreSnapshot: true)
+            }
             isCroppingPhoto = false
             isPaintingMask = false
             isActivelyBrushingStroke = false
@@ -4081,6 +4324,9 @@ public final class DarkroomViewModel {
             maskOverlayHideTask?.cancel()
             maskOverlayHideTask = nil
             isMaskOverlayVisible = false
+        }
+        if isSamplingWhiteBalance {
+            cancelWhiteBalanceEyedropper(restoreSnapshot: true)
         }
         refreshPhotoPreview()
     }
@@ -4383,6 +4629,9 @@ public final class DarkroomViewModel {
     public func setMaskBrushMode(_ enabled: Bool) {
         if enabled {
             guard selectedMaskLayer != nil else { return }
+            if isSamplingWhiteBalance {
+                cancelWhiteBalanceEyedropper(restoreSnapshot: true)
+            }
             isBeforeAfterHeld = false
             isCroppingPhoto = false
             isSamplingPointColor = false
@@ -4556,6 +4805,7 @@ public final class DarkroomViewModel {
         let overlayLayerID: UUID? = (
             !showOriginal &&
             !isSamplingPointColor &&
+            !isSamplingWhiteBalance &&
             visualizeID == nil &&
             isEditingPhotoMasks &&
             (isMaskOverlayVisible || isPaintingMask)
@@ -4564,6 +4814,7 @@ public final class DarkroomViewModel {
         let canShowClippingOverlay = isPhotoHistogramVisible &&
             !isCroppingPhoto &&
             !isSamplingPointColor &&
+            !isSamplingWhiteBalance &&
             !isPaintingMask &&
             visualizeID == nil &&
             overlayLayerID == nil

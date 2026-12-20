@@ -122,6 +122,7 @@ public final class PhotoEngine: @unchecked Sendable {
     private let colorLUTProcessor = PhotoColorLUTProcessor()
     private let maskBrushProcessor = PhotoMaskBrushProcessor()
     private let autoEnhancer = PhotoAutoEnhancer()
+    private let portraitAnalyzer = PhotoPortraitAnalyzer()
     private let lensCorrectionProcessor = PhotoLensCorrectionProcessor()
     private let clippingOverlayProcessor = PhotoClippingOverlayProcessor()
     private let whiteBalanceSolver = PhotoWhiteBalanceSolver()
@@ -748,10 +749,27 @@ public final class PhotoEngine: @unchecked Sendable {
         hasSky: Bool = false
     ) -> AutoEnhanceSessionResult {
         autoreleasepool {
-            autoEnhancer.analyzeAndRecommend(
-                from: normalizeOrigin(proxy.proxyCIImage),
+            let normalized = normalizeOrigin(proxy.proxyCIImage)
+            let detectedPortrait = portraitAnalyzer.analyze(ciImage: normalized, ciContext: ciContext)
+            let effectivePortrait: PortraitContext
+            if detectedPortrait.hasPortrait {
+                effectivePortrait = detectedPortrait
+            } else if hasPortrait {
+                effectivePortrait = PortraitContext(
+                    hasPortrait: true,
+                    faceCount: 0,
+                    framing: .environmental,
+                    faceMeanLuma: nil,
+                    faceWarmth: nil
+                )
+            } else {
+                effectivePortrait = .none
+            }
+            return autoEnhancer.analyzeAndRecommend(
+                from: normalized,
                 ciContext: ciContext,
-                hasPortrait: hasPortrait,
+                hasPortrait: effectivePortrait.hasPortrait,
+                portraitContext: effectivePortrait,
                 hasSky: hasSky
             )
         }

@@ -52,6 +52,7 @@ public struct PhotoAnalysisProfile: Codable, Equatable, Hashable, Sendable {
     public let bandPeakSat: [Double]
 
     public let hasPortrait: Bool
+    public let portraitContext: PortraitContext
     public let hasSky: Bool
 
     public let detectedKey: PhotoKeyProfile
@@ -109,6 +110,10 @@ public struct AutoEnhanceSessionResult: Codable, Equatable, Hashable, Sendable {
 public struct PhotoAutoEnhancer: Sendable {
     public static let naturalStyleID = "auto.natural"
     public static let dramaticLightStyleID = "auto.dramatic_light"
+    public static let portraitCleanGlowID = "portrait.clean_glow"
+    public static let portraitSoftAiryID = "portrait.soft_airy"
+    public static let portraitWarmFilmID = "portrait.warm_film"
+    public static let portraitEventNaturalID = "portrait.event_natural"
 
     public init() {}
 
@@ -121,18 +126,34 @@ public struct PhotoAutoEnhancer: Sendable {
         return top.synthesizedRecipe.scaled(by: session.defaultIntensity)
     }
 
-    /// Runs full image analysis, scores all 8 style templates, and returns Top-4 adaptive recommendations.
+    /// Runs full image analysis, routes portrait vs. general templates, and returns Top-4 adaptive recommendations.
     public func analyzeAndRecommend(
         from ciImage: CIImage,
         ciContext: CIContext,
         hasPortrait: Bool = false,
+        portraitContext: PortraitContext? = nil,
         hasSky: Bool = false,
         maxRecommendations: Int = 4
     ) -> AutoEnhanceSessionResult {
+        let effectivePortrait: PortraitContext
+        if let portraitContext, portraitContext.hasPortrait {
+            effectivePortrait = portraitContext
+        } else if hasPortrait {
+            effectivePortrait = PortraitContext(
+                hasPortrait: true,
+                faceCount: 0,
+                framing: .environmental,
+                faceMeanLuma: nil,
+                faceWarmth: nil
+            )
+        } else {
+            effectivePortrait = .none
+        }
+
         guard let analysis = analyze(
             ciImage: ciImage,
             ciContext: ciContext,
-            hasPortrait: hasPortrait,
+            portraitContext: effectivePortrait,
             hasSky: hasSky
         ) else {
             let fallback = AutoStyleRecommendation(
@@ -150,7 +171,9 @@ public struct PhotoAutoEnhancer: Sendable {
                 shadowCoolness: 0.0, aquaShadowRatio: 0.0,
                 bandWeights: Array(repeating: 0.0, count: 8),
                 bandPeakSat: Array(repeating: 0.0, count: 8),
-                hasPortrait: hasPortrait, hasSky: hasSky,
+                hasPortrait: effectivePortrait.hasPortrait,
+                portraitContext: effectivePortrait,
+                hasSky: hasSky,
                 detectedKey: .balanced, diagnosisText: "影调均衡"
             )
             return AutoEnhanceSessionResult(
@@ -160,26 +183,57 @@ public struct PhotoAutoEnhancer: Sendable {
             )
         }
 
-        let templates = Self.builtInTemplates()
-        var scored: [(template: AutoStyleTemplate, score: Double)] = templates.map { template in
+        let generalTemplates = Self.builtInTemplates()
+        var scoredGeneral: [(template: AutoStyleTemplate, score: Double)] = generalTemplates.map { template in
             (template, score(template: template, for: analysis))
         }
-        scored.sort { lhs, rhs in
+        scoredGeneral.sort { lhs, rhs in
             if abs(lhs.score - rhs.score) > 0.001 {
                 return lhs.score > rhs.score
             }
             return lhs.template.id < rhs.template.id
         }
 
-        let limit = max(1, min(maxRecommendations, scored.count))
-        var selected = Array(scored.prefix(limit))
+        let selected: [(template: AutoStyleTemplate, score: Double)]
+        if analysis.portraitContext.hasPortrait {
+            let portraitTemplates = Self.builtInPortraitTemplates()
+            var scoredPortrait: [(template: AutoStyleTemplate, score: Double)] = portraitTemplates.map { template in
+                (template, scorePortrait(template: template, for: analysis))
+            }
+            scoredPortrait.sort { lhs, rhs in
+                if abs(lhs.score - rhs.score) > 0.001 {
+                    return lhs.score > rhs.score
+                }
+                return lhs.template.id < rhs.template.id
+            }
 
-        // Always keep "自然还原" as a safe fallback in slot 4 if the top 3 are all stylized looks.
-        if limit >= 4,
-           !selected.prefix(3).contains(where: { $0.template.id == Self.naturalStyleID }),
-           let naturalEntry = scored.first(where: { $0.template.id == Self.naturalStyleID }),
-           !selected.contains(where: { $0.template.id == Self.naturalStyleID }) {
-            selected[limit - 1] = naturalEntry
+            let limit = max(1, min(maxRecommendations, scoredPortrait.count + scoredGeneral.count))
+            var routed = Array(scoredPortrait.prefix(min(3, limit)))
+            if limit >= 4 {
+                if let naturalEntry = scoredGeneral.first(where: { $0.template.id == Self.naturalStyleID }),
+                   let topGeneral = scoredGeneral.first {
+                    // Use highest-scoring general template (or Natural fallback if scores are close / extreme exposure).
+                    let useNatural = analysis.detectedKey == .flatUnderexposed
+                        || analysis.detectedKey == .overexposed
+                        || (topGeneral.score - naturalEntry.score) < 6.0
+                    routed.append(useNatural ? naturalEntry : topGeneral)
+                } else if let topGeneral = scoredGeneral.first {
+                    routed.append(topGeneral)
+                }
+            }
+            selected = routed
+        } else {
+            let limit = max(1, min(maxRecommendations, scoredGeneral.count))
+            var routed = Array(scoredGeneral.prefix(limit))
+
+            // Always keep "自然还原" as a safe fallback in slot 4 if the top 3 are all stylized looks.
+            if limit >= 4,
+               !routed.prefix(3).contains(where: { $0.template.id == Self.naturalStyleID }),
+               let naturalEntry = scoredGeneral.first(where: { $0.template.id == Self.naturalStyleID }),
+               !routed.contains(where: { $0.template.id == Self.naturalStyleID }) {
+                routed[limit - 1] = naturalEntry
+            }
+            selected = routed
         }
 
         let recommendations: [AutoStyleRecommendation] = selected.map { item in
@@ -206,7 +260,7 @@ public struct PhotoAutoEnhancer: Sendable {
     private func analyze(
         ciImage: CIImage,
         ciContext: CIContext,
-        hasPortrait: Bool,
+        portraitContext: PortraitContext,
         hasSky: Bool
     ) -> PhotoAnalysisProfile? {
         let extent = ciImage.extent
@@ -356,9 +410,11 @@ public struct PhotoAutoEnhancer: Sendable {
         )
         let diagnosisText = buildDiagnosisText(
             key: detectedKey,
+            p95: p95,
             meanSat: meanSat,
             clipHigh: clipHigh,
-            warmthIndex: warmthIndex
+            warmthIndex: warmthIndex,
+            portraitContext: portraitContext
         )
 
         return PhotoAnalysisProfile(
@@ -368,7 +424,9 @@ public struct PhotoAutoEnhancer: Sendable {
             warmthIndex: warmthIndex, highlightWarmth: highlightWarmth,
             shadowCoolness: shadowCoolness, aquaShadowRatio: aquaShadowRatio,
             bandWeights: bandWeights, bandPeakSat: bandPeakSat,
-            hasPortrait: hasPortrait, hasSky: hasSky,
+            hasPortrait: portraitContext.hasPortrait,
+            portraitContext: portraitContext,
+            hasSky: hasSky,
             detectedKey: detectedKey, diagnosisText: diagnosisText
         )
     }
@@ -402,10 +460,41 @@ public struct PhotoAutoEnhancer: Sendable {
 
     private func buildDiagnosisText(
         key: PhotoKeyProfile,
+        p95: Double,
         meanSat: Double,
         clipHigh: Double,
-        warmthIndex: Double
+        warmthIndex: Double,
+        portraitContext: PortraitContext
     ) -> String {
+        if portraitContext.hasPortrait {
+            let faceLuma = portraitContext.faceMeanLuma
+            let faceWarmth = portraitContext.faceWarmth ?? 0.0
+            let isBacklit = (faceLuma.map { $0 < 0.42 } ?? false)
+                && (p95 > 0.80 || clipHigh > 0.02 || key == .dramaticLight)
+
+            if portraitContext.framing == .group {
+                return isBacklit
+                    ? "检测到逆光多人合照，已优先均衡面部与高光"
+                    : "检测到多人合照，推荐自然稳肤色方案"
+            }
+            if isBacklit {
+                return "检测到逆光人像，已优先提亮面部与头发细节"
+            }
+            if let faceLuma, faceLuma < 0.42 {
+                return "检测到暗环境人像，已适度提亮面部与暗部细节"
+            }
+            if (faceLuma.map { $0 > 0.72 } ?? false) || key == .overexposed {
+                return "检测到高光偏亮人像，已优先稳住面部高光细节"
+            }
+            if faceWarmth > 0.14 {
+                return "检测到单人肖像，已优化肤色通透度并去黄提亮"
+            }
+            if portraitContext.framing == .environmental {
+                return "检测到环境人像，已均衡人物与背景光影层次"
+            }
+            return "检测到单人肖像，已优化肤色通透度"
+        }
+
         var parts: [String] = []
         switch key {
         case .dramaticLight:
@@ -512,7 +601,75 @@ public struct PhotoAutoEnhancer: Sendable {
         return clamp(rawScore, 0.0, 100.0)
     }
 
+    private func scorePortrait(template: AutoStyleTemplate, for a: PhotoAnalysisProfile) -> Double {
+        let p = a.portraitContext
+        let faceLuma = p.faceMeanLuma ?? a.p50
+        let faceWarmth = p.faceWarmth ?? a.warmthIndex
+        let isBacklit = faceLuma < 0.42 && (a.p95 > 0.80 || a.clipHigh > 0.02 || a.detectedKey == .dramaticLight)
+        let isGroup = p.framing == .group
+
+        let rawScore: Double
+        switch template.id {
+        case Self.portraitCleanGlowID:
+            let singleBonus = (p.framing == .closeUp || p.framing == .halfBody) ? 10.0 : 0.0
+            rawScore = 62.0
+                + singleBonus
+                + 16.0 * ramp(faceWarmth, 0.04, 0.20)
+                + 10.0 * ramp(0.70 - a.spread, 0.0, 0.28)
+                + 6.0 * ramp(0.58 - faceLuma, -0.08, 0.18)
+                - 12.0 * (isGroup ? 1.0 : 0.0)
+
+        case Self.portraitSoftAiryID:
+            rawScore = 58.0
+                + (isBacklit ? 22.0 : 0.0)
+                + 14.0 * ramp(a.clipHigh, 0.015, 0.07)
+                + 10.0 * ramp(a.spread, 0.65, 0.90)
+                + 8.0 * (a.hasSky ? 1.0 : ramp(a.bandWeights[3] + a.bandWeights[5], 0.15, 0.45))
+                - 8.0 * (isGroup ? 1.0 : 0.0)
+
+        case Self.portraitWarmFilmID:
+            rawScore = 56.0
+                + 18.0 * ramp(a.warmthIndex, 0.02, 0.16)
+                + 12.0 * ramp(a.highlightWarmth, 0.03, 0.16)
+                + 10.0 * ramp(a.darkRatio, 0.25, 0.55)
+                + 6.0 * (p.framing == .environmental ? 1.0 : 0.0)
+                - 12.0 * ramp(-a.warmthIndex, 0.04, 0.16)
+                - 10.0 * (isGroup ? 1.0 : 0.0)
+
+        case Self.portraitEventNaturalID:
+            rawScore = 58.0
+                + (isGroup ? 28.0 : 0.0)
+                + 14.0 * ramp(a.spread, 0.65, 0.90)
+                + 10.0 * ramp(a.vividRatio, 0.05, 0.20)
+                + 8.0 * ramp(a.clipHigh, 0.02, 0.08)
+                + 6.0 * (a.detectedKey == .dramaticLight || a.detectedKey == .overexposed ? 1.0 : 0.0)
+
+        default:
+            rawScore = 50.0
+        }
+
+        return clamp(rawScore, 0.0, 100.0)
+    }
+
     private func dynamicReasonBadge(for template: AutoStyleTemplate, analysis: PhotoAnalysisProfile) -> String {
+        let p = analysis.portraitContext
+        let faceLuma = p.faceMeanLuma ?? analysis.p50
+        let faceWarmth = p.faceWarmth ?? analysis.warmthIndex
+        let isBacklit = faceLuma < 0.42 && (analysis.p95 > 0.80 || analysis.clipHigh > 0.02 || analysis.detectedKey == .dramaticLight)
+
+        switch template.id {
+        case Self.portraitCleanGlowID:
+            return faceWarmth > 0.10 ? "透亮去黄" : "清透通亮"
+        case Self.portraitSoftAiryID:
+            return isBacklit ? "逆光柔化" : "空气柔肤"
+        case Self.portraitWarmFilmID:
+            return analysis.warmthIndex > 0.06 ? "暖光氛围" : "胶片血气"
+        case Self.portraitEventNaturalID:
+            return p.framing == .group ? "合照稳肤色" : "纪实耐看"
+        default:
+            break
+        }
+
         if template.id == Self.dramaticLightStyleID && analysis.detectedKey == .dramaticLight {
             return "强光影首推"
         }
@@ -570,6 +727,28 @@ public struct PhotoAutoEnhancer: Sendable {
             baseBlacks = -clamp((a.p05 - 0.03) * 240.0, 8.0, 36.0)
         }
 
+        // 3b. Face-Aware Base Correction when Apple Vision detected faces.
+        if a.portraitContext.hasPortrait, let faceLuma = a.portraitContext.faceMeanLuma {
+            if faceLuma < 0.42 {
+                let darkDeficit = ramp(0.42 - faceLuma, 0.0, 0.24)
+                let maxLiftEV = a.clipHigh > 0.05 ? 0.35 : 0.45
+                baseEV = max(baseEV, min(maxLiftEV, 0.15 + 0.30 * darkDeficit))
+                if tone.allowShadowLift {
+                    baseShadows = max(baseShadows, clamp(8.0 + 14.0 * darkDeficit, 8.0, 22.0))
+                }
+                if a.p95 > 0.78 || a.clipHigh > 0.015 {
+                    baseHighlights = min(baseHighlights, -clamp(12.0 + 22.0 * darkDeficit, 12.0, 36.0))
+                    baseWhites = min(baseWhites, -clamp(4.0 + 8.0 * darkDeficit, 4.0, 12.0))
+                }
+            } else if faceLuma > 0.72 {
+                let brightExcess = ramp(faceLuma - 0.72, 0.0, 0.20)
+                baseEV = min(baseEV, -(0.10 + 0.30 * brightExcess))
+                baseHighlights = min(baseHighlights, -clamp(12.0 + 24.0 * brightExcess, 12.0, 38.0))
+                baseWhites = min(baseWhites, -clamp(4.0 + 8.0 * brightExcess, 4.0, 12.0))
+            }
+            baseEV = (baseEV * 20.0).rounded() / 20.0
+        }
+
         // 4. Adaptive chroma guard: dull originals get global lift; vivid originals attenuate boosts.
         let satGuard = 1.0 - (1.0 - guardRules.maxSatBoostWhenVivid) * ramp(a.meanSat, 0.24, 0.42)
         var adjVib = style.vibrance > 0 ? style.vibrance * satGuard : style.vibrance
@@ -579,12 +758,15 @@ public struct PhotoAutoEnhancer: Sendable {
             adjVib += clamp((0.22 - a.meanSat) * 80.0, 4.0, 10.0)
         }
 
-        // 5. Prevent compounding white-balance cast.
+        // 5. Prevent compounding white-balance cast (and avoid yellowing warm skin tones).
         var adjTemp = style.temperature
         if adjTemp > 0 && a.warmthIndex > 0.08 {
             adjTemp *= (1.0 - 0.55 * ramp(a.warmthIndex, 0.08, 0.20))
         } else if adjTemp < 0 && a.warmthIndex < -0.08 {
             adjTemp *= (1.0 - 0.55 * ramp(-a.warmthIndex, 0.08, 0.20))
+        }
+        if a.portraitContext.hasPortrait, adjTemp > 0, let faceWarmth = a.portraitContext.faceWarmth, faceWarmth > 0.14 {
+            adjTemp *= (1.0 - 0.60 * ramp(faceWarmth, 0.14, 0.28))
         }
 
         // 6. Local HSL outlier cleanup (reign in distracting high-chroma patches & cyan shadow cast).
@@ -613,22 +795,29 @@ public struct PhotoAutoEnhancer: Sendable {
             }
         }
 
-        let flatContrastBoost = a.spread < 0.58 ? 6.0 : 0.0
+        let isPortrait = a.portraitContext.hasPortrait
+        let flatContrastBoost = isPortrait ? (a.spread < 0.50 ? 2.0 : 0.0) : (a.spread < 0.58 ? 6.0 : 0.0)
+
+        let rawExposure = baseEV + style.exposure
+        let rawContrast = style.contrast + flatContrastBoost
+        let rawShadows = baseShadows + style.shadows
+        let rawTexture = isPortrait ? min(style.texture, 0.0) : style.texture
+        let rawClarity = isPortrait ? min(style.clarity, 0.0) : style.clarity
 
         return PhotoPresetRecipe(
-            exposure: clamp(baseEV + style.exposure, -1.20, 1.20),
-            contrast: clamp(style.contrast + flatContrastBoost, -30.0, 40.0).rounded(),
+            exposure: isPortrait ? clamp(rawExposure, -0.90, 0.85) : clamp(rawExposure, -1.20, 1.20),
+            contrast: (isPortrait ? clamp(rawContrast, -18.0, 16.0) : clamp(rawContrast, -30.0, 40.0)).rounded(),
             highlights: clamp(baseHighlights + style.highlights, -85.0, 40.0).rounded(),
-            shadows: clamp(baseShadows + style.shadows, -35.0, 50.0).rounded(),
+            shadows: (isPortrait ? clamp(rawShadows, -15.0, 34.0) : clamp(rawShadows, -35.0, 50.0)).rounded(),
             whites: clamp(baseWhites + style.whites, -35.0, 35.0).rounded(),
             blacks: clamp(baseBlacks + style.blacks, -60.0, 35.0).rounded(),
             temperature: clamp(adjTemp, -25.0, 25.0).rounded(),
             tint: clamp(style.tint, -20.0, 20.0).rounded(),
-            texture: style.texture,
-            clarity: style.clarity,
+            texture: rawTexture,
+            clarity: rawClarity,
             dehaze: style.dehaze,
-            vibrance: clamp(adjVib, -25.0, 30.0).rounded(),
-            saturation: clamp(adjSat, -35.0, 25.0).rounded(),
+            vibrance: (isPortrait ? clamp(adjVib, -15.0, 18.0) : clamp(adjVib, -25.0, 30.0)).rounded(),
+            saturation: (isPortrait ? clamp(adjSat, -20.0, 10.0) : clamp(adjSat, -35.0, 25.0)).rounded(),
             toneCurve: style.toneCurve,
             colorMixer: finalMixer,
             pointColor: style.pointColor,
@@ -840,6 +1029,184 @@ public struct PhotoAutoEnhancer: Sendable {
         }
 
         return list
+    }
+
+    // MARK: - Built-in 4 Portrait Style Templates
+
+    public static func builtInPortraitTemplates() -> [AutoStyleTemplate] {
+        let cleanGlow = AutoStyleTemplate(
+            id: portraitCleanGlowID,
+            name: "清透冷白",
+            subtitle: "Clean Glow",
+            reasonBadge: "透亮去黄",
+            targetTone: AutoStyleToneTarget(
+                targetP50: 0.52,
+                allowShadowLift: true,
+                allowBlackCrush: false,
+                highlightRecoveryBias: 0.85
+            ),
+            guardRules: AutoStyleGuardRules(
+                maxSatBoostWhenVivid: 0.30,
+                protectSkinTone: true,
+                cleanOutlierHSL: true
+            ),
+            baseRecipe: PhotoPresetRecipe(
+                exposure: 0.12,
+                highlights: 6,
+                shadows: 10,
+                whites: -8,
+                blacks: 10,
+                texture: -8,
+                clarity: -6,
+                vibrance: 6,
+                saturation: 3,
+                toneCurve: ToneCurveSettings(
+                    rgb: [
+                        ToneCurvePoint(x: 0.0, y: 0.03),
+                        ToneCurvePoint(x: 0.25, y: 0.25),
+                        ToneCurvePoint(x: 0.50, y: 0.54),
+                        ToneCurvePoint(x: 0.78, y: 0.80),
+                        ToneCurvePoint(x: 1.0, y: 0.96)
+                    ],
+                    refineSaturation: 8
+                ),
+                colorMixer: PhotoColorMixerSettings(
+                    orange: HSLBandAdjustment(hue: -6, saturation: -10, luminance: 12)
+                )
+            )
+        )
+
+        let softAiry = AutoStyleTemplate(
+            id: portraitSoftAiryID,
+            name: "日系柔光",
+            subtitle: "Soft Airy",
+            reasonBadge: "逆光柔化",
+            targetTone: AutoStyleToneTarget(
+                targetP50: 0.55,
+                allowShadowLift: true,
+                allowBlackCrush: false,
+                highlightRecoveryBias: 0.90
+            ),
+            guardRules: AutoStyleGuardRules(
+                maxSatBoostWhenVivid: 0.25,
+                protectSkinTone: true,
+                cleanOutlierHSL: false
+            ),
+            baseRecipe: PhotoPresetRecipe(
+                exposure: 0.22,
+                contrast: -8,
+                highlights: -12,
+                shadows: 18,
+                blacks: 12,
+                texture: -10,
+                clarity: -10,
+                dehaze: -6,
+                toneCurve: ToneCurveSettings(
+                    rgb: [
+                        ToneCurvePoint(x: 0.0, y: 0.03),
+                        ToneCurvePoint(x: 0.25, y: 0.27),
+                        ToneCurvePoint(x: 0.50, y: 0.53),
+                        ToneCurvePoint(x: 0.78, y: 0.79),
+                        ToneCurvePoint(x: 1.0, y: 0.97)
+                    ],
+                    refineSaturation: 6
+                ),
+                colorMixer: PhotoColorMixerSettings(
+                    orange: HSLBandAdjustment(hue: -2, saturation: -8, luminance: 10),
+                    green: HSLBandAdjustment(hue: 0, saturation: -12, luminance: 6),
+                    blue: HSLBandAdjustment(hue: 0, saturation: -12, luminance: 6)
+                ),
+                bloom: 12
+            )
+        )
+
+        let warmFilm = AutoStyleTemplate(
+            id: portraitWarmFilmID,
+            name: "暖调胶片",
+            subtitle: "Warm Film",
+            reasonBadge: "胶片血气",
+            targetTone: AutoStyleToneTarget(
+                targetP50: 0.48,
+                allowShadowLift: true,
+                allowBlackCrush: false,
+                highlightRecoveryBias: 0.85
+            ),
+            guardRules: AutoStyleGuardRules(
+                maxSatBoostWhenVivid: 0.30,
+                protectSkinTone: true,
+                cleanOutlierHSL: true
+            ),
+            baseRecipe: PhotoPresetRecipe(
+                blacks: 6,
+                temperature: 6,
+                texture: -6,
+                clarity: -5,
+                vibrance: 10,
+                saturation: 4,
+                toneCurve: ToneCurveSettings(
+                    rgb: [
+                        ToneCurvePoint(x: 0.0, y: 0.04),
+                        ToneCurvePoint(x: 0.25, y: 0.235),
+                        ToneCurvePoint(x: 0.50, y: 0.505),
+                        ToneCurvePoint(x: 0.76, y: 0.78),
+                        ToneCurvePoint(x: 1.0, y: 0.95)
+                    ],
+                    red: [
+                        ToneCurvePoint(x: 0.0, y: 0.0),
+                        ToneCurvePoint(x: 0.25, y: 0.245),
+                        ToneCurvePoint(x: 0.50, y: 0.50),
+                        ToneCurvePoint(x: 0.78, y: 0.795),
+                        ToneCurvePoint(x: 1.0, y: 1.0)
+                    ],
+                    blue: [
+                        ToneCurvePoint(x: 0.0, y: 0.015),
+                        ToneCurvePoint(x: 0.25, y: 0.262),
+                        ToneCurvePoint(x: 0.50, y: 0.50),
+                        ToneCurvePoint(x: 0.78, y: 0.768),
+                        ToneCurvePoint(x: 1.0, y: 0.975)
+                    ],
+                    refineSaturation: 12
+                ),
+                colorMixer: PhotoColorMixerSettings(
+                    orange: HSLBandAdjustment(hue: -3, saturation: -4, luminance: 8)
+                ),
+                grain: 20
+            )
+        )
+
+        let eventNatural = AutoStyleTemplate(
+            id: portraitEventNaturalID,
+            name: "纪实自然",
+            subtitle: "Event Natural",
+            reasonBadge: "合照稳肤色",
+            targetTone: AutoStyleToneTarget(
+                targetP50: 0.49,
+                allowShadowLift: true,
+                allowBlackCrush: false,
+                highlightRecoveryBias: 1.0
+            ),
+            guardRules: AutoStyleGuardRules(
+                maxSatBoostWhenVivid: 0.25,
+                protectSkinTone: true,
+                cleanOutlierHSL: true
+            ),
+            baseRecipe: PhotoPresetRecipe(
+                contrast: -6,
+                highlights: -14,
+                shadows: 14,
+                whites: -10,
+                blacks: 14,
+                texture: -4,
+                clarity: -3,
+                colorMixer: PhotoColorMixerSettings(
+                    orange: HSLBandAdjustment(hue: -2, saturation: -5, luminance: 6)
+                ),
+                bloom: 0,
+                grain: 0
+            )
+        )
+
+        return [cleanGlow, softAiry, warmFilm, eventNatural]
     }
 
     // MARK: - Math Helpers

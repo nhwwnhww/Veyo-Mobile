@@ -83,25 +83,71 @@ struct SmartEnhanceSheetView: View {
                         .fill(VeyoTheme.controlSurface)
                 )
             } else if let analysis = viewModel.smartEnhanceSession?.analysis {
-                HStack(alignment: .center, spacing: 8) {
-                    Text(analysis.detectedKey.displayTitle)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(VeyoTheme.onActivePill)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            Capsule()
-                                .fill(VeyoTheme.activePill)
-                        )
-                        .fixedSize()
+                Group {
+                    if let portraitBadge = analysis.portraitContext.displayBadge {
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 6) {
+                                Text(analysis.detectedKey.displayTitle)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(VeyoTheme.onActivePill)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3.5)
+                                    .background(
+                                        Capsule()
+                                            .fill(VeyoTheme.activePill)
+                                    )
+                                    .fixedSize()
 
-                    Text(analysis.diagnosisText)
-                        .font(.system(size: 12))
-                        .foregroundStyle(VeyoTheme.textSecondary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
+                                HStack(spacing: 4) {
+                                    Image(systemName: "person.fill")
+                                        .font(.system(size: 9, weight: .semibold))
+                                    Text(portraitBadge)
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                                .foregroundStyle(VeyoTheme.accent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(
+                                    Capsule()
+                                        .fill(VeyoTheme.accent.opacity(0.16))
+                                )
+                                .overlay(
+                                    Capsule()
+                                        .stroke(VeyoTheme.accent.opacity(0.45), lineWidth: 0.8)
+                                )
+                                .fixedSize()
 
-                    Spacer(minLength: 0)
+                                Spacer(minLength: 0)
+                            }
+
+                            Text(analysis.diagnosisText)
+                                .font(.system(size: 12))
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                                .lineLimit(1)
+                                .multilineTextAlignment(.leading)
+                        }
+                    } else {
+                        HStack(alignment: .center, spacing: 8) {
+                            Text(analysis.detectedKey.displayTitle)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(VeyoTheme.onActivePill)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Capsule()
+                                        .fill(VeyoTheme.activePill)
+                                )
+                                .fixedSize()
+
+                            Text(analysis.diagnosisText)
+                                .font(.system(size: 12))
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+
+                            Spacer(minLength: 0)
+                        }
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)

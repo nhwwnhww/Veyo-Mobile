@@ -3670,7 +3670,7 @@ public final class DarkroomViewModel {
         smartEnhanceIntensity = 0.90
         smartEnhanceThumbnails = [:]
 
-        let hasPortrait = photoGrade.masks.contains { $0.kind == .people }
+        let hasPortraitHint = photoGrade.masks.contains { $0.kind == .people }
         let hasSky = photoGrade.masks.contains { $0.kind == .sky }
         let baselineGrade = photoGrade
         let engine = photoEngine
@@ -3678,7 +3678,7 @@ public final class DarkroomViewModel {
         smartEnhanceTask = Task.detached(priority: .userInitiated) { [weak self] in
             let session = engine.analyzeAndRecommendAutoStyles(
                 for: proxy,
-                hasPortrait: hasPortrait,
+                hasPortrait: hasPortraitHint,
                 hasSky: hasSky
             )
             if Task.isCancelled { return }

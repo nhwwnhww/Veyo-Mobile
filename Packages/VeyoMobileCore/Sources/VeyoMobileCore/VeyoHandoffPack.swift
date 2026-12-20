@@ -4,7 +4,7 @@ import Foundation
 /// and imported into Veyo Desktop via AirDrop + Finder double-click.
 /// Contains only file fingerprints, ratings, and non-destructive grading parameters — never original media.
 public struct VeyoHandoffPack: Codable, Equatable, Sendable {
-    public static let currentSchemaVersion: Int = 1
+    public static let currentSchemaVersion: Int = 2
     public static let fileExtension: String = "veyopack"
 
     public var schemaVersion: Int
@@ -740,10 +740,24 @@ extension VeyoHandoffPack {
         )
     }
 
+    public static func shouldSkipEchoItem(
+        lastModifiedByDeviceID: String?,
+        localDeviceID: String?
+    ) -> Bool {
+        guard let incoming = lastModifiedByDeviceID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !incoming.isEmpty,
+              let local = localDeviceID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !local.isEmpty else {
+            return false
+        }
+        return incoming == local
+    }
+
     public static func apply(
         _ pack: VeyoHandoffPack,
         to project: inout VeyoProject,
-        newestWins: Bool = true
+        newestWins: Bool = true,
+        localDeviceID: String? = nil
     ) -> MobileHandoffApplySummary {
         let indexedItems = pack.items.enumerated().map { (offset: $0.offset, item: $0.element) }
         let itemsByFilename = Dictionary(grouping: indexedItems) { $0.item.filename.lowercased() }
@@ -760,6 +774,12 @@ extension VeyoHandoffPack {
             }
             matchedOffsets.insert(candidate.offset)
             let item = candidate.item
+            if newestWins && shouldSkipEchoItem(
+                lastModifiedByDeviceID: item.lastModifiedByDeviceID,
+                localDeviceID: localDeviceID
+            ) {
+                continue
+            }
 
             let evaluation = evaluateFieldMerge(
                 localEntry: project.entries[idx],

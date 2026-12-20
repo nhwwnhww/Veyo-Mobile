@@ -312,9 +312,9 @@ struct LANSyncSheetView: View {
             }
 
             Button {
-                Task { await lanSync.pullProjectWithPreviews(from: peer) }
+                Task { await lanSync.pullFullAlbum(from: peer) }
             } label: {
-                Label("拉取 \(peer.platform.shortTag) 相册与预览图", systemImage: "photo.on.rectangle.angled")
+                Label("一键拉取并统一 \(peer.platform.shortTag) 相册", systemImage: "arrow.down.circle.fill")
                     .font(.caption.weight(.semibold))
                     .frame(maxWidth: .infinity)
             }
@@ -324,9 +324,9 @@ struct LANSyncSheetView: View {
 
             HStack(spacing: 8) {
                 Button {
-                    Task { await lanSync.pullCurrentProject(from: peer) }
+                    Task { await lanSync.pullProjectWithPreviews(from: peer) }
                 } label: {
-                    Label("拉取编辑", systemImage: "arrow.down.circle")
+                    Label("仅拉取预览图", systemImage: "photo.on.rectangle.angled")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
                 }

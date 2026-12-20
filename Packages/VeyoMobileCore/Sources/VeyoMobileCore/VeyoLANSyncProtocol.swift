@@ -5,7 +5,7 @@ import Network
 
 public enum VeyoLANSyncConstants {
     public static let bonjourServiceType = "_veyo-sync._tcp"
-    public static let protocolVersion = 1
+    public static let protocolVersion = 2
     public static let maxHeaderBytes: Int = 64 * 1024 * 1024
 }
 

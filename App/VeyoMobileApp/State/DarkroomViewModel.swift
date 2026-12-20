@@ -1852,7 +1852,9 @@ public final class DarkroomViewModel {
             flushPendingPersist()
             return
         }
-        guard phase == .active, activeProject != nil else { return }
+        guard phase == .active else { return }
+        lanSync.handleAppDidBecomeActive()
+        guard activeProject != nil else { return }
         Task {
             await checkMediaAvailability(attemptAutoReconnect: true)
         }

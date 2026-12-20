@@ -685,7 +685,9 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
 
             if format == .raw,
                self.photoOutput.isAppleProRAWEnabled,
-               let proRawType = self.photoOutput.availableAppleProRAWPhotoPixelFormatTypes.first {
+               let proRawType = self.photoOutput.availableRawPhotoPixelFormatTypes.first(where: {
+                   AVCapturePhotoOutput.isAppleProRAWPixelFormat($0)
+               }) {
                 effectiveFormat = .raw
                 settings = AVCapturePhotoSettings(rawPixelFormatType: proRawType)
             } else if format == .live,

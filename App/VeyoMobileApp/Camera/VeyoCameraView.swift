@@ -10,6 +10,7 @@ struct VeyoCameraView: View {
     @State private var isShowingApertureBar = false
     @State private var evDragStartBias: Double = 0
     @State private var isDraggingEV: Bool = false
+    @Namespace private var modePillNamespace
 
     init(viewModel: DarkroomViewModel) {
         self._viewModel = Bindable(viewModel)
@@ -21,17 +22,12 @@ struct VeyoCameraView: View {
             Color.black.ignoresSafeArea()
 
             VStack(spacing: 0) {
-                topBar
-                    .padding(.horizontal, 12)
-                    .padding(.top, 4)
-                    .padding(.bottom, 8)
+                // Full-bleed edge-to-edge ultra-large viewfinder with floating translucent HUD
+                fullBleedViewfinder
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                viewfinderSection
-                    .frame(maxWidth: .infinity)
-
-                Spacer(minLength: 6)
-
-                bottomDock
+                // Apple-style minimalist bottom bar: Thumbnail | Mode Pill | Flip Camera
+                bottomModeBar
             }
         }
         .preferredColorScheme(.dark)
@@ -49,149 +45,9 @@ struct VeyoCameraView: View {
         }
     }
 
-    // MARK: - Top Control Bar
+    // MARK: - Full-Bleed Ultra-Large Viewfinder + Floating Watermark HUD
 
-    private var topBar: some View {
-        HStack(spacing: 8) {
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(VeyoTheme.textPrimary)
-                    .frame(width: 34, height: 34)
-                    .background(VeyoTheme.surface.opacity(0.85), in: Circle())
-            }
-            .buttonStyle(.plain)
-
-            // Target album selector
-            Menu {
-                let photoProjects = viewModel.photoWorkflowProjects
-                ForEach(photoProjects) { project in
-                    Button {
-                        controller.selectTargetProject(project)
-                    } label: {
-                        HStack {
-                            Text(project.name)
-                            if project.id == controller.targetProjectID {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-                Divider()
-                Button {
-                    let defaultProj = viewModel.ensureDefaultCameraProject()
-                    controller.selectTargetProject(defaultProj)
-                } label: {
-                    Label("使用默认「微影相机」", systemImage: "camera.aperture")
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "photo.stack")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(VeyoTheme.accent)
-                    Text(controller.targetProjectName)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(VeyoTheme.textPrimary)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(VeyoTheme.textSecondary)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(VeyoTheme.surface.opacity(0.85), in: Capsule())
-                .overlay(
-                    Capsule().stroke(VeyoTheme.border.opacity(0.8), lineWidth: 0.75)
-                )
-            }
-
-            Spacer(minLength: 4)
-
-            // Format selector: HEIF / RAW / LIVE
-            Menu {
-                ForEach(CameraCaptureFormat.allCases) { fmt in
-                    let supported: Bool = switch fmt {
-                    case .heif: true
-                    case .raw: controller.supportsProRAW
-                    case .live: controller.supportsLivePhoto
-                    }
-                    Button {
-                        controller.selectFormat(fmt)
-                    } label: {
-                        HStack {
-                            Text(supported ? fmt.displayName : "\(fmt.displayName)（当前镜头不支持）")
-                            if controller.captureFormat == fmt {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                    .disabled(!supported)
-                }
-            } label: {
-                Text(controller.captureFormat.shortLabel)
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundStyle(controller.captureFormat == .raw ? VeyoTheme.ratingStar : VeyoTheme.textPrimary)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .background(VeyoTheme.surface.opacity(0.9), in: Capsule())
-                    .overlay(
-                        Capsule().stroke(
-                            controller.captureFormat == .raw ? VeyoTheme.ratingStar.opacity(0.6) : VeyoTheme.border,
-                            lineWidth: 0.9
-                        )
-                    )
-            }
-
-            // HDR toggle
-            Button {
-                controller.isHDREnabled.toggle()
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            } label: {
-                Text("HDR")
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundStyle(controller.isHDREnabled ? VeyoTheme.onAccent : VeyoTheme.textSecondary)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .background(
-                        controller.isHDREnabled ? VeyoTheme.accent : VeyoTheme.surface.opacity(0.85),
-                        in: Capsule()
-                    )
-            }
-            .buttonStyle(.plain)
-
-            // Flash toggle
-            if controller.supportsFlash {
-                Button {
-                    controller.cycleFlashMode()
-                } label: {
-                    Image(systemName: controller.flashMode.systemImage)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(controller.flashMode == .on ? VeyoTheme.ratingStar : VeyoTheme.textPrimary)
-                        .frame(width: 32, height: 32)
-                        .background(VeyoTheme.surface.opacity(0.85), in: Circle())
-                }
-                .buttonStyle(.plain)
-            }
-
-            // More settings
-            Button {
-                isShowingSettingsSheet = true
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(VeyoTheme.textPrimary)
-                    .frame(width: 32, height: 32)
-                    .background(VeyoTheme.surface.opacity(0.85), in: Circle())
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
-    // MARK: - Viewfinder
-
-    private var viewfinderSection: some View {
+    private var fullBleedViewfinder: some View {
         GeometryReader { proxy in
             let size = proxy.size
             ZStack {
@@ -201,7 +57,8 @@ struct VeyoCameraView: View {
                         previewState: controller.previewState,
                         isHDREnabled: controller.isHDREnabled
                     )
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
                     .contentShape(Rectangle())
                     .gesture(
                         SpatialTapGesture()
@@ -239,16 +96,15 @@ struct VeyoCameraView: View {
                     )
                 } else {
                     permissionFallbackView
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
 
-                // Aspect ratio mask overlay
+                // Aspect ratio guide overlay (non-4:3 framing scrims)
                 if controller.aspectRatio != .fourThree {
                     aspectRatioMaskOverlay(in: size, aspect: controller.aspectRatio)
                         .allowsHitTesting(false)
                 }
 
-                // Rule of thirds grid
+                // Rule-of-thirds grid
                 if controller.showGrid && controller.isAuthorized {
                     ruleOfThirdsGrid
                         .allowsHitTesting(false)
@@ -266,275 +122,279 @@ struct VeyoCameraView: View {
                         .allowsHitTesting(false)
                 }
 
-                // Shutter flash overlay
+                // Subtle top & bottom gradient scrims for crisp floating watermark readability
+                VStack(spacing: 0) {
+                    LinearGradient(
+                        colors: [Color.black.opacity(0.48), Color.black.opacity(0.0)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 110)
+
+                    Spacer()
+
+                    LinearGradient(
+                        colors: [Color.black.opacity(0.0), Color.black.opacity(0.56)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 220)
+                }
+                .allowsHitTesting(false)
+
+                // Shutter flash blink
                 if controller.shutterFlashOpacity > 0.01 {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color.black.opacity(controller.shutterFlashOpacity))
+                    Color.black.opacity(controller.shutterFlashOpacity)
                         .allowsHitTesting(false)
                 }
 
-                // Floating top overlays inside viewfinder (Active Preset + Pro Telemetry)
-                VStack {
-                    HStack(alignment: .top, spacing: 8) {
-                        if controller.selectedPresetID != nil {
-                            activePresetBadge
-                        }
-                        Spacer()
-                        if controller.shootingMode == .pro {
-                            proTelemetryBadge
-                        } else if controller.isPortraitDepthEnabled {
-                            portraitDepthBadge
-                        }
-                    }
-                    .padding(10)
-
-                    Spacer()
-
-                    if let msg = controller.statusMessage {
-                        Text(msg)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(VeyoTheme.textPrimary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Color.black.opacity(0.72), in: Capsule())
-                            .padding(.bottom, 10)
-                            .transition(.opacity.combined(with: .move(edge: .bottom)))
-                    }
-                }
-            }
-        }
-        .aspectRatio(3.0 / 4.0, contentMode: .fit)
-        .padding(.horizontal, 6)
-    }
-
-    private var permissionFallbackView: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "camera.fill")
-                .font(.system(size: 36))
-                .foregroundStyle(VeyoTheme.textMuted)
-            Text(controller.permissionDeniedMessage ?? "正在启动相机…")
-                .font(.subheadline)
-                .foregroundStyle(VeyoTheme.textSecondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 24)
-            if controller.permissionDeniedMessage != nil {
-                Button("前往系统设置") {
-                    if let url = URL(string: UIApplication.openSettingsURLString) {
-                        UIApplication.shared.open(url)
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(VeyoTheme.accent)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(VeyoTheme.canvas)
-    }
-
-    private var activePresetBadge: some View {
-        HStack(spacing: 5) {
-            Circle()
-                .fill(VeyoTheme.accent)
-                .frame(width: 6, height: 6)
-            Text(controller.isHoldingOriginalPreview ? "原片对比" : "\(controller.selectedPresetName) · \(Int((controller.presetIntensity * 100).rounded()))%")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(VeyoTheme.textPrimary)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(Color.black.opacity(0.62), in: Capsule())
-        .overlay(
-            Capsule().stroke(VeyoTheme.accent.opacity(0.5), lineWidth: 0.75)
-        )
-        .onLongPressGesture(minimumDuration: 0.08, pressing: { pressing in
-            controller.setHoldingOriginalPreview(pressing)
-        }, perform: {})
-    }
-
-    private var proTelemetryBadge: some View {
-        let t = controller.telemetry
-        return HStack(spacing: 6) {
-            Text(controller.isPortraitDepthEnabled ? controller.selectedApertureStop.label : t.formattedAperture)
-            Text("ISO \(Int(t.iso.rounded()))")
-            Text(t.formattedShutter)
-            Text("\(Int(t.whiteBalanceKelvin.rounded()))K")
-        }
-        .font(.system(size: 10, weight: .medium, design: .monospaced))
-        .foregroundStyle(VeyoTheme.textPrimary.opacity(0.92))
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .background(Color.black.opacity(0.6), in: Capsule())
-    }
-
-    private var portraitDepthBadge: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "f.cursive.circle.fill")
-                .font(.system(size: 11))
-            Text(controller.selectedApertureStop.label)
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-        }
-        .foregroundStyle(VeyoTheme.onAccent)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(VeyoTheme.accent, in: Capsule())
-    }
-
-    private func aspectRatioMaskOverlay(in size: CGSize, aspect: CameraAspectRatio) -> some View {
-        let targetRatio = aspect.portraitWidthOverHeight // width / height
-        let currentRatio = size.width / max(1, size.height)
-        return ZStack {
-            if targetRatio > currentRatio {
-                // Shorter height (e.g. 1:1 inside 3:4): top & bottom letterbox bars
-                let activeHeight = size.width / targetRatio
-                let barHeight = max(0, (size.height - activeHeight) * 0.5)
+                // Floating Watermark HUD (Top + Bottom inside viewfinder)
                 VStack(spacing: 0) {
-                    Color.black.opacity(0.58).frame(height: barHeight)
+                    floatingTopHUD
+                        .padding(.horizontal, 14)
+                        .padding(.top, 10)
+
+                    if controller.selectedPresetID != nil || controller.shootingMode == .pro || controller.isPortraitDepthEnabled {
+                        floatingSubStatusRow
+                            .padding(.horizontal, 14)
+                            .padding(.top, 8)
+                    }
+
                     Spacer()
-                    Color.black.opacity(0.58).frame(height: barHeight)
-                }
-            } else {
-                // Narrower width (e.g. 9:16 or 2:3 inside 3:4): left & right pillarbox bars
-                let activeWidth = size.height * targetRatio
-                let barWidth = max(0, (size.width - activeWidth) * 0.5)
-                HStack(spacing: 0) {
-                    Color.black.opacity(0.58).frame(width: barWidth)
-                    Spacer()
-                    Color.black.opacity(0.58).frame(width: barWidth)
+
+                    floatingLowerHUD
+                        .padding(.bottom, 16)
                 }
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    private var ruleOfThirdsGrid: some View {
-        GeometryReader { proxy in
-            let w = proxy.size.width
-            let h = proxy.size.height
-            Path { path in
-                path.move(to: CGPoint(x: w / 3, y: 0))
-                path.addLine(to: CGPoint(x: w / 3, y: h))
-                path.move(to: CGPoint(x: w * 2 / 3, y: 0))
-                path.addLine(to: CGPoint(x: w * 2 / 3, y: h))
-                path.move(to: CGPoint(x: 0, y: h / 3))
-                path.addLine(to: CGPoint(x: w, y: h / 3))
-                path.move(to: CGPoint(x: 0, y: h * 2 / 3))
-                path.addLine(to: CGPoint(x: w, y: h * 2 / 3))
+    // MARK: - Floating Top Watermark HUD
+
+    private var floatingTopHUD: some View {
+        HStack(spacing: 10) {
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .background(Color.black.opacity(0.36), in: Circle())
             }
-            .stroke(Color.white.opacity(0.22), lineWidth: 0.6)
-        }
-    }
+            .buttonStyle(.plain)
 
-    private var horizonLevelIndicator: some View {
-        let isLevel = abs(controller.rollDegrees) < 1.2
-        return ZStack {
-            HStack(spacing: 54) {
-                Rectangle()
-                    .fill(Color.white.opacity(0.45))
-                    .frame(width: 14, height: 1)
-                Rectangle()
-                    .fill(Color.white.opacity(0.45))
-                    .frame(width: 14, height: 1)
-            }
-            Rectangle()
-                .fill(isLevel ? VeyoTheme.accent : Color.white.opacity(0.8))
-                .frame(width: 44, height: isLevel ? 1.8 : 1.1)
-                .rotationEffect(.degrees(-controller.rollDegrees))
-                .animation(.linear(duration: 0.06), value: controller.rollDegrees)
-        }
-    }
-
-    private func focusReticleView(at normalized: CGPoint, in size: CGSize) -> some View {
-        let x = normalized.x * size.width
-        let y = normalized.y * size.height
-        return VStack(spacing: 4) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(VeyoTheme.accent, lineWidth: 1.5)
-                    .frame(width: 64, height: 64)
-                if controller.isFocusLocked {
-                    Text("AE/AF 锁定")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(VeyoTheme.onAccent)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(VeyoTheme.accent, in: Capsule())
-                        .offset(y: -42)
+            // Target album selector (translucent watermark pill)
+            Menu {
+                let photoProjects = viewModel.photoWorkflowProjects
+                ForEach(photoProjects) { project in
+                    Button {
+                        controller.selectTargetProject(project)
+                    } label: {
+                        HStack {
+                            Text(project.name)
+                            if project.id == controller.targetProjectID {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
                 }
+                Divider()
+                Button {
+                    let defaultProj = viewModel.ensureDefaultCameraProject()
+                    controller.selectTargetProject(defaultProj)
+                } label: {
+                    Label("使用默认「微影相机」", systemImage: "camera.aperture")
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "photo.stack")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(VeyoTheme.accent)
+                    Text(controller.targetProjectName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.black.opacity(0.36), in: Capsule())
             }
-            if abs(controller.evBias) > 0.05 || isDraggingEV {
-                Text(String(format: "EV %+.1f", controller.evBias))
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(VeyoTheme.accent)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.black.opacity(0.65), in: Capsule())
+
+            Spacer(minLength: 4)
+
+            // Apple-style floating top-right watermark icons: Flash · Format · HDR · More
+            HStack(spacing: 12) {
+                if controller.supportsFlash {
+                    Button {
+                        controller.cycleFlashMode()
+                    } label: {
+                        Image(systemName: controller.flashMode.systemImage)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(controller.flashMode == .on ? VeyoTheme.ratingStar : .white)
+                            .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                // Format selector: HEIF / RAW / LIVE
+                Menu {
+                    ForEach(CameraCaptureFormat.allCases) { fmt in
+                        let supported: Bool = switch fmt {
+                        case .heif: true
+                        case .raw: controller.supportsProRAW
+                        case .live: controller.supportsLivePhoto
+                        }
+                        Button {
+                            controller.selectFormat(fmt)
+                        } label: {
+                            HStack {
+                                Text(supported ? fmt.displayName : "\(fmt.displayName)（当前镜头不支持）")
+                                if controller.captureFormat == fmt {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                        .disabled(!supported)
+                    }
+                } label: {
+                    VStack(spacing: 0) {
+                        Text(controller.captureFormat.shortLabel)
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                            .foregroundStyle(controller.captureFormat == .raw ? VeyoTheme.ratingStar : .white)
+                        if controller.captureFormat == .raw {
+                            Text("PRO")
+                                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                                .foregroundStyle(VeyoTheme.ratingStar.opacity(0.9))
+                        }
+                    }
+                    .shadow(color: .black.opacity(0.5), radius: 3, y: 1)
+                }
+
+                // HDR floating toggle
+                Button {
+                    controller.isHDREnabled.toggle()
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                } label: {
+                    Text("HDR")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundStyle(controller.isHDREnabled ? VeyoTheme.accent : .white.opacity(0.55))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(
+                            Color.black.opacity(controller.isHDREnabled ? 0.45 : 0.25),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().stroke(
+                                controller.isHDREnabled ? VeyoTheme.accent.opacity(0.85) : .white.opacity(0.25),
+                                lineWidth: 0.9
+                            )
+                        )
+                }
+                .buttonStyle(.plain)
+
+                // Settings
+                Button {
+                    isShowingSettingsSheet = true
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(Color.black.opacity(0.36), in: Circle())
+                }
+                .buttonStyle(.plain)
             }
         }
-        .position(x: x, y: y)
     }
 
-    // MARK: - Bottom Control Dock
+    private var floatingSubStatusRow: some View {
+        HStack(spacing: 8) {
+            if controller.selectedPresetID != nil {
+                activePresetBadge
+            }
+            if controller.isPortraitDepthEnabled {
+                portraitDepthBadge
+            }
+            Spacer()
+            if controller.shootingMode == .pro {
+                proTelemetryBadge
+            }
+        }
+    }
 
-    private var bottomDock: some View {
-        VStack(spacing: 10) {
-            // 1. Optional aperture stop bar when user taps f/ button
+    // MARK: - Floating Lower-Viewfinder Watermark HUD
+
+    private var floatingLowerHUD: some View {
+        VStack(spacing: 12) {
+            if let msg = controller.statusMessage {
+                Text(msg)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.62), in: Capsule())
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+
+            // Optional aperture stop bar
             if isShowingApertureBar && controller.supportsPortraitDepth && controller.isPortraitDepthEnabled {
                 apertureSelectorStrip
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
-            // 2. Pro manual controls strip (only in Pro mode)
-            if controller.shootingMode == .pro {
+            // Floating Pro manual panel (only in Pro mode, hides if preset drawer is open to preserve preview space)
+            if controller.shootingMode == .pro && !controller.isPresetDrawerOpen {
                 proControlPanel
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
-            // 3. Collapsible Live Preset Drawer
+            // Floating Live Preset Drawer
             if controller.isPresetDrawerOpen {
                 livePresetDrawer
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             } else {
-                // Zoom focal length + optional aperture pill
-                lensAndApertureStrip
+                // Floating translucent Zoom Lens Strip (.5  1x  2  5)
+                floatingZoomStrip
             }
 
-            // 4. Mode switcher (普通 / 专业)
-            modeSwitcherRow
-
-            // 5. Main shutter row
-            shutterRow
-                .padding(.horizontal, 22)
-                .padding(.bottom, 10)
+            // Floating Shutter Row directly over bottom of preview (like Apple Camera)
+            floatingShutterRow
+                .padding(.horizontal, 26)
         }
-        .padding(.top, 6)
-        .background(Color.black.opacity(0.92).ignoresSafeArea(edges: .bottom))
     }
 
-    private var lensAndApertureStrip: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 4) {
-                ForEach(controller.zoomPresets) { preset in
-                    let isSelected = abs(controller.currentDisplayZoom - preset.displayFactor) < 0.15
-                    Button {
-                        controller.selectZoomPreset(preset)
-                    } label: {
-                        Text(isSelected ? formattedZoomLabel(controller.currentDisplayZoom) : preset.label)
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundStyle(isSelected ? VeyoTheme.onAccent : VeyoTheme.textSecondary)
-                            .frame(minWidth: 34, minHeight: 28)
-                            .padding(.horizontal, 4)
-                            .background(
-                                isSelected ? VeyoTheme.accent : VeyoTheme.surface.opacity(0.75),
-                                in: Circle()
-                            )
-                    }
-                    .buttonStyle(.plain)
+    private var floatingZoomStrip: some View {
+        HStack(spacing: 8) {
+            ForEach(controller.zoomPresets) { preset in
+                let isSelected = abs(controller.currentDisplayZoom - preset.displayFactor) < 0.15
+                Button {
+                    controller.selectZoomPreset(preset)
+                } label: {
+                    Text(isSelected ? formattedZoomLabel(controller.currentDisplayZoom) : preset.label)
+                        .font(.system(size: isSelected ? 12 : 11, weight: .bold, design: .monospaced))
+                        .foregroundStyle(isSelected ? VeyoTheme.ratingStar : .white.opacity(0.9))
+                        .frame(width: isSelected ? 38 : 30, height: isSelected ? 38 : 30)
+                        .background(
+                            isSelected ? Color.black.opacity(0.55) : Color.black.opacity(0.24),
+                            in: Circle()
+                        )
+                        .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
                 }
+                .buttonStyle(.plain)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .background(VeyoTheme.surface.opacity(0.55), in: Capsule())
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+    }
 
+    private var floatingShutterRow: some View {
+        HStack(alignment: .center) {
+            // Left floating circle inside preview: Portrait Aperture / Depth (like Apple's bottom-left toggle)
             if controller.supportsPortraitDepth {
                 Button {
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
@@ -549,32 +409,197 @@ struct VeyoCameraView: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 3) {
+                    VStack(spacing: 0) {
                         Image(systemName: "f.cursive")
-                            .font(.system(size: 11, weight: .bold))
+                            .font(.system(size: 14, weight: .bold))
                         if controller.isPortraitDepthEnabled {
                             Text(String(format: "%.1f", controller.selectedApertureStop.rawValue))
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
                         }
                     }
-                    .foregroundStyle(controller.isPortraitDepthEnabled ? VeyoTheme.onAccent : VeyoTheme.textSecondary)
-                    .padding(.horizontal, 10)
-                    .frame(height: 32)
-                    .background(
-                        controller.isPortraitDepthEnabled ? VeyoTheme.accent : VeyoTheme.surface.opacity(0.65),
-                        in: Capsule()
+                    .foregroundStyle(controller.isPortraitDepthEnabled ? VeyoTheme.ratingStar : .white)
+                    .frame(width: 44, height: 44)
+                    .background(Color.black.opacity(0.42), in: Circle())
+                    .overlay(
+                        Circle().stroke(
+                            controller.isPortraitDepthEnabled ? VeyoTheme.ratingStar : .white.opacity(0.25),
+                            lineWidth: controller.isPortraitDepthEnabled ? 1.5 : 0.75
+                        )
                     )
                 }
                 .buttonStyle(.plain)
+            } else {
+                Color.clear.frame(width: 44, height: 44)
             }
+
+            Spacer()
+
+            // Center: Iconic Apple-style Shutter Button
+            Button {
+                controller.triggerCapture(viewModel: viewModel)
+            } label: {
+                let ringColor: Color = switch controller.captureFormat {
+                case .raw: VeyoTheme.ratingStar.opacity(0.92)
+                case .live: VeyoTheme.accent.opacity(0.95)
+                case .heif: Color.white.opacity(0.85)
+                }
+                ZStack {
+                    Circle()
+                        .stroke(ringColor, lineWidth: 4)
+                        .frame(width: 76, height: 76)
+                        .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
+                    Circle()
+                        .fill(controller.isCapturing ? VeyoTheme.accent : Color.white)
+                        .frame(width: controller.isCapturing ? 58 : 64, height: controller.isCapturing ? 58 : 64)
+                        .animation(.easeOut(duration: 0.1), value: controller.isCapturing)
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(!controller.isAuthorized || controller.isCapturing)
+
+            Spacer()
+
+            // Right floating circle inside preview: Live Presets / Styles (like Apple's Styles button)
+            Button {
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                    controller.isPresetDrawerOpen.toggle()
+                }
+                if controller.isPresetDrawerOpen {
+                    controller.refreshLivePresetThumbnails(
+                        builtIns: viewModel.builtInPresets,
+                        userPresets: viewModel.activeUserPresets
+                    )
+                }
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } label: {
+                let hasPreset = controller.selectedPresetID != nil
+                Image(systemName: "camera.filters")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(controller.isPresetDrawerOpen || hasPreset ? VeyoTheme.accent : .white)
+                    .frame(width: 44, height: 44)
+                    .background(Color.black.opacity(0.45), in: Circle())
+                    .overlay(
+                        Circle().stroke(
+                            (controller.isPresetDrawerOpen || hasPreset) ? VeyoTheme.accent : .white.opacity(0.3),
+                            lineWidth: (controller.isPresetDrawerOpen || hasPreset) ? 1.8 : 0.75
+                        )
+                    )
+            }
+            .buttonStyle(.plain)
         }
     }
 
+    // MARK: - Minimalist Bottom Bar (Apple Camera Style: Thumbnail | Mode Pill | Flip)
+
+    private var bottomModeBar: some View {
+        HStack(alignment: .center) {
+            // Left: Last capture thumbnail -> jump straight into DarkroomView
+            Button {
+                guard let last = controller.lastCapture else { return }
+                dismiss()
+                Task { @MainActor in
+                    await viewModel.openCapturedPhotoInDarkroom(projectID: last.projectID, entryID: last.entryID)
+                }
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    if let thumb = controller.lastCaptureThumbnail {
+                        Image(uiImage: thumb)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 46, height: 46)
+                            .clipShape(Circle())
+                            .overlay(
+                                Circle().stroke(VeyoTheme.accent.opacity(0.9), lineWidth: 1.5)
+                            )
+                    } else {
+                        Circle()
+                            .fill(Color(white: 0.14))
+                            .frame(width: 46, height: 46)
+                            .overlay(
+                                Image(systemName: "photo")
+                                    .font(.callout)
+                                    .foregroundStyle(.white.opacity(0.45))
+                            )
+                    }
+
+                    if controller.sessionCaptureCount > 0 {
+                        Text("\(controller.sessionCaptureCount)")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundStyle(VeyoTheme.onAccent)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(VeyoTheme.accent, in: Capsule())
+                            .offset(x: 4, y: -4)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(controller.lastCapture == nil)
+
+            Spacer()
+
+            // Center: Apple-style glass pill mode switcher (普通 | 专业)
+            HStack(spacing: 4) {
+                ForEach(CameraShootingMode.allCases) { mode in
+                    let isSelected = controller.shootingMode == mode
+                    Button {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                            controller.shootingMode = mode
+                        }
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    } label: {
+                        Text(mode.title)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(isSelected ? VeyoTheme.ratingStar : .white.opacity(0.72))
+                            .padding(.horizontal, 22)
+                            .padding(.vertical, 9)
+                            .background {
+                                if isSelected {
+                                    Capsule()
+                                        .fill(Color(white: 0.22))
+                                        .overlay(
+                                            Capsule().stroke(.white.opacity(0.14), lineWidth: 0.75)
+                                        )
+                                        .matchedGeometryEffect(id: "cameraModePill", in: modePillNamespace)
+                                }
+                            }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(4)
+            .background(Color(white: 0.11), in: Capsule())
+            .overlay(
+                Capsule().stroke(.white.opacity(0.08), lineWidth: 0.75)
+            )
+
+            Spacer()
+
+            // Right: Flip front/back camera
+            Button {
+                controller.toggleFrontBackCamera()
+            } label: {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 46, height: 46)
+                    .background(Color(white: 0.14), in: Circle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 24)
+        .padding(.top, 12)
+        .padding(.bottom, 10)
+        .background(Color.black.ignoresSafeArea(edges: .bottom))
+    }
+
+    // MARK: - Floating Frosted Sub-Panels
+
     private var apertureSelectorStrip: some View {
         HStack(spacing: 6) {
-            Text("光圈景深")
+            Text("光圈")
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(VeyoTheme.textSecondary)
+                .foregroundStyle(.white.opacity(0.8))
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
@@ -586,19 +611,26 @@ struct VeyoCameraView: View {
                         } label: {
                             Text(stop.label)
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(selected ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                                .foregroundStyle(selected ? VeyoTheme.onAccent : .white)
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 5)
-                                .background(selected ? VeyoTheme.accent : VeyoTheme.controlSurface, in: Capsule())
+                                .background(
+                                    selected ? VeyoTheme.ratingStar : Color.white.opacity(0.14),
+                                    in: Capsule()
+                                )
                         }
                         .buttonStyle(.plain)
                     }
                 }
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(VeyoTheme.surface.opacity(0.9), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(Color.black.opacity(0.58), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(.white.opacity(0.14), lineWidth: 0.75)
+        )
         .padding(.horizontal, 14)
     }
 
@@ -626,11 +658,11 @@ struct VeyoCameraView: View {
                                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                                 .lineLimit(1)
                         }
-                        .foregroundStyle(isSelected ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                        .foregroundStyle(isSelected ? VeyoTheme.onAccent : .white)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 5)
                         .background(
-                            isSelected ? VeyoTheme.accent : VeyoTheme.controlSurface.opacity(0.85),
+                            isSelected ? VeyoTheme.accent : Color.white.opacity(0.12),
                             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                         )
                     }
@@ -645,7 +677,7 @@ struct VeyoCameraView: View {
                         .foregroundStyle(VeyoTheme.accent)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 9)
-                        .background(VeyoTheme.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(VeyoTheme.accent.opacity(0.18), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(.plain)
             }
@@ -654,12 +686,12 @@ struct VeyoCameraView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(VeyoTheme.surface.opacity(0.92), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(Color.black.opacity(0.58), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(VeyoTheme.border, lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(.white.opacity(0.15), lineWidth: 0.75)
         )
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14)
     }
 
     @ViewBuilder
@@ -683,7 +715,6 @@ struct VeyoCameraView: View {
                 range: controller.minISO...max(controller.minISO + 50, min(controller.maxISO, 6400))
             )
         case .shutter:
-            // Log-scale shutter slider for smooth precision across 1/8000s ... 1/2s
             let minLog = log2(max(1.0 / 8000.0, controller.minShutterSeconds))
             let maxLog = log2(max(controller.minShutterSeconds * 2, min(0.5, controller.maxShutterSeconds)))
             VeyoPrecisionSlider(
@@ -724,11 +755,11 @@ struct VeyoCameraView: View {
                 } label: {
                     Text("原片")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(controller.selectedPresetID == nil ? VeyoTheme.onAccent : VeyoTheme.textSecondary)
+                        .foregroundStyle(controller.selectedPresetID == nil ? VeyoTheme.onAccent : .white.opacity(0.85))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(
-                            controller.selectedPresetID == nil ? VeyoTheme.accent : VeyoTheme.controlSurface,
+                            controller.selectedPresetID == nil ? VeyoTheme.accent : Color.white.opacity(0.14),
                             in: Capsule()
                         )
                 }
@@ -741,11 +772,11 @@ struct VeyoCameraView: View {
                     } label: {
                         Text(category.title)
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(isSelected ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                            .foregroundStyle(isSelected ? .white : .white.opacity(0.55))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 5)
                             .background(
-                                isSelected ? VeyoTheme.controlSurface : Color.clear,
+                                isSelected ? Color.white.opacity(0.18) : Color.clear,
                                 in: Capsule()
                             )
                     }
@@ -779,7 +810,7 @@ struct VeyoCameraView: View {
             if items.isEmpty {
                 Text("暂无自定义预设，可在照片暗房中保存或从电脑同步。")
                     .font(.caption2)
-                    .foregroundStyle(VeyoTheme.textMuted)
+                    .foregroundStyle(.white.opacity(0.6))
                     .frame(height: 76)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -794,12 +825,12 @@ struct VeyoCameraView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(VeyoTheme.surface.opacity(0.95), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(Color.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(VeyoTheme.border, lineWidth: 0.75)
+                .stroke(.white.opacity(0.15), lineWidth: 0.75)
         )
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14)
         .onAppear {
             controller.refreshLivePresetThumbnails(
                 builtIns: viewModel.builtInPresets,
@@ -821,170 +852,199 @@ struct VeyoCameraView: View {
                             .scaledToFill()
                     } else {
                         LinearGradient(
-                            colors: [VeyoTheme.controlSurface, VeyoTheme.canvas],
+                            colors: [Color.white.opacity(0.15), Color.black.opacity(0.4)],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
                         Image(systemName: "camera.filters")
                             .font(.caption)
-                            .foregroundStyle(VeyoTheme.textMuted)
+                            .foregroundStyle(.white.opacity(0.5))
                     }
                 }
-                .frame(width: 58, height: 58)
+                .frame(width: 56, height: 56)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(isSelected ? VeyoTheme.accent : VeyoTheme.border, lineWidth: isSelected ? 2 : 0.75)
+                        .stroke(isSelected ? VeyoTheme.accent : .white.opacity(0.2), lineWidth: isSelected ? 2 : 0.75)
                 )
 
                 Text(preset.name)
                     .font(.system(size: 10, weight: isSelected ? .bold : .medium))
-                    .foregroundStyle(isSelected ? VeyoTheme.accent : VeyoTheme.textSecondary)
+                    .foregroundStyle(isSelected ? VeyoTheme.accent : .white.opacity(0.85))
                     .lineLimit(1)
-                    .frame(width: 62)
+                    .frame(width: 60)
             }
         }
         .buttonStyle(.plain)
     }
 
-    private var modeSwitcherRow: some View {
-        HStack(spacing: 22) {
-            ForEach(CameraShootingMode.allCases) { mode in
-                let isSelected = controller.shootingMode == mode
-                Button {
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                        controller.shootingMode = mode
-                    }
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                } label: {
-                    VStack(spacing: 3) {
-                        Text(mode.title)
-                            .font(.system(size: 13, weight: isSelected ? .bold : .medium))
-                            .foregroundStyle(isSelected ? VeyoTheme.accent : VeyoTheme.textMuted)
-                        Circle()
-                            .fill(isSelected ? VeyoTheme.accent : Color.clear)
-                            .frame(width: 4, height: 4)
+    // MARK: - Viewfinder Overlays
+
+    private var permissionFallbackView: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "camera.fill")
+                .font(.system(size: 36))
+                .foregroundStyle(VeyoTheme.textMuted)
+            Text(controller.permissionDeniedMessage ?? "正在启动相机…")
+                .font(.subheadline)
+                .foregroundStyle(VeyoTheme.textSecondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+            if controller.permissionDeniedMessage != nil {
+                Button("前往系统设置") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderedProminent)
+                .tint(VeyoTheme.accent)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black)
+    }
+
+    private var activePresetBadge: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(VeyoTheme.accent)
+                .frame(width: 6, height: 6)
+            Text(controller.isHoldingOriginalPreview ? "原片对比" : "\(controller.selectedPresetName) · \(Int((controller.presetIntensity * 100).rounded()))%")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color.black.opacity(0.48), in: Capsule())
+        .overlay(
+            Capsule().stroke(VeyoTheme.accent.opacity(0.65), lineWidth: 0.75)
+        )
+        .onLongPressGesture(minimumDuration: 0.08, pressing: { pressing in
+            controller.setHoldingOriginalPreview(pressing)
+        }, perform: {})
+    }
+
+    private var proTelemetryBadge: some View {
+        let t = controller.telemetry
+        return HStack(spacing: 6) {
+            Text(controller.isPortraitDepthEnabled ? controller.selectedApertureStop.label : t.formattedAperture)
+            Text("ISO \(Int(t.iso.rounded()))")
+            Text(t.formattedShutter)
+            Text("\(Int(t.whiteBalanceKelvin.rounded()))K")
+        }
+        .font(.system(size: 10, weight: .medium, design: .monospaced))
+        .foregroundStyle(.white.opacity(0.92))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(Color.black.opacity(0.45), in: Capsule())
+    }
+
+    private var portraitDepthBadge: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "f.cursive.circle.fill")
+                .font(.system(size: 11))
+            Text(controller.selectedApertureStop.label)
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+        }
+        .foregroundStyle(VeyoTheme.onAccent)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(VeyoTheme.ratingStar, in: Capsule())
+    }
+
+    private func aspectRatioMaskOverlay(in size: CGSize, aspect: CameraAspectRatio) -> some View {
+        let targetRatio = aspect.portraitWidthOverHeight
+        let currentRatio = size.width / max(1, size.height)
+        return ZStack {
+            if targetRatio > currentRatio {
+                let activeHeight = size.width / targetRatio
+                let barHeight = max(0, (size.height - activeHeight) * 0.5)
+                VStack(spacing: 0) {
+                    Color.black.opacity(0.45).frame(height: barHeight)
+                    Rectangle().fill(Color.white.opacity(0.28)).frame(height: 0.6)
+                    Spacer()
+                    Rectangle().fill(Color.white.opacity(0.28)).frame(height: 0.6)
+                    Color.black.opacity(0.45).frame(height: barHeight)
+                }
+            } else {
+                let activeWidth = size.height * targetRatio
+                let barWidth = max(0, (size.width - activeWidth) * 0.5)
+                HStack(spacing: 0) {
+                    Color.black.opacity(0.45).frame(width: barWidth)
+                    Rectangle().fill(Color.white.opacity(0.28)).frame(width: 0.6)
+                    Spacer()
+                    Rectangle().fill(Color.white.opacity(0.28)).frame(width: 0.6)
+                    Color.black.opacity(0.45).frame(width: barWidth)
+                }
             }
         }
     }
 
-    private var shutterRow: some View {
-        HStack(alignment: .center) {
-            // Bottom-left: last capture thumbnail -> jump directly into DarkroomView
-            Button {
-                guard let last = controller.lastCapture else { return }
-                dismiss()
-                Task { @MainActor in
-                    await viewModel.openCapturedPhotoInDarkroom(projectID: last.projectID, entryID: last.entryID)
-                }
-            } label: {
-                ZStack(alignment: .topTrailing) {
-                    if let thumb = controller.lastCaptureThumbnail {
-                        Image(uiImage: thumb)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 50, height: 50)
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .stroke(VeyoTheme.accent.opacity(0.85), lineWidth: 1.5)
-                            )
-                    } else {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(VeyoTheme.surface)
-                            .frame(width: 50, height: 50)
-                            .overlay(
-                                Image(systemName: "photo")
-                                    .font(.callout)
-                                    .foregroundStyle(VeyoTheme.textMuted)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .stroke(VeyoTheme.border, lineWidth: 1)
-                            )
-                    }
+    private var ruleOfThirdsGrid: some View {
+        GeometryReader { proxy in
+            let w = proxy.size.width
+            let h = proxy.size.height
+            Path { path in
+                path.move(to: CGPoint(x: w / 3, y: 0))
+                path.addLine(to: CGPoint(x: w / 3, y: h))
+                path.move(to: CGPoint(x: w * 2 / 3, y: 0))
+                path.addLine(to: CGPoint(x: w * 2 / 3, y: h))
+                path.move(to: CGPoint(x: 0, y: h / 3))
+                path.addLine(to: CGPoint(x: w, y: h / 3))
+                path.move(to: CGPoint(x: 0, y: h * 2 / 3))
+                path.addLine(to: CGPoint(x: w, y: h * 2 / 3))
+            }
+            .stroke(Color.white.opacity(0.24), lineWidth: 0.6)
+        }
+    }
 
-                    if controller.sessionCaptureCount > 0 {
-                        Text("\(controller.sessionCaptureCount)")
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                            .foregroundStyle(VeyoTheme.onAccent)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(VeyoTheme.accent, in: Capsule())
-                            .offset(x: 6, y: -6)
-                    }
+    private var horizonLevelIndicator: some View {
+        let isLevel = abs(controller.rollDegrees) < 1.2
+        return ZStack {
+            HStack(spacing: 54) {
+                Rectangle()
+                    .fill(Color.white.opacity(0.45))
+                    .frame(width: 14, height: 1)
+                Rectangle()
+                    .fill(Color.white.opacity(0.45))
+                    .frame(width: 14, height: 1)
+            }
+            Rectangle()
+                .fill(isLevel ? VeyoTheme.ratingStar : Color.white.opacity(0.8))
+                .frame(width: 44, height: isLevel ? 1.8 : 1.1)
+                .rotationEffect(.degrees(-controller.rollDegrees))
+                .animation(.linear(duration: 0.06), value: controller.rollDegrees)
+        }
+    }
+
+    private func focusReticleView(at normalized: CGPoint, in size: CGSize) -> some View {
+        let x = normalized.x * size.width
+        let y = normalized.y * size.height
+        return VStack(spacing: 4) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(VeyoTheme.ratingStar, lineWidth: 1.5)
+                    .frame(width: 68, height: 68)
+                if controller.isFocusLocked {
+                    Text("AE/AF 锁定")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(VeyoTheme.onAccent)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(VeyoTheme.ratingStar, in: Capsule())
+                        .offset(y: -44)
                 }
             }
-            .buttonStyle(.plain)
-            .disabled(controller.lastCapture == nil)
-
-            Spacer()
-
-            // Center: Shutter button
-            Button {
-                controller.triggerCapture(viewModel: viewModel)
-            } label: {
-                let ringColor: Color = switch controller.captureFormat {
-                case .raw: VeyoTheme.ratingStar
-                case .live: VeyoTheme.accent
-                case .heif: Color.white
-                }
-                ZStack {
-                    Circle()
-                        .stroke(ringColor, lineWidth: 3.5)
-                        .frame(width: 74, height: 74)
-                    Circle()
-                        .fill(controller.isCapturing ? VeyoTheme.accent : Color.white)
-                        .frame(width: controller.isCapturing ? 56 : 62, height: controller.isCapturing ? 56 : 62)
-                        .animation(.easeOut(duration: 0.1), value: controller.isCapturing)
-                }
-            }
-            .buttonStyle(.plain)
-            .disabled(!controller.isAuthorized || controller.isCapturing)
-
-            Spacer()
-
-            // Right: Preset drawer toggle + Camera flip
-            HStack(spacing: 10) {
-                Button {
-                    withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
-                        controller.isPresetDrawerOpen.toggle()
-                    }
-                    if controller.isPresetDrawerOpen {
-                        controller.refreshLivePresetThumbnails(
-                            builtIns: viewModel.builtInPresets,
-                            userPresets: viewModel.activeUserPresets
-                        )
-                    }
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                } label: {
-                    let hasPreset = controller.selectedPresetID != nil
-                    Image(systemName: "camera.filters")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(controller.isPresetDrawerOpen || hasPreset ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
-                        .frame(width: 44, height: 44)
-                        .background(
-                            controller.isPresetDrawerOpen || hasPreset ? VeyoTheme.accent : VeyoTheme.surface,
-                            in: Circle()
-                        )
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    controller.toggleFrontBackCamera()
-                } label: {
-                    Image(systemName: "arrow.triangle.2.circlepath.camera")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(VeyoTheme.textPrimary)
-                        .frame(width: 44, height: 44)
-                        .background(VeyoTheme.surface, in: Circle())
-                }
-                .buttonStyle(.plain)
+            if abs(controller.evBias) > 0.05 || isDraggingEV {
+                Text(String(format: "EV %+.1f", controller.evBias))
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(VeyoTheme.ratingStar)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.black.opacity(0.6), in: Capsule())
             }
         }
+        .position(x: x, y: y)
     }
 
     // MARK: - Camera Settings Sheet

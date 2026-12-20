@@ -368,7 +368,7 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
 
         if !isConfigured {
             videoOutput.videoSettings = [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
             ]
             videoOutput.alwaysDiscardsLateVideoFrames = true
             videoOutput.setSampleBufferDelegate(self, queue: videoOutputQueue)
@@ -1011,7 +1011,7 @@ public final class VeyoCameraController {
     public var sessionCaptureCount: Int = 0
 
     // Engine & Bridge
-    public let previewState = CameraMetalPreviewState()
+    public let previewState: CameraMetalPreviewState
     @ObservationIgnored private let engine: CameraSessionEngine
     @ObservationIgnored private let photoEngine: PhotoEngine
     @ObservationIgnored private let motionManager = CMMotionManager()
@@ -1022,7 +1022,9 @@ public final class VeyoCameraController {
 
     public init(photoEngine: PhotoEngine) {
         self.photoEngine = photoEngine
-        self.engine = CameraSessionEngine(previewState: previewState)
+        let preview = CameraMetalPreviewState(photoEngine: photoEngine)
+        self.previewState = preview
+        self.engine = CameraSessionEngine(previewState: preview)
 
         let defaults = UserDefaults.standard
         self.shootingMode = CameraShootingMode(rawValue: defaults.string(forKey: "veyo.camera.shootingMode") ?? "") ?? .auto

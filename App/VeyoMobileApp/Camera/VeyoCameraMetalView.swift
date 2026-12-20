@@ -1,45 +1,90 @@
 import CoreImage
 import Metal
-import MetalKit
+import QuartzCore
 import SwiftUI
 import UIKit
 import VeyoMobileCore
 import VeyoPhotoEngine
 
-/// Thread-safe bridge carrying the latest camera CVPixelBuffer and live preset grade into `MTKView`.
+/// Zero-latency, off-main-thread Metal/CoreImage renderer writing camera frames directly to `CAMetalLayer`.
 public final class CameraMetalPreviewState: @unchecked Sendable {
     private let lock = NSLock()
+    private let photoEngine: PhotoEngine
+    private let commandQueue: MTLCommandQueue?
+    private let displayP3ColorSpace: CGColorSpace
+    private let extendedLinearP3ColorSpace: CGColorSpace
+    private let configRenderQueue = DispatchQueue(label: "com.veyo.mobile.camera.configRender", qos: .userInteractive)
+
+    private weak var metalLayer: CAMetalLayer?
+    private var drawableSize: CGSize = .zero
+    private var colorPixelFormat: MTLPixelFormat = .rgba16Float
     private var latestPixelBuffer: CVPixelBuffer?
     private var activeGrade: PhotoGradeSettings = .default
     private var isHDREnabled: Bool = true
     private var isBypassingGrade: Bool = false
-    private var isDisplayPending: Bool = false
-    private weak var attachedView: MTKView?
+    private var isRendering: Bool = false
 
-    public init() {}
+    public init(photoEngine: PhotoEngine) {
+        self.photoEngine = photoEngine
+        self.commandQueue = photoEngine.metalDevice.makeCommandQueue()
+        self.displayP3ColorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        self.extendedLinearP3ColorSpace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? CGColorSpaceCreateDeviceRGB()
+    }
 
-    public func attach(_ view: MTKView) {
+    @MainActor
+    public func attach(layer: CAMetalLayer, drawableSize: CGSize, pixelFormat: MTLPixelFormat) {
         lock.lock()
-        attachedView = view
+        self.metalLayer = layer
+        self.drawableSize = drawableSize
+        self.colorPixelFormat = pixelFormat
         lock.unlock()
     }
 
+    @MainActor
+    public func updateDrawableSize(_ size: CGSize, pixelFormat: MTLPixelFormat) {
+        lock.lock()
+        self.drawableSize = size
+        self.colorPixelFormat = pixelFormat
+        lock.unlock()
+    }
+
+    /// Called directly from `AVCaptureVideoDataOutput`'s high-priority background queue.
+    /// Renders directly to `CAMetalLayer` off the main thread for ultra-low glass-to-glass latency.
     public func updatePixelBuffer(_ pixelBuffer: CVPixelBuffer) {
         lock.lock()
         latestPixelBuffer = pixelBuffer
-        let shouldSchedule = !isDisplayPending && attachedView != nil
-        if shouldSchedule {
-            isDisplayPending = true
+        if isRendering {
+            // Drop frame if GPU submission is currently busy to prevent latency buildup.
+            lock.unlock()
+            return
         }
+        isRendering = true
+        let layer = metalLayer
+        let size = drawableSize
+        let pixelFormat = colorPixelFormat
+        let grade = activeGrade
+        let hdr = isHDREnabled
+        let bypassed = isBypassingGrade
         lock.unlock()
 
-        if shouldSchedule {
-            Task { @MainActor [weak self] in
-                self?.requestDisplayOnMain()
-            }
+        defer {
+            lock.lock()
+            isRendering = false
+            lock.unlock()
         }
+
+        render(
+            pixelBuffer: pixelBuffer,
+            into: layer,
+            drawableSize: size,
+            pixelFormat: pixelFormat,
+            grade: grade,
+            isHDR: hdr,
+            isBypassed: bypassed
+        )
     }
 
+    /// Updates live preset/HDR settings and triggers an immediate off-main-thread re-render.
     public func updateRenderConfig(
         grade: PhotoGradeSettings,
         isHDREnabled: Bool,
@@ -49,35 +94,37 @@ public final class CameraMetalPreviewState: @unchecked Sendable {
         self.activeGrade = grade
         self.isHDREnabled = isHDREnabled
         self.isBypassingGrade = isBypassingGrade
-        let shouldSchedule = !isDisplayPending && attachedView != nil
-        if shouldSchedule {
-            isDisplayPending = true
+        let buffer = latestPixelBuffer
+        let alreadyBusy = isRendering
+        if !alreadyBusy && buffer != nil {
+            isRendering = true
         }
+        let layer = metalLayer
+        let size = drawableSize
+        let pixelFormat = colorPixelFormat
         lock.unlock()
 
-        if shouldSchedule {
-            Task { @MainActor [weak self] in
-                self?.requestDisplayOnMain()
+        guard !alreadyBusy, let buffer else { return }
+        configRenderQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.lock.lock()
+                self.isRendering = false
+                self.lock.unlock()
             }
+            self.render(
+                pixelBuffer: buffer,
+                into: layer,
+                drawableSize: size,
+                pixelFormat: pixelFormat,
+                grade: grade,
+                isHDR: isHDREnabled,
+                isBypassed: isBypassingGrade
+            )
         }
     }
 
-    @MainActor
-    private func requestDisplayOnMain() {
-        lock.lock()
-        isDisplayPending = false
-        let view = attachedView
-        lock.unlock()
-        view?.setNeedsDisplay()
-    }
-
-    public func snapshot() -> (pixelBuffer: CVPixelBuffer?, grade: PhotoGradeSettings, isHDR: Bool, isBypassed: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
-        return (latestPixelBuffer, activeGrade, isHDREnabled, isBypassingGrade)
-    }
-
-    /// Captures a small downscaled UIImage from the latest live camera frame for preset thumbnails.
+    /// Captures a small downscaled CIImage from the latest live camera frame for preset thumbnails.
     public func captureThumbnailBaseCI() -> CIImage? {
         lock.lock()
         let buffer = latestPixelBuffer
@@ -90,96 +137,33 @@ public final class CameraMetalPreviewState: @unchecked Sendable {
         let scale = min(1.0, 140.0 / maxSide)
         return ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
     }
-}
 
-/// Real-time Metal/CoreImage camera viewfinder powered by `PhotoEngine` with optional EDR/HDR display.
-struct VeyoCameraMetalView: UIViewRepresentable {
-    let photoEngine: PhotoEngine
-    let previewState: CameraMetalPreviewState
-    let isHDREnabled: Bool
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(photoEngine: photoEngine, previewState: previewState)
-    }
-
-    func makeUIView(context: Context) -> MTKView {
-        let mtkView = MTKView(frame: .zero, device: photoEngine.metalDevice)
-        mtkView.delegate = context.coordinator
-        mtkView.framebufferOnly = false
-        mtkView.isPaused = true
-        mtkView.enableSetNeedsDisplay = true
-        mtkView.backgroundColor = .black
-        mtkView.isOpaque = true
-        mtkView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        mtkView.contentMode = .scaleAspectFill
-        configureColorSpace(for: mtkView, hdr: isHDREnabled)
-        context.coordinator.configuredHDR = isHDREnabled
-        previewState.attach(mtkView)
-        return mtkView
-    }
-
-    func updateUIView(_ uiView: MTKView, context: Context) {
-        if context.coordinator.configuredHDR != isHDREnabled {
-            configureColorSpace(for: uiView, hdr: isHDREnabled)
-            context.coordinator.configuredHDR = isHDREnabled
-            uiView.setNeedsDisplay()
-        }
-    }
-
-    private func configureColorSpace(for mtkView: MTKView, hdr: Bool) {
-        let targetFormat: MTLPixelFormat = hdr ? .rgba16Float : .bgra8Unorm
-        if mtkView.colorPixelFormat != targetFormat {
-            mtkView.colorPixelFormat = targetFormat
-        }
-        if let metalLayer = mtkView.layer as? CAMetalLayer {
-            if metalLayer.wantsExtendedDynamicRangeContent != hdr {
-                metalLayer.wantsExtendedDynamicRangeContent = hdr
-            }
-            let targetCS = hdr
-                ? CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
-                : CGColorSpace(name: CGColorSpace.displayP3)
-            if let targetCS {
-                metalLayer.colorspace = targetCS
-            }
-        }
-    }
-
-    @MainActor
-    final class Coordinator: NSObject, MTKViewDelegate {
-        private let photoEngine: PhotoEngine
-        private let previewState: CameraMetalPreviewState
-        private let commandQueue: MTLCommandQueue?
-        private let displayP3ColorSpace: CGColorSpace
-        private let extendedLinearP3ColorSpace: CGColorSpace
-        var configuredHDR: Bool?
-
-        init(photoEngine: PhotoEngine, previewState: CameraMetalPreviewState) {
-            self.photoEngine = photoEngine
-            self.previewState = previewState
-            self.commandQueue = photoEngine.metalDevice.makeCommandQueue()
-            self.displayP3ColorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
-            self.extendedLinearP3ColorSpace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? CGColorSpaceCreateDeviceRGB()
-            super.init()
+    private func render(
+        pixelBuffer: CVPixelBuffer,
+        into layer: CAMetalLayer?,
+        drawableSize: CGSize,
+        pixelFormat: MTLPixelFormat,
+        grade: PhotoGradeSettings,
+        isHDR: Bool,
+        isBypassed: Bool
+    ) {
+        guard let layer,
+              let commandQueue,
+              drawableSize.width > 1,
+              drawableSize.height > 1 else {
+            return
         }
 
-        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
-
-        func draw(in view: MTKView) {
-            let state = previewState.snapshot()
-            guard let pixelBuffer = state.pixelBuffer,
-                  let commandQueue,
-                  let drawable = view.currentDrawable,
+        autoreleasepool {
+            guard let drawable = layer.nextDrawable(),
                   let commandBuffer = commandQueue.makeCommandBuffer() else {
                 return
             }
 
-            let drawableSize = view.drawableSize
-            guard drawableSize.width > 1, drawableSize.height > 1 else { return }
-
             var image = CIImage(cvPixelBuffer: pixelBuffer)
-            if !state.isBypassed && state.grade.isEdited {
+            if !isBypassed && grade.isEdited {
                 image = photoEngine.applyGrade(
-                    state.grade,
+                    grade,
                     to: image,
                     applyColorAdjustments: true,
                     applyCrop: false,
@@ -188,10 +172,10 @@ struct VeyoCameraMetalView: UIViewRepresentable {
                 )
             }
 
-            // Aspect-fill into the MTKView drawable bounds
             let srcExtent = image.extent
             guard srcExtent.width > 0, srcExtent.height > 0 else { return }
 
+            // Aspect-fill into the full-bleed CAMetalLayer drawable bounds
             let scaleX = drawableSize.width / srcExtent.width
             let scaleY = drawableSize.height / srcExtent.height
             let scale = max(scaleX, scaleY)
@@ -206,11 +190,11 @@ struct VeyoCameraMetalView: UIViewRepresentable {
             let positioned = image.transformed(by: transform)
             let bounds = CGRect(origin: .zero, size: drawableSize)
 
-            let outputColorSpace = state.isHDR ? extendedLinearP3ColorSpace : displayP3ColorSpace
+            let outputColorSpace = isHDR ? extendedLinearP3ColorSpace : displayP3ColorSpace
             let destination = CIRenderDestination(
                 width: Int(drawableSize.width),
                 height: Int(drawableSize.height),
-                pixelFormat: view.colorPixelFormat,
+                pixelFormat: pixelFormat,
                 commandBuffer: commandBuffer,
                 mtlTextureProvider: { () -> MTLTexture in
                     drawable.texture
@@ -222,5 +206,94 @@ struct VeyoCameraMetalView: UIViewRepresentable {
             commandBuffer.present(drawable)
             commandBuffer.commit()
         }
+    }
+}
+
+/// Native `CAMetalLayer`-backed UIView for zero-overhead, full-bleed camera preview.
+@MainActor
+final class CameraMetalLayerView: UIView {
+    override class var layerClass: AnyClass { CAMetalLayer.self }
+
+    var metalLayer: CAMetalLayer {
+        // Guaranteed by `layerClass`.
+        layer as! CAMetalLayer
+    }
+
+    private let previewState: CameraMetalPreviewState
+    private var configuredHDR: Bool?
+
+    init(device: MTLDevice, previewState: CameraMetalPreviewState, isHDREnabled: Bool) {
+        self.previewState = previewState
+        super.init(frame: .zero)
+        isOpaque = true
+        backgroundColor = .black
+
+        let mLayer = metalLayer
+        mLayer.device = device
+        mLayer.framebufferOnly = false
+        mLayer.presentsWithTransaction = false
+        mLayer.contentsScale = UIScreen.main.scale
+        applyHDRConfiguration(isHDREnabled)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func applyHDRConfiguration(_ hdr: Bool) {
+        guard configuredHDR != hdr else { return }
+        configuredHDR = hdr
+        let mLayer = metalLayer
+        let targetFormat: MTLPixelFormat = hdr ? .rgba16Float : .bgra8Unorm
+        mLayer.pixelFormat = targetFormat
+        mLayer.wantsExtendedDynamicRangeContent = hdr
+        let targetCS = hdr
+            ? CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
+            : CGColorSpace(name: CGColorSpace.displayP3)
+        if let targetCS {
+            mLayer.colorspace = targetCS
+        }
+        syncDrawableGeometry()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        syncDrawableGeometry()
+    }
+
+    private func syncDrawableGeometry() {
+        let scale = window?.screen.scale ?? UIScreen.main.scale
+        let mLayer = metalLayer
+        if mLayer.contentsScale != scale {
+            mLayer.contentsScale = scale
+        }
+        let pixelSize = CGSize(
+            width: max(1, (bounds.width * scale).rounded()),
+            height: max(1, (bounds.height * scale).rounded())
+        )
+        if mLayer.drawableSize != pixelSize {
+            mLayer.drawableSize = pixelSize
+        }
+        previewState.attach(layer: mLayer, drawableSize: pixelSize, pixelFormat: mLayer.pixelFormat)
+    }
+}
+
+/// Real-time zero-latency Metal camera viewfinder powered by `PhotoEngine` with optional EDR/HDR display.
+struct VeyoCameraMetalView: UIViewRepresentable {
+    let photoEngine: PhotoEngine
+    let previewState: CameraMetalPreviewState
+    let isHDREnabled: Bool
+
+    func makeUIView(context: Context) -> CameraMetalLayerView {
+        CameraMetalLayerView(
+            device: photoEngine.metalDevice,
+            previewState: previewState,
+            isHDREnabled: isHDREnabled
+        )
+    }
+
+    func updateUIView(_ uiView: CameraMetalLayerView, context: Context) {
+        uiView.applyHDRConfiguration(isHDREnabled)
     }
 }

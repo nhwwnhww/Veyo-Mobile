@@ -181,6 +181,7 @@ public final class DarkroomViewModel {
     public var smartEnhanceSelectedStyleID: String?
     public var smartEnhanceIntensity: Double = 0.90
     public var smartEnhanceThumbnails: [String: UIImage] = [:]
+    public var smartEnhanceSceneOverride: AutoEnhanceSceneOverride = .auto
 
     public var isFullscreenPreviewPresented: Bool = false
     public var isDevelopDrawerExpanded: Bool = false
@@ -281,6 +282,8 @@ public final class DarkroomViewModel {
     private var activePresetBaseRecipe: PhotoPresetRecipe?
     private var presetThumbTask: Task<Void, Never>?
     private var smartEnhanceTask: Task<Void, Never>?
+    private var smartEnhanceThumbnailTask: Task<Void, Never>?
+    private var smartEnhanceOriginalAnalysis: PhotoAnalysisProfile?
     private var smartEnhanceBaselineGrade: PhotoGradeSettings?
     private var smartEnhanceBaselineBaseRecipe: PhotoPresetRecipe?
     private var smartEnhanceDidCommit: Bool = false
@@ -3658,6 +3661,10 @@ public final class DarkroomViewModel {
         }
 
         smartEnhanceTask?.cancel()
+        smartEnhanceThumbnailTask?.cancel()
+        smartEnhanceThumbnailTask = nil
+        smartEnhanceOriginalAnalysis = nil
+        smartEnhanceSceneOverride = .auto
         smartEnhanceBaselineGrade = photoGrade
         smartEnhanceBaselineBaseRecipe = activePresetBaseRecipe
         smartEnhanceDidCommit = false
@@ -3688,6 +3695,7 @@ public final class DarkroomViewModel {
                       self.isSmartEnhanceSheetPresented,
                       self.smartEnhanceClipID == clipID,
                       self.selectedClipID == clipID else { return }
+                self.smartEnhanceOriginalAnalysis = session.analysis
                 self.smartEnhanceSession = session
                 self.smartEnhanceIntensity = session.defaultIntensity
                 self.isAnalyzingSmartEnhance = false
@@ -3695,16 +3703,67 @@ public final class DarkroomViewModel {
                     self.smartEnhanceSelectedStyleID = first.id
                     self.applySmartEnhancePreview(recommendation: first, intensity: session.defaultIntensity)
                 }
+                self.startSmartEnhanceThumbnails(
+                    for: session.recommendations,
+                    proxy: proxy,
+                    baselineGrade: baselineGrade,
+                    intensity: session.defaultIntensity,
+                    clipID: clipID
+                )
             }
+        }
+    }
 
+    public func overrideSmartEnhanceScene(_ mode: AutoEnhanceSceneOverride) {
+        guard mode != smartEnhanceSceneOverride else { return }
+        guard let originalAnalysis = smartEnhanceOriginalAnalysis ?? smartEnhanceSession?.analysis,
+              let proxy = activePhotoProxy,
+              let clipID = smartEnhanceClipID,
+              selectedClipID == clipID else {
+            return
+        }
+
+        smartEnhanceSceneOverride = mode
+        let updatedSession = photoEngine.recomputeRecommendations(
+            from: originalAnalysis,
+            override: mode
+        )
+        smartEnhanceSession = updatedSession
+        smartEnhanceThumbnails = [:]
+
+        if let first = updatedSession.recommendations.first {
+            smartEnhanceSelectedStyleID = first.id
+            applySmartEnhancePreview(recommendation: first, intensity: smartEnhanceIntensity)
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+
+        startSmartEnhanceThumbnails(
+            for: updatedSession.recommendations,
+            proxy: proxy,
+            baselineGrade: smartEnhanceBaselineGrade ?? photoGrade,
+            intensity: smartEnhanceIntensity,
+            clipID: clipID
+        )
+    }
+
+    private func startSmartEnhanceThumbnails(
+        for recommendations: [AutoStyleRecommendation],
+        proxy: PhotoProxyPayload,
+        baselineGrade: PhotoGradeSettings,
+        intensity: Double,
+        clipID: UUID
+    ) {
+        smartEnhanceThumbnailTask?.cancel()
+        let engine = photoEngine
+        smartEnhanceThumbnailTask = Task.detached(priority: .userInitiated) { [weak self] in
             let baseCI = engine.makePresetPreviewBase(from: proxy, maxLongEdge: 220)
-            for rec in session.recommendations {
+            for rec in recommendations {
                 if Task.isCancelled { return }
                 var previewGrade = baselineGrade
                 previewGrade.applyPresetRecipe(
                     rec.synthesizedRecipe,
                     presetID: PhotoPreset.autoEnhanceID,
-                    intensity: session.defaultIntensity
+                    intensity: intensity
                 )
                 let box = SendableCGImageBox(image: engine.renderPresetThumbnailCGImage(baseCI: baseCI, grade: previewGrade))
                 await MainActor.run { [weak self] in
@@ -3803,6 +3862,10 @@ public final class DarkroomViewModel {
     private func cleanupSmartEnhanceSession() {
         smartEnhanceTask?.cancel()
         smartEnhanceTask = nil
+        smartEnhanceThumbnailTask?.cancel()
+        smartEnhanceThumbnailTask = nil
+        smartEnhanceOriginalAnalysis = nil
+        smartEnhanceSceneOverride = .auto
         isAnalyzingSmartEnhance = false
         smartEnhanceSession = nil
         smartEnhanceSelectedStyleID = nil

@@ -775,6 +775,18 @@ public final class PhotoEngine: @unchecked Sendable {
         }
     }
 
+    public func recomputeRecommendations(
+        from analysis: PhotoAnalysisProfile,
+        override: AutoEnhanceSceneOverride,
+        maxRecommendations: Int = 4
+    ) -> AutoEnhanceSessionResult {
+        autoEnhancer.recomputeRecommendations(
+            from: analysis,
+            override: override,
+            maxRecommendations: maxRecommendations
+        )
+    }
+
     public func makePresetPreviewBase(from proxy: PhotoProxyPayload, maxLongEdge: CGFloat = 140) -> CIImage {
         downscaleIfNeeded(normalizeOrigin(proxy.proxyCIImage), maxLongEdge: maxLongEdge)
     }

@@ -94,6 +94,25 @@ public struct AutoStyleRecommendation: Identifiable, Codable, Equatable, Hashabl
     public let synthesizedRecipe: PhotoPresetRecipe
 }
 
+/// User-selectable manual scene override for Smart Auto-Enhance recommendations.
+public enum AutoEnhanceSceneOverride: String, CaseIterable, Identifiable, Codable, Equatable, Hashable, Sendable {
+    case auto
+    case portraitSingle
+    case portraitGroup
+    case general
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .auto: return "自动识别"
+        case .portraitSingle: return "人像 · 单人"
+        case .portraitGroup: return "人像 · 合照"
+        case .general: return "通用 / 风景"
+        }
+    }
+}
+
 /// Complete session output for the "Analyze -> Recommend 3-4 Styles -> Adaptive Apply" flow.
 public struct AutoEnhanceSessionResult: Codable, Equatable, Hashable, Sendable {
     public let analysis: PhotoAnalysisProfile
@@ -183,6 +202,109 @@ public struct PhotoAutoEnhancer: Sendable {
             )
         }
 
+        let recommendations = buildRecommendations(for: analysis, maxRecommendations: maxRecommendations)
+        return AutoEnhanceSessionResult(
+            analysis: analysis,
+            recommendations: recommendations,
+            defaultIntensity: 0.90
+        )
+    }
+
+    /// Recomputes Top-4 recommendations from a previously extracted `PhotoAnalysisProfile`
+    /// under a manual scene override without re-running Apple Vision or pixel histogram analysis.
+    public func recomputeRecommendations(
+        from analysis: PhotoAnalysisProfile,
+        override: AutoEnhanceSceneOverride,
+        maxRecommendations: Int = 4
+    ) -> AutoEnhanceSessionResult {
+        let effectiveAnalysis: PhotoAnalysisProfile
+        switch override {
+        case .auto:
+            effectiveAnalysis = analysis
+
+        case .portraitSingle:
+            let existing = analysis.portraitContext
+            let singleFraming: PortraitFraming = (existing.framing == .closeUp || existing.framing == .halfBody)
+                ? existing.framing
+                : .halfBody
+            let portrait = PortraitContext(
+                hasPortrait: true,
+                faceCount: 1,
+                framing: singleFraming,
+                faceMeanLuma: existing.faceMeanLuma,
+                faceWarmth: existing.faceWarmth
+            )
+            effectiveAnalysis = PhotoAnalysisProfile(
+                p05: analysis.p05, p25: analysis.p25, p50: analysis.p50, p75: analysis.p75, p95: analysis.p95,
+                spread: analysis.spread,
+                darkRatio: analysis.darkRatio, brightRatio: analysis.brightRatio,
+                clipHigh: analysis.clipHigh, clipLow: analysis.clipLow,
+                meanSat: analysis.meanSat, vividRatio: analysis.vividRatio,
+                warmthIndex: analysis.warmthIndex, highlightWarmth: analysis.highlightWarmth,
+                shadowCoolness: analysis.shadowCoolness, aquaShadowRatio: analysis.aquaShadowRatio,
+                bandWeights: analysis.bandWeights, bandPeakSat: analysis.bandPeakSat,
+                hasPortrait: true,
+                portraitContext: portrait,
+                hasSky: analysis.hasSky,
+                detectedKey: analysis.detectedKey,
+                diagnosisText: "已手动切换为：\(override.displayTitle)"
+            )
+
+        case .portraitGroup:
+            let existing = analysis.portraitContext
+            let portrait = PortraitContext(
+                hasPortrait: true,
+                faceCount: max(2, existing.faceCount),
+                framing: .group,
+                faceMeanLuma: existing.faceMeanLuma,
+                faceWarmth: existing.faceWarmth
+            )
+            effectiveAnalysis = PhotoAnalysisProfile(
+                p05: analysis.p05, p25: analysis.p25, p50: analysis.p50, p75: analysis.p75, p95: analysis.p95,
+                spread: analysis.spread,
+                darkRatio: analysis.darkRatio, brightRatio: analysis.brightRatio,
+                clipHigh: analysis.clipHigh, clipLow: analysis.clipLow,
+                meanSat: analysis.meanSat, vividRatio: analysis.vividRatio,
+                warmthIndex: analysis.warmthIndex, highlightWarmth: analysis.highlightWarmth,
+                shadowCoolness: analysis.shadowCoolness, aquaShadowRatio: analysis.aquaShadowRatio,
+                bandWeights: analysis.bandWeights, bandPeakSat: analysis.bandPeakSat,
+                hasPortrait: true,
+                portraitContext: portrait,
+                hasSky: analysis.hasSky,
+                detectedKey: analysis.detectedKey,
+                diagnosisText: "已手动切换为：\(override.displayTitle)"
+            )
+
+        case .general:
+            effectiveAnalysis = PhotoAnalysisProfile(
+                p05: analysis.p05, p25: analysis.p25, p50: analysis.p50, p75: analysis.p75, p95: analysis.p95,
+                spread: analysis.spread,
+                darkRatio: analysis.darkRatio, brightRatio: analysis.brightRatio,
+                clipHigh: analysis.clipHigh, clipLow: analysis.clipLow,
+                meanSat: analysis.meanSat, vividRatio: analysis.vividRatio,
+                warmthIndex: analysis.warmthIndex, highlightWarmth: analysis.highlightWarmth,
+                shadowCoolness: analysis.shadowCoolness, aquaShadowRatio: analysis.aquaShadowRatio,
+                bandWeights: analysis.bandWeights, bandPeakSat: analysis.bandPeakSat,
+                hasPortrait: false,
+                portraitContext: .none,
+                hasSky: analysis.hasSky,
+                detectedKey: analysis.detectedKey,
+                diagnosisText: "已手动切换为：\(override.displayTitle)"
+            )
+        }
+
+        let recommendations = buildRecommendations(for: effectiveAnalysis, maxRecommendations: maxRecommendations)
+        return AutoEnhanceSessionResult(
+            analysis: effectiveAnalysis,
+            recommendations: recommendations,
+            defaultIntensity: 0.90
+        )
+    }
+
+    private func buildRecommendations(
+        for analysis: PhotoAnalysisProfile,
+        maxRecommendations: Int
+    ) -> [AutoStyleRecommendation] {
         let generalTemplates = Self.builtInTemplates()
         var scoredGeneral: [(template: AutoStyleTemplate, score: Double)] = generalTemplates.map { template in
             (template, score(template: template, for: analysis))
@@ -236,7 +358,7 @@ public struct PhotoAutoEnhancer: Sendable {
             selected = routed
         }
 
-        let recommendations: [AutoStyleRecommendation] = selected.map { item in
+        return selected.map { item in
             let recipe = synthesizeRecipe(analysis: analysis, template: item.template)
             return AutoStyleRecommendation(
                 templateID: item.template.id,
@@ -247,12 +369,6 @@ public struct PhotoAutoEnhancer: Sendable {
                 synthesizedRecipe: recipe
             )
         }
-
-        return AutoEnhanceSessionResult(
-            analysis: analysis,
-            recommendations: recommendations,
-            defaultIntensity: 0.90
-        )
     }
 
     // MARK: - Stage 1: 8-bit sRGB Feature Extraction

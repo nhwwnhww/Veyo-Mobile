@@ -13,6 +13,7 @@ public final class CameraMetalPreviewState: @unchecked Sendable {
     private var activeGrade: PhotoGradeSettings = .default
     private var isHDREnabled: Bool = true
     private var isBypassingGrade: Bool = false
+    private var isDisplayPending: Bool = false
     private weak var attachedView: MTKView?
 
     public init() {}
@@ -26,10 +27,16 @@ public final class CameraMetalPreviewState: @unchecked Sendable {
     public func updatePixelBuffer(_ pixelBuffer: CVPixelBuffer) {
         lock.lock()
         latestPixelBuffer = pixelBuffer
+        let shouldSchedule = !isDisplayPending && attachedView != nil
+        if shouldSchedule {
+            isDisplayPending = true
+        }
         lock.unlock()
 
-        Task { @MainActor [weak self] in
-            self?.requestDisplayOnMain()
+        if shouldSchedule {
+            Task { @MainActor [weak self] in
+                self?.requestDisplayOnMain()
+            }
         }
     }
 
@@ -42,16 +49,23 @@ public final class CameraMetalPreviewState: @unchecked Sendable {
         self.activeGrade = grade
         self.isHDREnabled = isHDREnabled
         self.isBypassingGrade = isBypassingGrade
+        let shouldSchedule = !isDisplayPending && attachedView != nil
+        if shouldSchedule {
+            isDisplayPending = true
+        }
         lock.unlock()
 
-        Task { @MainActor [weak self] in
-            self?.requestDisplayOnMain()
+        if shouldSchedule {
+            Task { @MainActor [weak self] in
+                self?.requestDisplayOnMain()
+            }
         }
     }
 
     @MainActor
     private func requestDisplayOnMain() {
         lock.lock()
+        isDisplayPending = false
         let view = attachedView
         lock.unlock()
         view?.setNeedsDisplay()
@@ -99,14 +113,17 @@ struct VeyoCameraMetalView: UIViewRepresentable {
         mtkView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         mtkView.contentMode = .scaleAspectFill
         configureColorSpace(for: mtkView, hdr: isHDREnabled)
+        context.coordinator.configuredHDR = isHDREnabled
         previewState.attach(mtkView)
         return mtkView
     }
 
     func updateUIView(_ uiView: MTKView, context: Context) {
-        configureColorSpace(for: uiView, hdr: isHDREnabled)
-        previewState.attach(uiView)
-        uiView.setNeedsDisplay()
+        if context.coordinator.configuredHDR != isHDREnabled {
+            configureColorSpace(for: uiView, hdr: isHDREnabled)
+            context.coordinator.configuredHDR = isHDREnabled
+            uiView.setNeedsDisplay()
+        }
     }
 
     private func configureColorSpace(for mtkView: MTKView, hdr: Bool) {
@@ -134,6 +151,7 @@ struct VeyoCameraMetalView: UIViewRepresentable {
         private let commandQueue: MTLCommandQueue?
         private let displayP3ColorSpace: CGColorSpace
         private let extendedLinearP3ColorSpace: CGColorSpace
+        var configuredHDR: Bool?
 
         init(photoEngine: PhotoEngine, previewState: CameraMetalPreviewState) {
             self.photoEngine = photoEngine

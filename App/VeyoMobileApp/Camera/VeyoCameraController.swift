@@ -151,6 +151,22 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
     private let delegateLock = NSLock()
     private var inFlightDelegates: [Int64: PhotoCaptureDelegateProxy] = [:]
 
+    private let controlLock = NSLock()
+    private var pendingZoom: (factor: CGFloat, ramp: Bool)?
+    private var pendingEVBias: Float?
+    private var pendingManualExposure: (iso: Float?, shutterSeconds: Double?)?
+    private var pendingAutoExposure = false
+    private var pendingWhiteBalanceKelvin: Double?
+    private var pendingAutoWhiteBalance = false
+    private var pendingFocusPosition: Float?
+    private var pendingAutoFocus = false
+    private var isControlFlushScheduled = false
+
+    private var pendingOutputConfig: (format: CameraCaptureFormat, isDepthEnabled: Bool)?
+    private var isOutputReconfigScheduled = false
+    private var pendingSwitchRequest: (position: AVCaptureDevice.Position, format: CameraCaptureFormat, isHDREnabled: Bool, isDepthEnabled: Bool)?
+    private var isSwitchScheduled = false
+
     var onCapabilitiesUpdated: (@Sendable (CameraDeviceCapabilities) -> Void)?
     var onTelemetryUpdated: (@Sendable (CameraTelemetry) -> Void)?
     var onSessionError: (@Sendable (String) -> Void)?
@@ -198,17 +214,39 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
         isHDREnabled: Bool,
         isDepthEnabled: Bool
     ) {
+        controlLock.lock()
+        pendingSwitchRequest = (position, format, isHDREnabled, isDepthEnabled)
+        let shouldSchedule = !isSwitchScheduled
+        if shouldSchedule { isSwitchScheduled = true }
+        controlLock.unlock()
+
+        guard shouldSchedule else { return }
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            self.currentPosition = position
-            self.configureSessionLocked(
-                position: position,
-                format: format,
-                isHDREnabled: isHDREnabled,
-                isDepthEnabled: isDepthEnabled
-            )
-            if !self.session.isRunning {
-                self.session.startRunning()
+            while true {
+                self.controlLock.lock()
+                let req = self.pendingSwitchRequest
+                self.pendingSwitchRequest = nil
+                if req == nil {
+                    self.isSwitchScheduled = false
+                    self.controlLock.unlock()
+                    break
+                }
+                self.controlLock.unlock()
+                guard let req else { break }
+                if self.isConfigured && self.currentPosition == req.position {
+                    continue
+                }
+                self.currentPosition = req.position
+                self.configureSessionLocked(
+                    position: req.position,
+                    format: req.format,
+                    isHDREnabled: req.isHDREnabled,
+                    isDepthEnabled: req.isDepthEnabled
+                )
+                if !self.session.isRunning {
+                    self.session.startRunning()
+                }
             }
         }
     }
@@ -218,16 +256,44 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
         isHDREnabled: Bool,
         isDepthEnabled: Bool
     ) {
+        _ = isHDREnabled
+        controlLock.lock()
+        pendingOutputConfig = (format, isDepthEnabled)
+        let shouldSchedule = !isOutputReconfigScheduled
+        if shouldSchedule { isOutputReconfigScheduled = true }
+        controlLock.unlock()
+
+        guard shouldSchedule else { return }
         sessionQueue.async { [weak self] in
-            guard let self, self.isConfigured else { return }
-            self.session.beginConfiguration()
-            self.applyPhotoOutputConfigurationLocked(
-                format: format,
-                isHDREnabled: isHDREnabled,
-                isDepthEnabled: isDepthEnabled
-            )
-            self.session.commitConfiguration()
-            self.emitCapabilitiesLocked()
+            guard let self else { return }
+            while true {
+                self.controlLock.lock()
+                let next = self.pendingOutputConfig
+                self.pendingOutputConfig = nil
+                if next == nil {
+                    self.isOutputReconfigScheduled = false
+                    self.controlLock.unlock()
+                    break
+                }
+                self.controlLock.unlock()
+                guard let next, self.isConfigured else { continue }
+                let wantsRaw = (next.format == .raw) && self.photoOutput.isAppleProRAWSupported
+                let wantsLive = (next.format == .live) && self.photoOutput.isLivePhotoCaptureSupported && !wantsRaw
+                let wantsDepth = next.isDepthEnabled && (next.format == .heif) && self.photoOutput.isDepthDataDeliverySupported
+                let needsChange = (self.photoOutput.isAppleProRAWEnabled != wantsRaw)
+                    || (self.photoOutput.isLivePhotoCaptureEnabled != wantsLive)
+                    || (self.photoOutput.isDepthDataDeliveryEnabled != wantsDepth)
+                guard needsChange else { continue }
+
+                self.session.beginConfiguration()
+                self.applyPhotoOutputConfigurationLocked(
+                    format: next.format,
+                    isHDREnabled: true,
+                    isDepthEnabled: next.isDepthEnabled
+                )
+                self.session.commitConfiguration()
+                self.emitCapabilitiesLocked()
+            }
         }
     }
 
@@ -464,23 +530,117 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
         onCapabilitiesUpdated?(caps)
     }
 
-    // MARK: - Device Controls
+    // MARK: - Device Controls (Coalesced Last-Write-Wins)
 
-    func setDeviceZoom(_ factor: CGFloat, ramp: Bool) {
+    private func scheduleControlFlush() {
+        controlLock.lock()
+        let shouldSchedule = !isControlFlushScheduled
+        if shouldSchedule { isControlFlushScheduled = true }
+        controlLock.unlock()
+        guard shouldSchedule else { return }
+
         sessionQueue.async { [weak self] in
-            guard let self, let device = self.activeDevice else { return }
-            let clamped = min(max(factor, device.minAvailableVideoZoomFactor), min(device.maxAvailableVideoZoomFactor, self.wideBaseZoomFactor * 15.0))
+            guard let self else { return }
+            self.flushPendingDeviceControlsLocked()
+        }
+    }
+
+    private func flushPendingDeviceControlsLocked() {
+        while true {
+            controlLock.lock()
+            let zoom = pendingZoom; pendingZoom = nil
+            let ev = pendingEVBias; pendingEVBias = nil
+            let manualExp = pendingManualExposure; pendingManualExposure = nil
+            let autoExp = pendingAutoExposure; pendingAutoExposure = false
+            let wbKelvin = pendingWhiteBalanceKelvin; pendingWhiteBalanceKelvin = nil
+            let autoWB = pendingAutoWhiteBalance; pendingAutoWhiteBalance = false
+            let focusPos = pendingFocusPosition; pendingFocusPosition = nil
+            let autoFocus = pendingAutoFocus; pendingAutoFocus = false
+
+            let hasWork = zoom != nil || ev != nil || manualExp != nil || autoExp
+                || wbKelvin != nil || autoWB || focusPos != nil || autoFocus
+            if !hasWork {
+                isControlFlushScheduled = false
+                controlLock.unlock()
+                return
+            }
+            controlLock.unlock()
+
+            guard let device = activeDevice else { continue }
             do {
                 try device.lockForConfiguration()
-                if ramp {
-                    device.ramp(toVideoZoomFactor: clamped, withRate: 12.0)
-                } else {
-                    device.cancelVideoZoomRamp()
-                    device.videoZoomFactor = clamped
+                defer { device.unlockForConfiguration() }
+
+                if let zoom {
+                    let clamped = min(max(zoom.factor, device.minAvailableVideoZoomFactor), min(device.maxAvailableVideoZoomFactor, wideBaseZoomFactor * 15.0))
+                    if zoom.ramp {
+                        device.ramp(toVideoZoomFactor: clamped, withRate: 12.0)
+                    } else {
+                        device.cancelVideoZoomRamp()
+                        device.videoZoomFactor = clamped
+                    }
                 }
-                device.unlockForConfiguration()
+
+                if autoExp {
+                    if device.isExposureModeSupported(.continuousAutoExposure) {
+                        device.exposureMode = .continuousAutoExposure
+                    }
+                    device.setExposureTargetBias(0, completionHandler: nil)
+                } else if let manualExp, device.isExposureModeSupported(.custom) {
+                    let fmt = device.activeFormat
+                    let resolvedISO = manualExp.iso.map { min(max($0, fmt.minISO), fmt.maxISO) } ?? AVCaptureDevice.currentISO
+                    let resolvedDuration: CMTime
+                    if let shutterSeconds = manualExp.shutterSeconds {
+                        let minSec = CMTimeGetSeconds(fmt.minExposureDuration)
+                        let maxSec = min(1.0, CMTimeGetSeconds(fmt.maxExposureDuration))
+                        resolvedDuration = CMTimeMakeWithSeconds(min(max(shutterSeconds, minSec), maxSec), preferredTimescale: 1_000_000)
+                    } else {
+                        resolvedDuration = AVCaptureDevice.currentExposureDuration
+                    }
+                    device.setExposureModeCustom(duration: resolvedDuration, iso: resolvedISO, completionHandler: nil)
+                } else if let ev {
+                    let clamped = min(max(ev, device.minExposureTargetBias), device.maxExposureTargetBias)
+                    if device.exposureMode == .custom && device.isExposureModeSupported(.continuousAutoExposure) {
+                        device.exposureMode = .continuousAutoExposure
+                    }
+                    device.setExposureTargetBias(clamped, completionHandler: nil)
+                }
+
+                if autoWB {
+                    if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                        device.whiteBalanceMode = .continuousAutoWhiteBalance
+                    }
+                } else if let wbKelvin, device.isWhiteBalanceModeSupported(.locked) {
+                    let tempAndTint = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(
+                        temperature: Float(min(max(wbKelvin, 2200), 9000)),
+                        tint: 0
+                    )
+                    var gains = device.deviceWhiteBalanceGains(for: tempAndTint)
+                    let maxGain = max(1.0, device.maxWhiteBalanceGain - 0.01)
+                    if gains.redGain.isFinite && gains.greenGain.isFinite && gains.blueGain.isFinite {
+                        gains.redGain = min(max(gains.redGain, 1.0), maxGain)
+                        gains.greenGain = min(max(gains.greenGain, 1.0), maxGain)
+                        gains.blueGain = min(max(gains.blueGain, 1.0), maxGain)
+                        device.setWhiteBalanceModeLocked(with: gains, completionHandler: nil)
+                    }
+                }
+
+                if autoFocus {
+                    if device.isFocusModeSupported(.continuousAutoFocus) {
+                        device.focusMode = .continuousAutoFocus
+                    }
+                } else if let focusPos, device.isLockingFocusWithCustomLensPositionSupported {
+                    device.setFocusModeLocked(lensPosition: min(max(focusPos, 0.0), 1.0), completionHandler: nil)
+                }
             } catch {}
         }
+    }
+
+    func setDeviceZoom(_ factor: CGFloat, ramp: Bool) {
+        controlLock.lock()
+        pendingZoom = (factor, ramp)
+        controlLock.unlock()
+        scheduleControlFlush()
     }
 
     func focusAndExpose(atNormalizedPoint point: CGPoint, lockAEAF: Bool) {
@@ -519,140 +679,75 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
     }
 
     func setEVBias(_ ev: Float) {
-        sessionQueue.async { [weak self] in
-            guard let self, let device = self.activeDevice else { return }
-            let clamped = min(max(ev, device.minExposureTargetBias), device.maxExposureTargetBias)
-            do {
-                try device.lockForConfiguration()
-                if device.exposureMode == .custom && device.isExposureModeSupported(.continuousAutoExposure) {
-                    device.exposureMode = .continuousAutoExposure
-                }
-                device.setExposureTargetBias(clamped, completionHandler: nil)
-                device.unlockForConfiguration()
-            } catch {}
-        }
+        controlLock.lock()
+        pendingAutoExposure = false
+        pendingManualExposure = nil
+        pendingEVBias = ev
+        controlLock.unlock()
+        scheduleControlFlush()
     }
 
     func setManualExposure(iso: Float?, shutterSeconds: Double?) {
-        sessionQueue.async { [weak self] in
-            guard let self, let device = self.activeDevice else { return }
-            guard device.isExposureModeSupported(.custom) else { return }
-            let fmt = device.activeFormat
-            let resolvedISO: Float
-            if let iso {
-                resolvedISO = min(max(iso, fmt.minISO), fmt.maxISO)
-            } else {
-                resolvedISO = AVCaptureDevice.currentISO
-            }
-            let resolvedDuration: CMTime
-            if let shutterSeconds {
-                let minSec = CMTimeGetSeconds(fmt.minExposureDuration)
-                let maxSec = min(1.0, CMTimeGetSeconds(fmt.maxExposureDuration))
-                let clampedSec = min(max(shutterSeconds, minSec), maxSec)
-                resolvedDuration = CMTimeMakeWithSeconds(clampedSec, preferredTimescale: 1_000_000)
-            } else {
-                resolvedDuration = AVCaptureDevice.currentExposureDuration
-            }
-            do {
-                try device.lockForConfiguration()
-                device.setExposureModeCustom(duration: resolvedDuration, iso: resolvedISO, completionHandler: nil)
-                device.unlockForConfiguration()
-            } catch {}
-        }
+        controlLock.lock()
+        pendingAutoExposure = false
+        pendingEVBias = nil
+        pendingManualExposure = (iso, shutterSeconds)
+        controlLock.unlock()
+        scheduleControlFlush()
     }
 
     func setAutoExposure() {
-        sessionQueue.async { [weak self] in
-            guard let self, let device = self.activeDevice else { return }
-            do {
-                try device.lockForConfiguration()
-                if device.isExposureModeSupported(.continuousAutoExposure) {
-                    device.exposureMode = .continuousAutoExposure
-                }
-                device.setExposureTargetBias(0, completionHandler: nil)
-                device.unlockForConfiguration()
-            } catch {}
-        }
+        controlLock.lock()
+        pendingManualExposure = nil
+        pendingEVBias = nil
+        pendingAutoExposure = true
+        controlLock.unlock()
+        scheduleControlFlush()
     }
 
     func setManualWhiteBalance(kelvin: Double) {
-        sessionQueue.async { [weak self] in
-            guard let self, let device = self.activeDevice else { return }
-            guard device.isWhiteBalanceModeSupported(.locked) else { return }
-            let tempAndTint = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(
-                temperature: Float(min(max(kelvin, 2200), 9000)),
-                tint: 0
-            )
-            var gains = device.deviceWhiteBalanceGains(for: tempAndTint)
-            let maxGain = max(1.0, device.maxWhiteBalanceGain - 0.01)
-            gains.redGain = min(max(gains.redGain, 1.0), maxGain)
-            gains.greenGain = min(max(gains.greenGain, 1.0), maxGain)
-            gains.blueGain = min(max(gains.blueGain, 1.0), maxGain)
-            do {
-                try device.lockForConfiguration()
-                device.setWhiteBalanceModeLocked(with: gains, completionHandler: nil)
-                device.unlockForConfiguration()
-            } catch {}
-        }
+        controlLock.lock()
+        pendingAutoWhiteBalance = false
+        pendingWhiteBalanceKelvin = kelvin
+        controlLock.unlock()
+        scheduleControlFlush()
     }
 
     func setAutoWhiteBalance() {
-        sessionQueue.async { [weak self] in
-            guard let self, let device = self.activeDevice else { return }
-            do {
-                try device.lockForConfiguration()
-                if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
-                    device.whiteBalanceMode = .continuousAutoWhiteBalance
-                }
-                device.unlockForConfiguration()
-            } catch {}
-        }
+        controlLock.lock()
+        pendingWhiteBalanceKelvin = nil
+        pendingAutoWhiteBalance = true
+        controlLock.unlock()
+        scheduleControlFlush()
     }
 
     func setManualFocus(lensPosition: Float) {
-        sessionQueue.async { [weak self] in
-            guard let self, let device = self.activeDevice else { return }
-            guard device.isLockingFocusWithCustomLensPositionSupported else { return }
-            let clamped = min(max(lensPosition, 0.0), 1.0)
-            do {
-                try device.lockForConfiguration()
-                device.setFocusModeLocked(lensPosition: clamped, completionHandler: nil)
-                device.unlockForConfiguration()
-            } catch {}
-        }
+        controlLock.lock()
+        pendingAutoFocus = false
+        pendingFocusPosition = lensPosition
+        controlLock.unlock()
+        scheduleControlFlush()
     }
 
     func setAutoFocus() {
-        sessionQueue.async { [weak self] in
-            guard let self, let device = self.activeDevice else { return }
-            do {
-                try device.lockForConfiguration()
-                if device.isFocusModeSupported(.continuousAutoFocus) {
-                    device.focusMode = .continuousAutoFocus
-                }
-                device.unlockForConfiguration()
-            } catch {}
-        }
+        controlLock.lock()
+        pendingFocusPosition = nil
+        pendingAutoFocus = true
+        controlLock.unlock()
+        scheduleControlFlush()
     }
 
     func resetAllToAuto() {
-        sessionQueue.async { [weak self] in
-            guard let self, let device = self.activeDevice else { return }
-            do {
-                try device.lockForConfiguration()
-                if device.isFocusModeSupported(.continuousAutoFocus) {
-                    device.focusMode = .continuousAutoFocus
-                }
-                if device.isExposureModeSupported(.continuousAutoExposure) {
-                    device.exposureMode = .continuousAutoExposure
-                }
-                device.setExposureTargetBias(0, completionHandler: nil)
-                if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
-                    device.whiteBalanceMode = .continuousAutoWhiteBalance
-                }
-                device.unlockForConfiguration()
-            } catch {}
-        }
+        controlLock.lock()
+        pendingManualExposure = nil
+        pendingEVBias = nil
+        pendingAutoExposure = true
+        pendingWhiteBalanceKelvin = nil
+        pendingAutoWhiteBalance = true
+        pendingFocusPosition = nil
+        pendingAutoFocus = true
+        controlLock.unlock()
+        scheduleControlFlush()
     }
 
     // MARK: - Capture Still Photo
@@ -823,7 +918,6 @@ public final class VeyoCameraController {
         didSet {
             UserDefaults.standard.set(isHDREnabled, forKey: "veyo.camera.hdrEnabled")
             syncMetalRenderConfig()
-            reconfigureOutputs()
         }
     }
     public var flashMode: CameraFlashMode = .off
@@ -1577,7 +1671,10 @@ public final class VeyoCameraController {
                 let angleRad = atan2(g.x, -g.y)
                 let degrees = angleRad * 180.0 / .pi
                 Task { @MainActor [weak self] in
-                    self?.rollDegrees = degrees
+                    guard let self else { return }
+                    if abs(self.rollDegrees - degrees) >= 0.35 {
+                        self.rollDegrees = degrees
+                    }
                 }
             }
         } else {

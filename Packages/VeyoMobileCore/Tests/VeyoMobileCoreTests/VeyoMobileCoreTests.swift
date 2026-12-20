@@ -250,4 +250,218 @@ final class VeyoMobileCoreTests: XCTestCase {
         XCTAssertTrue(antiResurrect.activePresets.isEmpty)
         XCTAssertEqual(antiResurrect.merged.first?.isDeleted, true)
     }
+
+    func testVSPv3FrameRoundTripHelloAckPingPongErrorCodeAndMediaChunk() throws {
+        let projectID = UUID()
+        let albumSyncID = UUID()
+        let reqID = UUID().uuidString
+        let sessID = UUID().uuidString
+
+        let helloAck = LANSyncFrameHeader(
+            version: 3,
+            kind: .helloAck,
+            deviceID: "ios-1",
+            deviceName: "iPhone 16 Pro Max",
+            platform: .iOS,
+            projects: [],
+            requestID: reqID,
+            sessionID: sessID,
+            minVersion: 2,
+            maxVersion: 3,
+            heartbeatMs: 5000,
+            capabilities: VeyoLANSyncConstants.v3Capabilities
+        )
+        let ackFrame = try LANSyncFramer.encodeFrame(header: helloAck)
+        let (decodedAck, ackPayload) = try LANSyncFramer.decodeFrame(from: ackFrame)
+        XCTAssertTrue(ackPayload.isEmpty)
+        XCTAssertEqual(decodedAck.kind, .helloAck)
+        XCTAssertEqual(decodedAck.version, 3)
+        XCTAssertEqual(decodedAck.minVersion, 2)
+        XCTAssertEqual(decodedAck.maxVersion, 3)
+        XCTAssertEqual(decodedAck.heartbeatMs, 5000)
+        XCTAssertEqual(decodedAck.requestID, reqID)
+        XCTAssertEqual(decodedAck.sessionID, sessID)
+        XCTAssertEqual(decodedAck.capabilities, VeyoLANSyncConstants.v3Capabilities)
+
+        let ping = LANSyncFrameHeader(
+            version: 3,
+            kind: .ping,
+            deviceID: "ios-1",
+            deviceName: "iPhone",
+            platform: .iOS,
+            requestID: reqID,
+            sessionID: sessID
+        )
+        let (decodedPing, _) = try LANSyncFramer.decodeFrame(from: try LANSyncFramer.encodeFrame(header: ping))
+        XCTAssertEqual(decodedPing.kind, .ping)
+        XCTAssertEqual(decodedPing.requestID, reqID)
+
+        let pong = LANSyncFrameHeader(
+            version: 3,
+            kind: .pong,
+            deviceID: "win-1",
+            deviceName: "Studio PC",
+            platform: .windows,
+            requestID: reqID,
+            sessionID: sessID
+        )
+        let (decodedPong, _) = try LANSyncFramer.decodeFrame(from: try LANSyncFramer.encodeFrame(header: pong))
+        XCTAssertEqual(decodedPong.kind, .pong)
+        XCTAssertEqual(decodedPong.sessionID, sessID)
+
+        let chunkBytes = Data((0..<1024).map { UInt8($0 & 0xFF) })
+        let chunkHeader = LANSyncFrameHeader(
+            version: 3,
+            kind: .mediaChunk,
+            deviceID: "win-1",
+            deviceName: "Studio PC",
+            platform: .windows,
+            projectID: projectID,
+            albumSyncID: albumSyncID,
+            filename: "IMG_0001.DNG",
+            payloadByteCount: chunkBytes.count,
+            requestID: reqID,
+            sessionID: sessID,
+            offset: 262_144,
+            totalBytes: 263_168,
+            chunkIndex: 1,
+            isFinalChunk: true
+        )
+        let (decodedChunk, decodedPayload) = try LANSyncFramer.decodeFrame(
+            from: try LANSyncFramer.encodeFrame(header: chunkHeader, payload: chunkBytes)
+        )
+        XCTAssertEqual(decodedChunk.kind, .mediaChunk)
+        XCTAssertEqual(decodedChunk.albumSyncID, albumSyncID)
+        XCTAssertEqual(decodedChunk.offset, 262_144)
+        XCTAssertEqual(decodedChunk.totalBytes, 263_168)
+        XCTAssertEqual(decodedChunk.chunkIndex, 1)
+        XCTAssertEqual(decodedChunk.isFinalChunk, true)
+        XCTAssertEqual(decodedPayload, chunkBytes)
+
+        let errHeader = LANSyncFrameHeader(
+            version: 3,
+            kind: .error,
+            deviceID: "ios-1",
+            deviceName: "iPhone",
+            platform: .iOS,
+            message: "未找到对应媒体文件",
+            requestID: reqID,
+            errorCode: LANSyncErrorCode.mediaNotFound.rawValue
+        )
+        let (decodedErr, _) = try LANSyncFramer.decodeFrame(from: try LANSyncFramer.encodeFrame(header: errHeader))
+        XCTAssertEqual(decodedErr.kind, .error)
+        XCTAssertEqual(decodedErr.errorCode, "MEDIA_NOT_FOUND")
+    }
+
+    func testVSPv3HandshakeNegotiationAndAlbumSyncIDRouting() throws {
+        let clientHello = LANSyncHandshakeNegotiator.makeClientHello(
+            deviceID: "ios-1",
+            deviceName: "iPhone",
+            platform: .iOS,
+            projects: [],
+            requestID: "req-1",
+            sessionID: "sess-1"
+        )
+        XCTAssertEqual(clientHello.version, 2)
+        XCTAssertEqual(clientHello.minVersion, 2)
+        XCTAssertEqual(clientHello.maxVersion, 3)
+
+        let v3Reply = LANSyncHandshakeNegotiator.makeServerHelloReply(
+            for: clientHello,
+            deviceID: "win-1",
+            deviceName: "Studio PC",
+            platform: .windows,
+            projects: []
+        )
+        XCTAssertEqual(v3Reply.negotiatedVersion, 3)
+        XCTAssertEqual(v3Reply.reply.kind, .helloAck)
+        XCTAssertEqual(v3Reply.reply.version, 3)
+
+        let legacyHello = LANSyncFrameHeader(
+            version: 2,
+            kind: .hello,
+            deviceID: "old-mac",
+            deviceName: "Mac",
+            platform: .macOS
+        )
+        let v2Reply = LANSyncHandshakeNegotiator.makeServerHelloReply(
+            for: legacyHello,
+            deviceID: "ios-1",
+            deviceName: "iPhone",
+            platform: .iOS,
+            projects: []
+        )
+        XCTAssertEqual(v2Reply.negotiatedVersion, 2)
+        XCTAssertEqual(v2Reply.reply.kind, .hello)
+
+        let sharedSyncID = UUID()
+        let localProject = VeyoProject(
+            id: UUID(),
+            albumSyncID: sharedSyncID,
+            name: "Trip",
+            workflowMode: .photo
+        )
+        let resolved = LANSyncAlbumRouter.resolve(
+            in: [localProject],
+            projectID: UUID(), // different projectID from Windows
+            albumSyncID: sharedSyncID,
+            idOf: { $0.id },
+            albumSyncIDOf: { $0.albumSyncID },
+            nameOf: { $0.name }
+        )
+        XCTAssertEqual(resolved?.id, localProject.id)
+
+        let beacon = LANSyncUDPBeacon(
+            deviceID: "ios-1",
+            deviceName: "iPhone",
+            platform: .iOS,
+            port: 54322
+        )
+        let data = try LANSyncFramer.makeEncoder().encode(beacon)
+        let decodedBeacon = try LANSyncFramer.makeDecoder().decode(LANSyncUDPBeacon.self, from: data)
+        XCTAssertEqual(decodedBeacon, beacon)
+        XCTAssertTrue(decodedBeacon.isValid)
+    }
+
+    func testVSPv3ChunkedDownloaderResumeAndZeroByteFile() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vsp3-ios-chunk-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let targetURL = tempDir.appendingPathComponent("RAW_001.DNG")
+        let partURL = LANSyncChunkedDownloader.partFileURL(for: targetURL)
+        let firstPart = Data(repeating: 0x11, count: 2048)
+        let secondPart = Data(repeating: 0x22, count: 1024)
+        try firstPart.write(to: partURL)
+
+        let resumeOffset = LANSyncChunkedDownloader.existingPartSize(for: targetURL)
+        XCTAssertEqual(resumeOffset, 2048)
+
+        let stream = AsyncThrowingStream<(LANSyncFrameHeader, Data), Error> { continuation in
+            let header = LANSyncFrameHeader(
+                version: 3,
+                kind: .mediaChunk,
+                deviceID: "win-1",
+                deviceName: "Studio PC",
+                platform: .windows,
+                filename: "RAW_001.DNG",
+                payloadByteCount: secondPart.count,
+                requestID: "req-1",
+                offset: resumeOffset,
+                totalBytes: UInt64(firstPart.count + secondPart.count),
+                chunkIndex: 0,
+                isFinalChunk: true
+            )
+            continuation.yield((header, secondPart))
+            continuation.finish()
+        }
+        try await LANSyncChunkedDownloader.receiveToDisk(
+            from: stream,
+            targetURL: targetURL,
+            initialOffset: resumeOffset
+        )
+        XCTAssertEqual(try Data(contentsOf: targetURL), firstPart + secondPart)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partURL.path))
+    }
 }

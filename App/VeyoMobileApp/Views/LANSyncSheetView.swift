@@ -264,11 +264,11 @@ struct LANSyncSheetView: View {
 
                                 HStack(spacing: 6) {
                                     Circle()
-                                        .fill(Color.green)
+                                        .fill(peer.connectionState == .reconnecting ? Color.orange : Color.green)
                                         .frame(width: 6, height: 6)
-                                    Text("在线 · \(formattedSyncTime(lastSync))")
+                                    Text("\(peer.connectionState == .reconnecting ? "重连中…" : "在线") · \(formattedSyncTime(lastSync))")
                                         .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(VeyoTheme.textSecondary)
+                                        .foregroundStyle(peer.connectionState == .reconnecting ? .orange : VeyoTheme.textSecondary)
                                 }
                             }
 

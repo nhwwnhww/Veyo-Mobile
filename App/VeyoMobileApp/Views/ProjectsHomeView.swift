@@ -667,6 +667,7 @@ struct ProjectsHomeView: View {
     }
 }
 
+@MainActor
 private final class CursorTextFieldController {
     weak var textField: UITextField?
 

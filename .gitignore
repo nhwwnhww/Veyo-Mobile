@@ -24,3 +24,12 @@ xcuserdata/
 *.tmp
 *.log
 Caches/
+
+# Local private API / OAuth secrets (never commit to public repo)
+Config/LocalSecrets.json
+**/LocalSecrets.json
+client_secret_*.json
+*.oauth.json
+.env
+.env.local
+

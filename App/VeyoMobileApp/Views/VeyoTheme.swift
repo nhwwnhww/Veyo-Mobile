@@ -7,6 +7,17 @@ extension Color {
         let b = Double(hex & 0xFF) / 255.0
         self.init(.sRGB, red: r, green: g, blue: b, opacity: alpha)
     }
+
+    init(hex hexString: String, alpha: Double = 1.0) {
+        let cleaned = hexString
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "#", with: "")
+        if let value = UInt32(cleaned, radix: 16) {
+            self.init(hex: value, alpha: alpha)
+        } else {
+            self.init(hex: 0x0ABAB5, alpha: alpha)
+        }
+    }
 }
 
 /// Centralized palette structure supporting darkroom theme and future light mode expansion.

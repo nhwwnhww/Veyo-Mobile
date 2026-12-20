@@ -3238,7 +3238,7 @@ public final class DarkroomViewModel {
         let trimEnd: Double? = durationSeconds > 0 ? bounds.end : nil
         let assetBox = SendableAVAssetBox(asset: asset)
 
-        videoSmartGradeTask = Task.detached(priority: .userInitiated) {
+        videoSmartGradeTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let targetAsset = assetBox.asset else { return }
             let analysis = await VideoSmartGradeAnalyzer.analyzeClip(
                 clipID: clipID,
@@ -3248,7 +3248,7 @@ public final class DarkroomViewModel {
                 baseGrade: baseline
             )
             guard !Task.isCancelled else { return }
-            await MainActor.run { [weak self] in
+            await MainActor.run {
                 guard let self,
                       self.videoSmartGradeClipID == clipID,
                       self.isVideoSmartGradeSheetPresented else { return }

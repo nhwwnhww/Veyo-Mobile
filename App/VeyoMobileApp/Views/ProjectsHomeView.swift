@@ -155,10 +155,16 @@ struct ProjectsHomeView: View {
                 .ignoresSafeArea()
         }
         .fullScreenCover(isPresented: $isShowingCamera) {
-            VeyoCameraView(viewModel: viewModel)
+            VeyoCameraView(viewModel: viewModel, controller: viewModel.cameraController)
         }
         .onAppear {
             lanSync.start()
+        }
+        .task {
+            // Gently pre-configure the camera graph after home screen settles (sensor stays OFF, zero green dot).
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled else { return }
+            viewModel.prewarmCameraIfAuthorized()
         }
         .alert("删除相册索引？", isPresented: Binding(
             get: { deletingProject != nil },
@@ -353,6 +359,8 @@ struct ProjectsHomeView: View {
 
             Button {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                // Overlap AVFoundation hardware spin-up with the fullScreenCover slide-up animation.
+                viewModel.cameraController.prepareForImmediatePresentation()
                 isShowingCamera = true
             } label: {
                 HStack(spacing: 6) {

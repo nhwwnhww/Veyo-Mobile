@@ -133,7 +133,7 @@ private struct CameraDeviceCapabilities: Sendable {
 // MARK: - Non-Isolated AVFoundation Session Engine
 
 private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
-    let sessionQueue = DispatchQueue(label: "com.veyo.mobile.camera.session", qos: .userInitiated)
+    let sessionQueue = DispatchQueue(label: "com.veyo.mobile.camera.session", qos: .userInteractive)
     let videoOutputQueue = DispatchQueue(label: "com.veyo.mobile.camera.video", qos: .userInteractive)
 
     let session = AVCaptureSession()
@@ -145,6 +145,7 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
     private var audioInput: AVCaptureDeviceInput?
     private var activeDevice: AVCaptureDevice?
     private var isConfigured = false
+    private var isSessionDesiredRunning = false
     private var currentPosition: AVCaptureDevice.Position = .back
     private var wideBaseZoomFactor: CGFloat = 1.0
 
@@ -152,6 +153,7 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
     private var inFlightDelegates: [Int64: PhotoCaptureDelegateProxy] = [:]
 
     private let controlLock = NSLock()
+    private var isTelemetryEnabled = false
     private var pendingZoom: (factor: CGFloat, ramp: Bool)?
     private var pendingEVBias: Float?
     private var pendingManualExposure: (iso: Float?, shutterSeconds: Double?)?
@@ -167,6 +169,8 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
     private var pendingSwitchRequest: (position: AVCaptureDevice.Position, format: CameraCaptureFormat, isHDREnabled: Bool, isDepthEnabled: Bool)?
     private var isSwitchScheduled = false
 
+    private var notificationTokens: [NSObjectProtocol] = []
+
     var onCapabilitiesUpdated: (@Sendable (CameraDeviceCapabilities) -> Void)?
     var onTelemetryUpdated: (@Sendable (CameraTelemetry) -> Void)?
     var onSessionError: (@Sendable (String) -> Void)?
@@ -176,23 +180,69 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
     init(previewState: CameraMetalPreviewState) {
         self.previewState = previewState
         super.init()
+        installSessionNotifications()
     }
 
-    func configureAndStart(
-        position: AVCaptureDevice.Position,
-        format: CameraCaptureFormat,
-        isHDREnabled: Bool,
-        isDepthEnabled: Bool
-    ) {
+    deinit {
+        for token in notificationTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    private func installSessionNotifications() {
+        let center = NotificationCenter.default
+        let runtimeErrorToken = center.addObserver(
+            forName: AVCaptureSession.runtimeErrorNotification,
+            object: session,
+            queue: nil
+        ) { [weak self] notification in
+            guard let self else { return }
+            let isMediaServicesReset = (notification.userInfo?[AVCaptureSessionErrorKey] as? AVError)?.code == .mediaServicesWereReset
+            self.sessionQueue.async { [weak self] in
+                guard let self, self.isSessionDesiredRunning else { return }
+                if isMediaServicesReset || !self.session.isRunning {
+                    self.session.startRunning()
+                }
+            }
+        }
+        let interruptionEndedToken = center.addObserver(
+            forName: AVCaptureSession.interruptionEndedNotification,
+            object: session,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.sessionQueue.async { [weak self] in
+                guard let self, self.isSessionDesiredRunning, !self.session.isRunning else { return }
+                self.session.startRunning()
+            }
+        }
+        notificationTokens = [runtimeErrorToken, interruptionEndedToken]
+    }
+
+    func setTelemetryEnabled(_ enabled: Bool) {
+        controlLock.lock()
+        isTelemetryEnabled = enabled
+        controlLock.unlock()
+    }
+
+    /// Pre-configures the camera graph on a background queue WITHOUT starting the sensor (no green indicator, zero power).
+    func prewarmConfiguration(position: AVCaptureDevice.Position) {
+        sessionQueue.async { [weak self] in
+            guard let self, !self.isConfigured else { return }
+            self.currentPosition = position
+            self.configureSessionFastLocked(position: position)
+        }
+    }
+
+    /// Phase-1 Fast Launch: ensures lightweight preview graph is configured and starts running immediately.
+    func startFastPreview(position: AVCaptureDevice.Position) {
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            self.currentPosition = position
-            self.configureSessionLocked(
-                position: position,
-                format: format,
-                isHDREnabled: isHDREnabled,
-                isDepthEnabled: isDepthEnabled
-            )
+            self.isSessionDesiredRunning = true
+            if !self.isConfigured || self.currentPosition != position {
+                self.currentPosition = position
+                self.configureSessionFastLocked(position: position)
+            }
             if !self.session.isRunning {
                 self.session.startRunning()
             }
@@ -202,6 +252,7 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
     func stop() {
         sessionQueue.async { [weak self] in
             guard let self else { return }
+            self.isSessionDesiredRunning = false
             if self.session.isRunning {
                 self.session.stopRunning()
             }
@@ -238,19 +289,19 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
                     continue
                 }
                 self.currentPosition = req.position
-                self.configureSessionLocked(
-                    position: req.position,
+                self.configureSessionFastLocked(position: req.position)
+                self.applyDeferredPhotoOutputOptionsIfNeededLocked(
                     format: req.format,
-                    isHDREnabled: req.isHDREnabled,
                     isDepthEnabled: req.isDepthEnabled
                 )
-                if !self.session.isRunning {
+                if self.isSessionDesiredRunning && !self.session.isRunning {
                     self.session.startRunning()
                 }
             }
         }
     }
 
+    /// Phase-2 / On-demand reconfiguration for heavy photo output options (ProRAW, Live Photo + Audio HAL, Depth).
     func reconfigureOutputOptions(
         format: CameraCaptureFormat,
         isHDREnabled: Bool,
@@ -277,22 +328,10 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
                 }
                 self.controlLock.unlock()
                 guard let next, self.isConfigured else { continue }
-                let wantsRaw = (next.format == .raw) && self.photoOutput.isAppleProRAWSupported
-                let wantsLive = (next.format == .live) && self.photoOutput.isLivePhotoCaptureSupported && !wantsRaw
-                let wantsDepth = next.isDepthEnabled && (next.format == .heif) && self.photoOutput.isDepthDataDeliverySupported
-                let needsChange = (self.photoOutput.isAppleProRAWEnabled != wantsRaw)
-                    || (self.photoOutput.isLivePhotoCaptureEnabled != wantsLive)
-                    || (self.photoOutput.isDepthDataDeliveryEnabled != wantsDepth)
-                guard needsChange else { continue }
-
-                self.session.beginConfiguration()
-                self.applyPhotoOutputConfigurationLocked(
+                self.applyDeferredPhotoOutputOptionsIfNeededLocked(
                     format: next.format,
-                    isHDREnabled: true,
                     isDepthEnabled: next.isDepthEnabled
                 )
-                self.session.commitConfiguration()
-                self.emitCapabilitiesLocked()
             }
         }
     }
@@ -320,12 +359,8 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
         return discovery.devices.first
     }
 
-    private func configureSessionLocked(
-        position: AVCaptureDevice.Position,
-        format: CameraCaptureFormat,
-        isHDREnabled: Bool,
-        isDepthEnabled: Bool
-    ) {
+    /// Minimal Phase-1 graph: Video Input + YUV420f Video Output + Default Photo Output (NO Audio HAL, NO ProRAW/Live/Depth spin-up).
+    private func configureSessionFastLocked(position: AVCaptureDevice.Position) {
         session.beginConfiguration()
         session.sessionPreset = .photo
 
@@ -357,15 +392,6 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
             return
         }
 
-        // Optional audio input for Live Photos (only if microphone already authorized)
-        if audioInput == nil, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
-           let audioDevice = AVCaptureDevice.default(for: .audio),
-           let audioIn = try? AVCaptureDeviceInput(device: audioDevice),
-           session.canAddInput(audioIn) {
-            session.addInput(audioIn)
-            audioInput = audioIn
-        }
-
         if !isConfigured {
             videoOutput.videoSettings = [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
@@ -377,11 +403,11 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
             }
             if session.canAddOutput(photoOutput) {
                 session.addOutput(photoOutput)
+                photoOutput.maxPhotoQualityPrioritization = .quality
             }
             isConfigured = true
         }
 
-        // Configure video connection orientation & front mirroring
         if let videoConn = videoOutput.connection(with: .video) {
             if videoConn.isVideoRotationAngleSupported(90) {
                 videoConn.videoRotationAngle = 90
@@ -398,12 +424,6 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
                 photoConn.isVideoMirrored = (position == .front)
             }
         }
-
-        applyPhotoOutputConfigurationLocked(
-            format: format,
-            isHDREnabled: isHDREnabled,
-            isDepthEnabled: isDepthEnabled
-        )
 
         session.commitConfiguration()
 
@@ -430,41 +450,61 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
         emitCapabilitiesLocked()
     }
 
-    private func applyPhotoOutputConfigurationLocked(
+    /// Lazily enables ProRAW, Live Photo (+ Audio HAL), or Portrait Depth only when needed.
+    private func applyDeferredPhotoOutputOptionsIfNeededLocked(
         format: CameraCaptureFormat,
-        isHDREnabled: Bool,
         isDepthEnabled: Bool
     ) {
-        photoOutput.maxPhotoQualityPrioritization = .quality
-
         let wantsRaw = (format == .raw) && photoOutput.isAppleProRAWSupported
         let wantsLive = (format == .live) && photoOutput.isLivePhotoCaptureSupported && !wantsRaw
         let wantsDepth = isDepthEnabled && (format == .heif) && photoOutput.isDepthDataDeliverySupported
+        let wantsAudio = wantsLive && (AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
 
-        // Disable mutually exclusive modes first to avoid AVFoundation invariant violations
-        if !wantsLive && photoOutput.isLivePhotoCaptureEnabled {
-            photoOutput.isLivePhotoCaptureEnabled = false
-        }
-        if !wantsRaw && photoOutput.isAppleProRAWEnabled {
-            photoOutput.isAppleProRAWEnabled = false
-        }
-        if !wantsDepth && photoOutput.isDepthDataDeliveryEnabled {
-            photoOutput.isDepthDataDeliveryEnabled = false
+        let needsAudioAdd = wantsAudio && (audioInput == nil)
+        let needsPhotoChange = (photoOutput.isAppleProRAWEnabled != wantsRaw)
+            || (photoOutput.isLivePhotoCaptureEnabled != wantsLive)
+            || (photoOutput.isDepthDataDeliveryEnabled != wantsDepth)
+
+        guard needsAudioAdd || needsPhotoChange else { return }
+
+        session.beginConfiguration()
+
+        if needsAudioAdd,
+           let audioDevice = AVCaptureDevice.default(for: .audio),
+           let audioIn = try? AVCaptureDeviceInput(device: audioDevice),
+           session.canAddInput(audioIn) {
+            session.addInput(audioIn)
+            audioInput = audioIn
         }
 
-        if wantsRaw {
-            photoOutput.isAppleProRAWEnabled = true
-        }
-        if wantsLive {
-            photoOutput.isLivePhotoCaptureEnabled = true
-        }
-        if wantsDepth {
-            photoOutput.isDepthDataDeliveryEnabled = true
-            if photoOutput.isPortraitEffectsMatteDeliverySupported {
-                photoOutput.isPortraitEffectsMatteDeliveryEnabled = true
+        if needsPhotoChange {
+            // Disable mutually exclusive modes first to avoid AVFoundation invariant violations
+            if !wantsLive && photoOutput.isLivePhotoCaptureEnabled {
+                photoOutput.isLivePhotoCaptureEnabled = false
+            }
+            if !wantsRaw && photoOutput.isAppleProRAWEnabled {
+                photoOutput.isAppleProRAWEnabled = false
+            }
+            if !wantsDepth && photoOutput.isDepthDataDeliveryEnabled {
+                photoOutput.isDepthDataDeliveryEnabled = false
+            }
+
+            if wantsRaw {
+                photoOutput.isAppleProRAWEnabled = true
+            }
+            if wantsLive {
+                photoOutput.isLivePhotoCaptureEnabled = true
+            }
+            if wantsDepth {
+                photoOutput.isDepthDataDeliveryEnabled = true
+                if photoOutput.isPortraitEffectsMatteDeliverySupported {
+                    photoOutput.isPortraitEffectsMatteDeliveryEnabled = true
+                }
             }
         }
-        _ = isHDREnabled
+
+        session.commitConfiguration()
+        emitCapabilitiesLocked()
     }
 
     private func computeWideBaseZoomFactor(for device: AVCaptureDevice) -> CGFloat {
@@ -646,7 +686,6 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
     func focusAndExpose(atNormalizedPoint point: CGPoint, lockAEAF: Bool) {
         sessionQueue.async { [weak self] in
             guard let self, let device = self.activeDevice else { return }
-            // Portrait sensor mapping: screen (x, y) -> camera device point (y, 1 - x) for back camera
             let devicePoint: CGPoint
             if device.position == .front {
                 devicePoint = CGPoint(x: point.y, y: point.x)
@@ -774,6 +813,9 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
                 return
             }
 
+            // Ensure deferred output options are synchronized right before capture if user tapped shutter immediately.
+            self.applyDeferredPhotoOutputOptionsIfNeededLocked(format: format, isDepthEnabled: isDepthEnabled)
+
             let effectiveFormat: CameraCaptureFormat
             let settings: AVCapturePhotoSettings
             var depthIncluded = false
@@ -813,7 +855,6 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
                 }
             }
 
-            // Flash mode
             let avFlash: AVCaptureDevice.FlashMode = switch flashMode {
             case .auto: .auto
             case .on: .on
@@ -823,7 +864,6 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
                 settings.flashMode = avFlash
             }
 
-            // Quality / HDR prioritization
             let desiredPriority: AVCapturePhotoOutput.QualityPrioritization = isHDREnabled ? .quality : .balanced
             let maxAllowed = self.photoOutput.maxPhotoQualityPrioritization
             settings.photoQualityPrioritization = desiredPriority.rawValue <= maxAllowed.rawValue
@@ -870,8 +910,14 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         previewState.updatePixelBuffer(pixelBuffer)
 
+        // Only compute & forward hardware telemetry when Pro mode is active (0% overhead in Auto mode).
+        controlLock.lock()
+        let telemetryActive = isTelemetryEnabled
+        controlLock.unlock()
+        guard telemetryActive else { return }
+
         let now = CACurrentMediaTime()
-        if now - lastTelemetryTimestamp >= 0.2, let device = activeDevice {
+        if now - lastTelemetryTimestamp >= 0.25, let device = activeDevice {
             lastTelemetryTimestamp = now
             let tempTint = device.temperatureAndTintValues(for: device.deviceWhiteBalanceGains)
             let telemetry = CameraTelemetry(
@@ -894,6 +940,7 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
 public final class VeyoCameraController {
     // Authorization & Session state
     public var isAuthorized: Bool = false
+    public var hasLivePreviewFrame: Bool = false
     public var permissionDeniedMessage: String?
     public var statusMessage: String?
     public var isCapturing: Bool = false
@@ -903,6 +950,7 @@ public final class VeyoCameraController {
     public var shootingMode: CameraShootingMode {
         didSet {
             UserDefaults.standard.set(shootingMode.rawValue, forKey: "veyo.camera.shootingMode")
+            engine.setTelemetryEnabled(shootingMode == .pro)
             if shootingMode == .auto {
                 resetManualControlsToAuto()
             }
@@ -934,7 +982,9 @@ public final class VeyoCameraController {
     public var showLevel: Bool {
         didSet {
             UserDefaults.standard.set(showLevel, forKey: "veyo.camera.showLevel")
-            updateMotionTracking()
+            if isViewActive {
+                updateMotionTracking()
+            }
         }
     }
     public var alsoSaveBakedPresetCopy: Bool {
@@ -1015,10 +1065,21 @@ public final class VeyoCameraController {
     @ObservationIgnored private let engine: CameraSessionEngine
     @ObservationIgnored private let photoEngine: PhotoEngine
     @ObservationIgnored private let motionManager = CMMotionManager()
+    @ObservationIgnored private let motionQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.veyo.mobile.camera.motion"
+        q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .utility
+        return q
+    }()
     @ObservationIgnored private var focusHideTask: Task<Void, Never>?
     @ObservationIgnored private var statusDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var deferredSetupTask: Task<Void, Never>?
     @ObservationIgnored private var activeRecipe: PhotoPresetRecipe?
     @ObservationIgnored private var pinchStartDeviceZoom: CGFloat = 2.0
+    @ObservationIgnored private var isViewActive: Bool = false
+    @ObservationIgnored private var didRunDeferredSetupForSession: Bool = false
+    @ObservationIgnored private weak var activeViewModel: DarkroomViewModel?
 
     public init(photoEngine: PhotoEngine) {
         self.photoEngine = photoEngine
@@ -1026,8 +1087,12 @@ public final class VeyoCameraController {
         self.previewState = preview
         self.engine = CameraSessionEngine(previewState: preview)
 
+        // Synchronously read camera authorization so frame 0 mounts the Metal viewfinder immediately.
+        self.isAuthorized = (AVCaptureDevice.authorizationStatus(for: .video) == .authorized)
+
         let defaults = UserDefaults.standard
-        self.shootingMode = CameraShootingMode(rawValue: defaults.string(forKey: "veyo.camera.shootingMode") ?? "") ?? .auto
+        let savedMode = CameraShootingMode(rawValue: defaults.string(forKey: "veyo.camera.shootingMode") ?? "") ?? .auto
+        self.shootingMode = savedMode
         self.captureFormat = CameraCaptureFormat(rawValue: defaults.string(forKey: "veyo.camera.captureFormat") ?? "") ?? .heif
         if defaults.object(forKey: "veyo.camera.hdrEnabled") != nil {
             self.isHDREnabled = defaults.bool(forKey: "veyo.camera.hdrEnabled")
@@ -1046,6 +1111,16 @@ public final class VeyoCameraController {
             self.showLevel = true
         }
         self.alsoSaveBakedPresetCopy = defaults.bool(forKey: "veyo.camera.saveBakedCopy")
+
+        engine.setTelemetryEnabled(savedMode == .pro)
+
+        preview.onFirstFrameRendered = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.hasLivePreviewFrame = true
+                self.runDeferredSecondarySetupIfNeeded()
+            }
+        }
 
         engine.onCapabilitiesUpdated = { [weak self] caps in
             Task { @MainActor [weak self] in
@@ -1074,15 +1149,33 @@ public final class VeyoCameraController {
         }
     }
 
-    // MARK: - Lifecycle
+    // MARK: - Lifecycle (Pre-Warm + Two-Phase Fast Launch)
+
+    /// Gently pre-configures the camera graph while idle on the home screen (no sensor start, no green dot).
+    public func prewarmSessionIfAuthorized() {
+        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
+        isAuthorized = true
+        syncMetalRenderConfig()
+        engine.prewarmConfiguration(position: isFrontCamera ? .front : .back)
+    }
+
+    /// Called right when the user taps the Camera button BEFORE `fullScreenCover` finishes presenting,
+    /// overlapping hardware spin-up with the ~300ms modal presentation transition.
+    public func prepareForImmediatePresentation() {
+        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
+        isAuthorized = true
+        permissionDeniedMessage = nil
+        hasLivePreviewFrame = false
+        didRunDeferredSetupForSession = false
+        previewState.setActive(true)
+        syncMetalRenderConfig()
+        engine.startFastPreview(position: isFrontCamera ? .front : .back)
+    }
 
     public func start(viewModel: DarkroomViewModel) async {
-        // Bind default target album ("微影相机")
-        let defaultProject = viewModel.ensureDefaultCameraProject()
-        if targetProjectID == nil {
-            targetProjectID = defaultProject.id
-            targetProjectName = defaultProject.name
-        }
+        activeViewModel = viewModel
+        isViewActive = true
+        didRunDeferredSetupForSession = false
 
         let camStatus = AVCaptureDevice.authorizationStatus(for: .video)
         let granted: Bool
@@ -1103,27 +1196,77 @@ public final class VeyoCameraController {
 
         isAuthorized = true
         permissionDeniedMessage = nil
+        previewState.setActive(true)
+        syncMetalRenderConfig()
+        engine.setTelemetryEnabled(shootingMode == .pro)
+        engine.startFastPreview(position: isFrontCamera ? .front : .back)
 
-        // Request microphone quietly if user is in Live Photo mode
-        if captureFormat == .live && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            _ = await AVCaptureDevice.requestAccess(for: .audio)
+        // Fallback trigger for Phase-2 deferred setup if first-frame callback hasn't fired within 350ms
+        deferredSetupTask?.cancel()
+        deferredSetupTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self, !Task.isCancelled, self.isViewActive else { return }
+            self.runDeferredSecondarySetupIfNeeded()
+        }
+    }
+
+    /// Phase 2: runs AFTER the first live preview frame is on screen so startup stays instantaneous.
+    private func runDeferredSecondarySetupIfNeeded() {
+        guard isViewActive, !didRunDeferredSetupForSession else { return }
+        didRunDeferredSetupForSession = true
+        deferredSetupTask?.cancel()
+        deferredSetupTask = nil
+
+        // 1. Bind default camera album lazily off the critical frame-0 path
+        if targetProjectID == nil, let vm = activeViewModel {
+            let defaultProject = vm.ensureDefaultCameraProject()
+            targetProjectID = defaultProject.id
+            targetProjectName = defaultProject.name
         }
 
-        syncMetalRenderConfig()
-        engine.configureAndStart(
-            position: isFrontCamera ? .front : .back,
-            format: captureFormat,
-            isHDREnabled: isHDREnabled,
-            isDepthEnabled: isPortraitDepthEnabled
-        )
+        // 2. Apply secondary photo output options (ProRAW / Live Photo + Audio HAL / Depth) only if needed
+        if captureFormat == .raw || captureFormat == .live || isPortraitDepthEnabled {
+            if captureFormat == .live && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+                Task { @MainActor [weak self] in
+                    _ = await AVCaptureDevice.requestAccess(for: .audio)
+                    self?.reconfigureOutputs()
+                }
+            } else {
+                reconfigureOutputs()
+            }
+        }
+
+        // 3. Start CoreMotion horizon level on a background queue
         updateMotionTracking()
     }
 
     public func stop() {
+        isViewActive = false
+        hasLivePreviewFrame = false
+        deferredSetupTask?.cancel()
+        deferredSetupTask = nil
+        previewState.setActive(false)
         engine.stop()
         motionManager.stopDeviceMotionUpdates()
         focusHideTask?.cancel()
         statusDismissTask?.cancel()
+    }
+
+    public func handleScenePhaseChange(_ phase: ScenePhase) {
+        guard isViewActive else { return }
+        switch phase {
+        case .background:
+            previewState.setActive(false)
+            engine.stop()
+            motionManager.stopDeviceMotionUpdates()
+        case .active:
+            guard isAuthorized else { return }
+            previewState.setActive(true)
+            engine.startFastPreview(position: isFrontCamera ? .front : .back)
+            updateMotionTracking()
+        default:
+            break
+        }
     }
 
     // MARK: - Capabilities & Reconfiguration
@@ -1184,8 +1327,9 @@ public final class VeyoCameraController {
         captureFormat = next
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         if next == .live && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            Task {
+            Task { @MainActor [weak self] in
                 _ = await AVCaptureDevice.requestAccess(for: .audio)
+                self?.reconfigureOutputs()
             }
         }
         showStatus("格式：\(next.displayName)")
@@ -1431,7 +1575,6 @@ public final class VeyoCameraController {
         guard isAuthorized, !isCapturing else { return }
         isCapturing = true
 
-        // Tactile shutter feedback & quick viewfinder blink
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         withAnimation(.easeOut(duration: 0.06)) {
             shutterFlashOpacity = 0.85
@@ -1499,7 +1642,6 @@ public final class VeyoCameraController {
             return
         }
 
-        // Request Photos permission
         let auth = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
         guard auth == .authorized || auth == .limited else {
             showStatus("需要相册写入权限才能保存照片")
@@ -1510,7 +1652,6 @@ public final class VeyoCameraController {
         let ext = payload.format.fileExtension
         let filename = "VEYO_\(stamp).\(ext)"
 
-        // 1. Save original to system Photos + "Veyo Camera" album
         let savedLocalID: String?
         do {
             savedLocalID = try await saveOriginalToPhotos(
@@ -1529,7 +1670,6 @@ public final class VeyoCameraController {
             return
         }
 
-        // 2. Render instant graded thumbnail for bottom-left preview & project card
         let engine = photoEngine
         let thumbUIImage: UIImage? = await Task.detached(priority: .userInitiated) {
             guard let ci = CIImage(data: stillData, options: [.applyOrientationProperty: true]) else {
@@ -1548,13 +1688,11 @@ public final class VeyoCameraController {
             return UIImage(cgImage: cg)
         }.value
 
-        // 3. Build spec badge
         var badgeParts: [String] = [payload.format == .raw ? "ProRAW" : payload.format.shortLabel]
         if payload.isHDR { badgeParts.append("HDR") }
         if let f = payload.apertureStop { badgeParts.append(String(format: "f/%.1f", f)) }
         let specBadge = badgeParts.joined(separator: " · ")
 
-        // 4. Index non-destructively into target Veyo album (with active preset recipe attached) + trigger LAN sync
         if let entryID = viewModel.recordCameraCapture(
             projectID: targetProjectID,
             localIdentifier: localIdentifier,
@@ -1576,7 +1714,6 @@ public final class VeyoCameraController {
             }
         }
 
-        // 5. Optional: asynchronously export & save a preset-baked HEIC copy to Photos
         if shouldBakeCopy {
             let bakedExt = exportConfig.photoFormat.fileExtension
             let bakedURL = FileManager.default.temporaryDirectory
@@ -1662,19 +1799,20 @@ public final class VeyoCameraController {
         return idBox.get()
     }
 
-    // MARK: - CoreMotion Horizon Level
+    // MARK: - CoreMotion Horizon Level (Background Queue)
 
     private func updateMotionTracking() {
-        if showLevel && motionManager.isDeviceMotionAvailable {
+        if showLevel && isViewActive && motionManager.isDeviceMotionAvailable {
+            guard !motionManager.isDeviceMotionActive else { return }
             motionManager.deviceMotionUpdateInterval = 1.0 / 20.0
-            motionManager.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
+            motionManager.startDeviceMotionUpdates(to: motionQueue) { [weak self] motion, _ in
                 guard let motion else { return }
                 let g = motion.gravity
                 let angleRad = atan2(g.x, -g.y)
                 let degrees = angleRad * 180.0 / .pi
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    if abs(self.rollDegrees - degrees) >= 0.35 {
+                    if abs(self.rollDegrees - degrees) >= 0.45 {
                         self.rollDegrees = degrees
                     }
                 }

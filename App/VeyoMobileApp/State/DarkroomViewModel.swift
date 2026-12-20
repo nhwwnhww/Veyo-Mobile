@@ -586,7 +586,23 @@ public final class DarkroomViewModel {
         refreshProjectsList()
     }
 
-    // MARK: - Built-In Camera Album Integration
+    // MARK: - Built-In Camera Album Integration & Pre-Warmed Controller
+
+    @ObservationIgnored private var _cameraController: VeyoCameraController?
+
+    public var cameraController: VeyoCameraController {
+        if let existing = _cameraController {
+            return existing
+        }
+        let created = VeyoCameraController(photoEngine: photoEngine)
+        _cameraController = created
+        return created
+    }
+
+    /// Quietly pre-configures the camera session graph while idle (does NOT start capture / no green dot).
+    public func prewarmCameraIfAuthorized() {
+        cameraController.prewarmSessionIfAuthorized()
+    }
 
     public var photoWorkflowProjects: [VeyoProject] {
         projects.filter { $0.workflowMode == .photo }

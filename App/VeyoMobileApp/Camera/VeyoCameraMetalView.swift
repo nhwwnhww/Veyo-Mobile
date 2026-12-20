@@ -7,10 +7,13 @@ import VeyoMobileCore
 import VeyoPhotoEngine
 
 /// Zero-latency, off-main-thread Metal/CoreImage renderer writing camera frames directly to `CAMetalLayer`.
+/// Uses a dedicated camera `MTLCommandQueue` and `CIContext` with `cacheIntermediates = false`
+/// to prevent memory bloat, lock contention, and GC stutters during sustained 30/60fps live preview.
 public final class CameraMetalPreviewState: @unchecked Sendable {
     private let lock = NSLock()
     private let photoEngine: PhotoEngine
     private let commandQueue: MTLCommandQueue?
+    private let cameraCIContext: CIContext
     private let displayP3ColorSpace: CGColorSpace
     private let extendedLinearP3ColorSpace: CGColorSpace
     private let configRenderQueue = DispatchQueue(label: "com.veyo.mobile.camera.configRender", qos: .userInteractive)
@@ -23,12 +26,42 @@ public final class CameraMetalPreviewState: @unchecked Sendable {
     private var isHDREnabled: Bool = true
     private var isBypassingGrade: Bool = false
     private var isRendering: Bool = false
+    private var isActive: Bool = false
+    private var didEmitFirstFrame: Bool = false
+
+    public var onFirstFrameRendered: (@Sendable () -> Void)?
 
     public init(photoEngine: PhotoEngine) {
         self.photoEngine = photoEngine
-        self.commandQueue = photoEngine.metalDevice.makeCommandQueue()
-        self.displayP3ColorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
-        self.extendedLinearP3ColorSpace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? CGColorSpaceCreateDeviceRGB()
+        let queue = photoEngine.metalDevice.makeCommandQueue()
+        self.commandQueue = queue
+        let displayP3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        let extendedP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? CGColorSpaceCreateDeviceRGB()
+        self.displayP3ColorSpace = displayP3
+        self.extendedLinearP3ColorSpace = extendedP3
+
+        let ciOptions: [CIContextOption: Any] = [
+            .workingColorSpace: extendedP3,
+            .workingFormat: CIFormat.RGBAh,
+            .cacheIntermediates: false,
+            .priorityRequestLow: false
+        ]
+        if let queue {
+            self.cameraCIContext = CIContext(mtlCommandQueue: queue, options: ciOptions)
+        } else {
+            self.cameraCIContext = CIContext(mtlDevice: photoEngine.metalDevice, options: ciOptions)
+        }
+    }
+
+    public func setActive(_ active: Bool) {
+        lock.lock()
+        isActive = active
+        if active {
+            didEmitFirstFrame = false
+        } else {
+            latestPixelBuffer = nil
+        }
+        lock.unlock()
     }
 
     @MainActor
@@ -37,21 +70,27 @@ public final class CameraMetalPreviewState: @unchecked Sendable {
         self.metalLayer = layer
         self.drawableSize = drawableSize
         self.colorPixelFormat = pixelFormat
+        let shouldRenderNow = isActive && !isRendering && latestPixelBuffer != nil
+        if shouldRenderNow {
+            isRendering = true
+        }
         lock.unlock()
-    }
 
-    @MainActor
-    public func updateDrawableSize(_ size: CGSize, pixelFormat: MTLPixelFormat) {
-        lock.lock()
-        self.drawableSize = size
-        self.colorPixelFormat = pixelFormat
-        lock.unlock()
+        // If a frame already arrived before layoutSubviews completed, present it immediately.
+        guard shouldRenderNow else { return }
+        configRenderQueue.async { [weak self] in
+            self?.renderLatestBufferedFrameOnConfigQueue()
+        }
     }
 
     /// Called directly from `AVCaptureVideoDataOutput`'s high-priority background queue.
     /// Renders directly to `CAMetalLayer` off the main thread for ultra-low glass-to-glass latency.
     public func updatePixelBuffer(_ pixelBuffer: CVPixelBuffer) {
         lock.lock()
+        guard isActive else {
+            lock.unlock()
+            return
+        }
         latestPixelBuffer = pixelBuffer
         if isRendering {
             // Drop frame if GPU submission is currently busy to prevent latency buildup.
@@ -94,34 +133,45 @@ public final class CameraMetalPreviewState: @unchecked Sendable {
         self.activeGrade = grade
         self.isHDREnabled = isHDREnabled
         self.isBypassingGrade = isBypassingGrade
-        let buffer = latestPixelBuffer
-        let alreadyBusy = isRendering
-        if !alreadyBusy && buffer != nil {
+        let shouldRenderNow = isActive && !isRendering && latestPixelBuffer != nil
+        if shouldRenderNow {
             isRendering = true
         }
+        lock.unlock()
+
+        guard shouldRenderNow else { return }
+        configRenderQueue.async { [weak self] in
+            self?.renderLatestBufferedFrameOnConfigQueue()
+        }
+    }
+
+    private func renderLatestBufferedFrameOnConfigQueue() {
+        defer {
+            lock.lock()
+            isRendering = false
+            lock.unlock()
+        }
+        lock.lock()
+        let active = isActive
+        let buffer = latestPixelBuffer
         let layer = metalLayer
         let size = drawableSize
         let pixelFormat = colorPixelFormat
+        let grade = activeGrade
+        let hdr = isHDREnabled
+        let bypassed = isBypassingGrade
         lock.unlock()
 
-        guard !alreadyBusy, let buffer else { return }
-        configRenderQueue.async { [weak self] in
-            guard let self else { return }
-            defer {
-                self.lock.lock()
-                self.isRendering = false
-                self.lock.unlock()
-            }
-            self.render(
-                pixelBuffer: buffer,
-                into: layer,
-                drawableSize: size,
-                pixelFormat: pixelFormat,
-                grade: grade,
-                isHDR: isHDREnabled,
-                isBypassed: isBypassingGrade
-            )
-        }
+        guard active, let buffer else { return }
+        render(
+            pixelBuffer: buffer,
+            into: layer,
+            drawableSize: size,
+            pixelFormat: pixelFormat,
+            grade: grade,
+            isHDR: hdr,
+            isBypassed: bypassed
+        )
     }
 
     /// Captures a small downscaled CIImage from the latest live camera frame for preset thumbnails.
@@ -154,6 +204,7 @@ public final class CameraMetalPreviewState: @unchecked Sendable {
             return
         }
 
+        var shouldNotifyFirstFrame = false
         autoreleasepool {
             guard let drawable = layer.nextDrawable(),
                   let commandBuffer = commandQueue.makeCommandBuffer() else {
@@ -202,9 +253,20 @@ public final class CameraMetalPreviewState: @unchecked Sendable {
             )
             destination.colorSpace = outputColorSpace
 
-            _ = try? photoEngine.ciContext.startTask(toRender: positioned, from: bounds, to: destination, at: .zero)
+            _ = try? cameraCIContext.startTask(toRender: positioned, from: bounds, to: destination, at: .zero)
             commandBuffer.present(drawable)
             commandBuffer.commit()
+
+            lock.lock()
+            if !didEmitFirstFrame {
+                didEmitFirstFrame = true
+                shouldNotifyFirstFrame = true
+            }
+            lock.unlock()
+        }
+
+        if shouldNotifyFirstFrame {
+            onFirstFrameRendered?()
         }
     }
 }
@@ -232,7 +294,8 @@ final class CameraMetalLayerView: UIView {
         mLayer.device = device
         mLayer.framebufferOnly = false
         mLayer.presentsWithTransaction = false
-        mLayer.contentsScale = UIScreen.main.scale
+        mLayer.allowsNextDrawableTimeout = true
+        mLayer.contentsScale = min(UIScreen.main.scale, 2.0)
         applyHDRConfiguration(isHDREnabled)
     }
 
@@ -263,7 +326,9 @@ final class CameraMetalLayerView: UIView {
     }
 
     private func syncDrawableGeometry() {
-        let scale = window?.screen.scale ?? UIScreen.main.scale
+        // Cap preview backing scale at 2.0x (~307 PPI on Pro Max) to halve RGBA16F GPU bandwidth while staying razor-sharp.
+        let screenScale = window?.screen.scale ?? UIScreen.main.scale
+        let scale = min(screenScale, 2.0)
         let mLayer = metalLayer
         if mLayer.contentsScale != scale {
             mLayer.contentsScale = scale

@@ -4,17 +4,18 @@ import VeyoMobileCore
 
 struct VeyoCameraView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @Bindable var viewModel: DarkroomViewModel
-    @State private var controller: VeyoCameraController
+    @Bindable var controller: VeyoCameraController
     @State private var isShowingSettingsSheet = false
     @State private var isShowingApertureBar = false
     @State private var evDragStartBias: Double = 0
     @State private var isDraggingEV: Bool = false
     @Namespace private var modePillNamespace
 
-    init(viewModel: DarkroomViewModel) {
+    init(viewModel: DarkroomViewModel, controller: VeyoCameraController) {
         self._viewModel = Bindable(viewModel)
-        self._controller = State(initialValue: VeyoCameraController(photoEngine: viewModel.photoEngine))
+        self._controller = Bindable(controller)
     }
 
     var body: some View {
@@ -37,6 +38,9 @@ struct VeyoCameraView: View {
         }
         .onDisappear {
             controller.stop()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            controller.handleScenePhaseChange(newPhase)
         }
         .sheet(isPresented: $isShowingSettingsSheet) {
             cameraSettingsSheet

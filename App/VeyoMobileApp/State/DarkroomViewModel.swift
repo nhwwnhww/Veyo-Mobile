@@ -244,6 +244,7 @@ public final class DarkroomViewModel {
     public var isWorkspacePlaying: Bool = false
     public var workspaceFilmstrips: [UUID: [UIImage]] = [:]
     public var workspaceActivePhotoImage: UIImage? = nil
+    public var workspaceTransitionPreviewImage: UIImage? = nil
     public var workspaceUndoStack: [WorkspaceTimelineSequence] = []
     public var workspaceRedoStack: [WorkspaceTimelineSequence] = []
     public var activeTransitionEditClipID: UUID? = nil
@@ -306,6 +307,8 @@ public final class DarkroomViewModel {
     private var videoSmartGradeClipID: UUID?
     private var videoSmartGradeDidCommit: Bool = false
     private var transitionEditSnapshotTimeline: WorkspaceTimelineSequence? = nil
+    private var workspaceTransitionPreviewTask: Task<Void, Never>? = nil
+    private var workspaceBoundaryCGImageCache: [String: CGImage] = [:]
     private var trimFilmstripTask: Task<Void, Never>?
     private var presetThumbnailSignature: String?
     private var photoRenderGeneration: Int = 0
@@ -743,6 +746,10 @@ public final class DarkroomViewModel {
         workspaceRedoStack = []
         workspaceFilmstrips = [:]
         workspaceActivePhotoImage = nil
+        workspaceTransitionPreviewImage = nil
+        workspaceTransitionPreviewTask?.cancel()
+        workspaceTransitionPreviewTask = nil
+        workspaceBoundaryCGImageCache.removeAll()
         workspaceGradedPhotoCache = [:]
         workspacePendingScrubTarget = nil
         isWorkspaceRenderLoopRunning = false
@@ -6236,10 +6243,14 @@ public final class DarkroomViewModel {
         guard let index = workspaceTimeline.clips.firstIndex(where: { $0.id == clipID }),
               index < workspaceTimeline.clips.count - 1 else { return }
         pauseWorkspacePlayback()
+        stopWorkspaceTransitionOneShotPreview()
         transitionEditSnapshotTimeline = workspaceTimeline
         activeTransitionEditClipID = clipID
         if let boundary = workspaceTimeline.endTime(for: clipID) {
-            seekWorkspace(to: max(0, boundary - 0.05), accurate: true)
+            seekWorkspace(to: max(0, boundary - 0.02), accurate: true)
+        }
+        if workspaceTimeline.clips[index].resolvedTransition != nil {
+            playActiveTransitionOneShotPreview()
         }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
@@ -6254,8 +6265,11 @@ public final class DarkroomViewModel {
                 config.durationSeconds = existingDuration
             }
             workspaceTimeline.clips[index].setTransition(config)
+            playActiveTransitionOneShotPreview()
         } else {
             workspaceTimeline.clips[index].setTransition(nil)
+            stopWorkspaceTransitionOneShotPreview()
+            renderWorkspaceFrameAtPlayhead(accurate: true)
         }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
@@ -6267,6 +6281,7 @@ public final class DarkroomViewModel {
         let clamped = min(max(WorkspaceTransitionConfig.minDurationSeconds, duration), WorkspaceTransitionConfig.maxDurationSeconds)
         current.durationSeconds = clamped
         workspaceTimeline.clips[index].setTransition(current)
+        playActiveTransitionOneShotPreview()
     }
 
     public func applyActiveWorkspaceTransitionToAll() {
@@ -6283,6 +6298,7 @@ public final class DarkroomViewModel {
     }
 
     public func commitWorkspaceTransitionEdit() {
+        stopWorkspaceTransitionOneShotPreview()
         if let snapshot = transitionEditSnapshotTimeline, snapshot != workspaceTimeline {
             workspaceUndoStack.append(snapshot)
             if workspaceUndoStack.count > 30 {
@@ -6293,16 +6309,125 @@ public final class DarkroomViewModel {
         }
         transitionEditSnapshotTimeline = nil
         activeTransitionEditClipID = nil
+        renderWorkspaceFrameAtPlayhead(accurate: true)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
     }
 
     public func cancelWorkspaceTransitionEdit() {
+        stopWorkspaceTransitionOneShotPreview()
         if let snapshot = transitionEditSnapshotTimeline {
             workspaceTimeline = snapshot
         }
         transitionEditSnapshotTimeline = nil
         activeTransitionEditClipID = nil
+        renderWorkspaceFrameAtPlayhead(accurate: true)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func stopWorkspaceTransitionOneShotPreview() {
+        workspaceTransitionPreviewTask?.cancel()
+        workspaceTransitionPreviewTask = nil
+        workspaceTransitionPreviewImage = nil
+    }
+
+    /// Plays a smooth 60fps one-shot preview of the currently selected transition across the cut seam.
+    private func playActiveTransitionOneShotPreview() {
+        guard let clipID = activeTransitionEditClipID,
+              let index = workspaceTimeline.clips.firstIndex(where: { $0.id == clipID }),
+              index + 1 < workspaceTimeline.clips.count,
+              let config = workspaceTimeline.clips[index].resolvedTransition else {
+            stopWorkspaceTransitionOneShotPreview()
+            return
+        }
+        let fromClip = workspaceTimeline.clips[index]
+        let toClip = workspaceTimeline.clips[index + 1]
+        let previewDuration = max(0.25, config.durationSeconds)
+
+        workspaceTransitionPreviewTask?.cancel()
+        workspaceTransitionPreviewTask = Task { [weak self] in
+            guard let self else { return }
+            let fromTime = max(fromClip.sourceStartSeconds, fromClip.sourceEndSeconds - 0.04)
+            let toTime = toClip.sourceStartSeconds
+            guard let fromCG = await self.resolveWorkspaceBoundaryCGImage(for: fromClip, atSourceTime: fromTime),
+                  let toCG = await self.resolveWorkspaceBoundaryCGImage(for: toClip, atSourceTime: toTime),
+                  !Task.isCancelled else { return }
+
+            let fromBox = SendableCGImageBox(image: fromCG)
+            let toBox = SendableCGImageBox(image: toCG)
+            let startClock = CACurrentMediaTime()
+            let frameIntervalNS: UInt64 = 16_000_000
+
+            while !Task.isCancelled {
+                let elapsed = CACurrentMediaTime() - startClock
+                let progress = min(max(elapsed / previewDuration, 0.0), 1.0)
+                let rendered = await Task.detached(priority: .userInitiated) {
+                    guard let a = fromBox.image, let b = toBox.image else {
+                        return SendableCGImageBox(image: nil)
+                    }
+                    let out = WorkspaceTransitionCompositor.shared.render(
+                        from: a,
+                        to: b,
+                        transition: config,
+                        rawProgress: progress
+                    )
+                    return SendableCGImageBox(image: out)
+                }.value
+                guard !Task.isCancelled else { return }
+                if let cg = rendered.image {
+                    self.workspaceTransitionPreviewImage = UIImage(cgImage: cg)
+                }
+                if progress >= 1.0 {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: frameIntervalNS)
+            }
+        }
+    }
+
+    private func resolveWorkspaceBoundaryCGImage(for clip: WorkspaceTimelineClip, atSourceTime sourceSeconds: Double) async -> CGImage? {
+        guard let item = mediaItems.first(where: { $0.id == clip.mediaItemID }) else { return nil }
+        let cacheKey = "\(item.id.uuidString)-\(Int((sourceSeconds * 10.0).rounded()))"
+        if let cached = workspaceBoundaryCGImageCache[cacheKey] {
+            return cached
+        }
+
+        if item.assetType == .photo {
+            if let graded = workspaceGradedPhotoCache[item.id]?.cgImage {
+                workspaceBoundaryCGImageCache[cacheKey] = graded
+                return graded
+            }
+            if let img = await resolveWorkspacePhotoImage(for: item, maxPixelSize: 1280), let cg = img.cgImage {
+                workspaceBoundaryCGImageCache[cacheKey] = cg
+                return cg
+            }
+            return thumbnails[item.id]?.cgImage
+        }
+
+        guard let asset = await resolveAVAssetForWorkspace(item: item) else {
+            return thumbnails[item.id]?.cgImage
+        }
+        let assetBox = SendableAVAssetBox(asset: asset)
+        let clamped = max(0, sourceSeconds)
+        let extracted = await Task.detached(priority: .userInitiated) {
+            guard let target = assetBox.asset else { return SendableCGImageBox(image: nil) }
+            let generator = AVAssetImageGenerator(asset: target)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 1280, height: 1280)
+            generator.requestedTimeToleranceBefore = CMTime(seconds: 0.15, preferredTimescale: 600)
+            generator.requestedTimeToleranceAfter = CMTime(seconds: 0.15, preferredTimescale: 600)
+            let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
+            let cg = try? await generator.image(at: cmTime).image
+            return SendableCGImageBox(image: cg)
+        }.value
+
+        if let cg = extracted.image {
+            if workspaceBoundaryCGImageCache.count > 24 {
+                workspaceBoundaryCGImageCache.removeAll()
+            }
+            workspaceBoundaryCGImageCache[cacheKey] = cg
+            return cg
+        }
+        return thumbnails[item.id]?.cgImage
     }
 
     public func openSelectedWorkspaceClipInDevelop() {
@@ -6387,6 +6512,37 @@ public final class DarkroomViewModel {
     }
 
     private func renderWorkspaceFrameNow(at timelineSeconds: Double, accurate: Bool) async {
+        if let activeTrans = workspaceTimeline.activeTransition(at: timelineSeconds) {
+            let fromTime = max(activeTrans.fromClip.sourceStartSeconds, activeTrans.fromClip.sourceEndSeconds - 0.04)
+            let toTime = activeTrans.toClip.sourceStartSeconds
+            if let fromCG = await resolveWorkspaceBoundaryCGImage(for: activeTrans.fromClip, atSourceTime: fromTime),
+               let toCG = await resolveWorkspaceBoundaryCGImage(for: activeTrans.toClip, atSourceTime: toTime),
+               !Task.isCancelled {
+                let fromBox = SendableCGImageBox(image: fromCG)
+                let toBox = SendableCGImageBox(image: toCG)
+                let trans = activeTrans.transition
+                let progress = activeTrans.rawProgress
+                let rendered = await Task.detached(priority: .userInitiated) {
+                    guard let a = fromBox.image, let b = toBox.image else {
+                        return SendableCGImageBox(image: nil)
+                    }
+                    let out = WorkspaceTransitionCompositor.shared.render(
+                        from: a,
+                        to: b,
+                        transition: trans,
+                        rawProgress: progress
+                    )
+                    return SendableCGImageBox(image: out)
+                }.value
+                if !Task.isCancelled, let outCG = rendered.image {
+                    workspaceTransitionPreviewImage = UIImage(cgImage: outCG)
+                    return
+                }
+            }
+        }
+
+        workspaceTransitionPreviewImage = nil
+
         guard let hit = workspaceTimeline.hitTest(timelineSeconds: timelineSeconds) else {
             workspaceActivePhotoImage = nil
             renderer?.clearFrameAndFlushCache()

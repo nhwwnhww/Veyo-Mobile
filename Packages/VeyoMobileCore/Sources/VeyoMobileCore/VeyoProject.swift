@@ -325,6 +325,49 @@ public struct WorkspaceTimelineSequence: Codable, Equatable, Sendable {
         }
         return nil
     }
+
+    public struct ActiveTransitionHit: Equatable, Sendable {
+        public let fromClip: WorkspaceTimelineClip
+        public let toClip: WorkspaceTimelineClip
+        public let fromIndex: Int
+        public let transition: WorkspaceTransitionConfig
+        public let windowStart: Double
+        public let windowEnd: Double
+        public let rawProgress: Double
+    }
+
+    /// Returns the active transition window centered on the cut boundary between two adjacent clips.
+    public func activeTransition(at timelineSeconds: Double) -> ActiveTransitionHit? {
+        guard clips.count >= 2, timelineSeconds.isFinite else { return nil }
+        var cursor: Double = 0
+        for i in 0..<(clips.count - 1) {
+            let fromClip = clips[i]
+            let toClip = clips[i + 1]
+            let boundary = cursor + fromClip.timelineDurationSeconds
+            if let transition = fromClip.resolvedTransition {
+                let maxDur = min(fromClip.timelineDurationSeconds, toClip.timelineDurationSeconds) * 0.85
+                let effDur = min(max(WorkspaceTransitionConfig.minDurationSeconds, transition.durationSeconds), maxDur)
+                if effDur >= 0.05 {
+                    let start = boundary - effDur * 0.5
+                    let end = boundary + effDur * 0.5
+                    if timelineSeconds >= start && timelineSeconds <= end {
+                        let raw = min(max((timelineSeconds - start) / effDur, 0.0), 1.0)
+                        return ActiveTransitionHit(
+                            fromClip: fromClip,
+                            toClip: toClip,
+                            fromIndex: i,
+                            transition: transition,
+                            windowStart: start,
+                            windowEnd: end,
+                            rawProgress: raw
+                        )
+                    }
+                }
+            }
+            cursor = boundary
+        }
+        return nil
+    }
 }
 
 /// Project-level workflow mode controlling whether the multi-clip `Workspace` timeline tab is enabled.

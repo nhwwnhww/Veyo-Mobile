@@ -181,10 +181,16 @@ struct WorkspaceTimelineView: View {
                 ZStack {
                     if let renderer = viewModel.renderer {
                         MetalPreviewView(renderer: renderer)
-                            .opacity(viewModel.workspaceActivePhotoImage == nil ? 1 : 0)
+                            .opacity((viewModel.workspaceActivePhotoImage == nil && viewModel.workspaceTransitionPreviewImage == nil) ? 1 : 0)
                     }
-                    if let photoImg = viewModel.workspaceActivePhotoImage {
+                    if let photoImg = viewModel.workspaceActivePhotoImage,
+                       viewModel.workspaceTransitionPreviewImage == nil {
                         Image(uiImage: photoImg)
+                            .resizable()
+                            .scaledToFit()
+                    }
+                    if let transitionImg = viewModel.workspaceTransitionPreviewImage {
+                        Image(uiImage: transitionImg)
                             .resizable()
                             .scaledToFit()
                     }

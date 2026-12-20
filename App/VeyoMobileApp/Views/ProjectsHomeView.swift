@@ -161,8 +161,8 @@ struct ProjectsHomeView: View {
             lanSync.start()
         }
         .task {
-            // Gently pre-configure the camera graph after home screen settles (sensor stays OFF, zero green dot).
-            try? await Task.sleep(for: .milliseconds(600))
+            // Gently pre-configure the camera graph during splash/settle (sensor stays OFF, zero green dot).
+            try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
             viewModel.prewarmCameraIfAuthorized()
         }

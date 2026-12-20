@@ -3,12 +3,137 @@
 import CoreImage
 import Foundation
 import Observation
+import os
 @preconcurrency import Photos
+import QuartzCore
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 import VeyoMobileCore
 import VeyoPhotoEngine
+
+// MARK: - Camera Startup Metrics (T0-T5)
+
+public final class CameraStartupMetrics: @unchecked Sendable {
+    private let lock = NSLock()
+    private let logger = Logger(subsystem: "com.weiweng.veyomobile", category: "CameraPerf")
+    private let signposter: OSSignposter
+
+    private var launchCounter: Int = 0
+    private var activeLaunchID: Int = 0
+    private var t0: CFTimeInterval = 0
+    private var wasPrewarmed: Bool = false
+    private var t1Ms: Double?
+    private var t2Ms: Double?
+    private var t2EndFromT0Ms: Double?
+    private var t3FromT0Ms: Double?
+    private var t4FromT0Ms: Double?
+    private var didLogFinalSummary: Bool = false
+
+    public init() {
+        let log = Logger(subsystem: "com.weiweng.veyomobile", category: "CameraPerf")
+        self.signposter = OSSignposter(logger: log)
+    }
+
+    private static func fmt(_ value: Double) -> String {
+        String(format: "%.1f", value)
+    }
+
+    @discardableResult
+    public func beginLaunch(isPrewarmed: Bool, reason: String) -> Int {
+        lock.lock()
+        launchCounter += 1
+        let id = launchCounter
+        activeLaunchID = id
+        t0 = CACurrentMediaTime()
+        wasPrewarmed = isPrewarmed
+        t1Ms = nil
+        t2Ms = nil
+        t2EndFromT0Ms = nil
+        t3FromT0Ms = nil
+        t4FromT0Ms = nil
+        didLogFinalSummary = false
+        lock.unlock()
+
+        let kind = id == 1 ? "cold" : "warm"
+        signposter.emitEvent("CameraLaunchT0", "launch=\(id) kind=\(kind) prewarmed=\(isPrewarmed) reason=\(reason)")
+        logger.notice("[CameraPerf] T0 launch#\(id) (\(kind), prewarmed=\(isPrewarmed), reason=\(reason))")
+        return id
+    }
+
+    public func recordPrewarmConfigure(discoverMs: Double, commitMs: Double, totalMs: Double) {
+        logger.notice("[CameraPerf] Prewarm T1 configure=\(Self.fmt(totalMs))ms (discover=\(Self.fmt(discoverMs))ms, commit=\(Self.fmt(commitMs))ms)")
+    }
+
+    public func recordLaunchConfigure(launchID: Int, discoverMs: Double, commitMs: Double, totalMs: Double) {
+        lock.lock()
+        guard launchID == activeLaunchID else {
+            lock.unlock()
+            return
+        }
+        t1Ms = totalMs
+        lock.unlock()
+        logger.notice("[CameraPerf] T1 launch#\(launchID) configure=\(Self.fmt(totalMs))ms (discover=\(Self.fmt(discoverMs))ms, commit=\(Self.fmt(commitMs))ms)")
+    }
+
+    public func recordStartRunning(launchID: Int, durationMs: Double) {
+        lock.lock()
+        guard launchID == activeLaunchID else {
+            lock.unlock()
+            return
+        }
+        let elapsed = (CACurrentMediaTime() - t0) * 1000.0
+        t2Ms = durationMs
+        t2EndFromT0Ms = elapsed
+        lock.unlock()
+        logger.notice("[CameraPerf] T2 launch#\(launchID) startRunning=\(Self.fmt(durationMs))ms (elapsed=\(Self.fmt(elapsed))ms from T0)")
+    }
+
+    public func recordFirstFrame(launchID: Int) {
+        lock.lock()
+        guard launchID == activeLaunchID, t3FromT0Ms == nil else {
+            lock.unlock()
+            return
+        }
+        let elapsed = (CACurrentMediaTime() - t0) * 1000.0
+        t3FromT0Ms = elapsed
+        logger.notice("[CameraPerf] T3 launch#\(launchID) firstFrame=\(Self.fmt(elapsed))ms from T0")
+        maybeEmitSummaryLocked()
+        lock.unlock()
+    }
+
+    public func recordViewfinderMounted() {
+        lock.lock()
+        guard activeLaunchID > 0, t4FromT0Ms == nil else {
+            lock.unlock()
+            return
+        }
+        let id = activeLaunchID
+        let elapsed = (CACurrentMediaTime() - t0) * 1000.0
+        t4FromT0Ms = elapsed
+        logger.notice("[CameraPerf] T4 launch#\(id) viewfinderMounted=\(Self.fmt(elapsed))ms from T0")
+        maybeEmitSummaryLocked()
+        lock.unlock()
+    }
+
+    private func maybeEmitSummaryLocked() {
+        guard let t3 = t3FromT0Ms, let t4 = t4FromT0Ms, !didLogFinalSummary else { return }
+        didLogFinalSummary = true
+        let id = activeLaunchID
+        let kind = id == 1 ? "cold" : "warm"
+        let prewarmed = wasPrewarmed
+        let t1Str = t1Ms.map { "\(Self.fmt($0))ms" } ?? "skipped"
+        let t2Str: String
+        if let t2 = t2Ms, let t2End = t2EndFromT0Ms {
+            t2Str = "\(Self.fmt(t2))ms(end@\(Self.fmt(t2End))ms)"
+        } else {
+            t2Str = "skipped"
+        }
+        let t5Visible = max(t3, t4)
+        signposter.emitEvent("CameraLaunchT5", "launch=\(id) visibleMs=\(Self.fmt(t5Visible))")
+        logger.notice("[CameraPerf] T5 SUMMARY launch#\(id) (\(kind), prewarmed=\(prewarmed)): T1=\(t1Str) T2=\(t2Str) T3=\(Self.fmt(t3))ms T4=\(Self.fmt(t4))ms => HardwareVisible=\(Self.fmt(t5Visible))ms")
+    }
+}
 
 // MARK: - Captured Photo Payload
 
@@ -141,6 +266,7 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
     let photoOutput = AVCapturePhotoOutput()
 
     private let previewState: CameraMetalPreviewState
+    private let startupMetrics: CameraStartupMetrics
     private var videoInput: AVCaptureDeviceInput?
     private var audioInput: AVCaptureDeviceInput?
     private var activeDevice: AVCaptureDevice?
@@ -153,6 +279,9 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
     private var inFlightDelegates: [Int64: PhotoCaptureDelegateProxy] = [:]
 
     private let controlLock = NSLock()
+    private var configuredFlag = false
+    private var activeLaunchToken: Int = 0
+    private var emittedFirstFrameToken: Int = 0
     private var isTelemetryEnabled = false
     private var pendingZoom: (factor: CGFloat, ramp: Bool)?
     private var pendingEVBias: Float?
@@ -174,11 +303,19 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
     var onCapabilitiesUpdated: (@Sendable (CameraDeviceCapabilities) -> Void)?
     var onTelemetryUpdated: (@Sendable (CameraTelemetry) -> Void)?
     var onSessionError: (@Sendable (String) -> Void)?
+    var onFirstFrameReceived: (@Sendable () -> Void)?
 
     private var lastTelemetryTimestamp: CFTimeInterval = 0
 
-    init(previewState: CameraMetalPreviewState) {
+    var isSessionConfigured: Bool {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        return configuredFlag
+    }
+
+    init(previewState: CameraMetalPreviewState, startupMetrics: CameraStartupMetrics) {
         self.previewState = previewState
+        self.startupMetrics = startupMetrics
         super.init()
         installSessionNotifications()
     }
@@ -230,21 +367,28 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
         sessionQueue.async { [weak self] in
             guard let self, !self.isConfigured else { return }
             self.currentPosition = position
-            self.configureSessionFastLocked(position: position)
+            self.configureSessionFastLocked(position: position, launchID: nil)
         }
     }
 
     /// Phase-1 Fast Launch: ensures lightweight preview graph is configured and starts running immediately.
-    func startFastPreview(position: AVCaptureDevice.Position) {
+    func startFastPreview(position: AVCaptureDevice.Position, launchToken: Int) {
+        controlLock.lock()
+        activeLaunchToken = launchToken
+        controlLock.unlock()
+
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.isSessionDesiredRunning = true
             if !self.isConfigured || self.currentPosition != position {
                 self.currentPosition = position
-                self.configureSessionFastLocked(position: position)
+                self.configureSessionFastLocked(position: position, launchID: launchToken)
             }
             if !self.session.isRunning {
+                let tStart = CACurrentMediaTime()
                 self.session.startRunning()
+                let durationMs = (CACurrentMediaTime() - tStart) * 1000.0
+                self.startupMetrics.recordStartRunning(launchID: launchToken, durationMs: durationMs)
             }
         }
     }
@@ -289,7 +433,7 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
                     continue
                 }
                 self.currentPosition = req.position
-                self.configureSessionFastLocked(position: req.position)
+                self.configureSessionFastLocked(position: req.position, launchID: nil)
                 self.applyDeferredPhotoOutputOptionsIfNeededLocked(
                     format: req.format,
                     isDepthEnabled: req.isDepthEnabled
@@ -360,7 +504,8 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
     }
 
     /// Minimal Phase-1 graph: Video Input + YUV420f Video Output + Default Photo Output (NO Audio HAL, NO ProRAW/Live/Depth spin-up).
-    private func configureSessionFastLocked(position: AVCaptureDevice.Position) {
+    private func configureSessionFastLocked(position: AVCaptureDevice.Position, launchID: Int?) {
+        let t1Start = CACurrentMediaTime()
         session.beginConfiguration()
         session.sessionPreset = .photo
 
@@ -369,7 +514,11 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
             videoInput = nil
         }
 
-        guard let device = discoverDevice(for: position) else {
+        let tDiscoverStart = CACurrentMediaTime()
+        let discoveredDevice = discoverDevice(for: position)
+        let discoverMs = (CACurrentMediaTime() - tDiscoverStart) * 1000.0
+
+        guard let device = discoveredDevice else {
             session.commitConfiguration()
             onSessionError?("未检测到可用摄像头。")
             return
@@ -406,6 +555,9 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
                 photoOutput.maxPhotoQualityPrioritization = .quality
             }
             isConfigured = true
+            controlLock.lock()
+            configuredFlag = true
+            controlLock.unlock()
         }
 
         if let videoConn = videoOutput.connection(with: .video) {
@@ -425,7 +577,16 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
             }
         }
 
+        let tCommitStart = CACurrentMediaTime()
         session.commitConfiguration()
+        let commitMs = (CACurrentMediaTime() - tCommitStart) * 1000.0
+        let totalMs = (CACurrentMediaTime() - t1Start) * 1000.0
+
+        if let launchID {
+            startupMetrics.recordLaunchConfigure(launchID: launchID, discoverMs: discoverMs, commitMs: commitMs, totalMs: totalMs)
+        } else {
+            startupMetrics.recordPrewarmConfigure(discoverMs: discoverMs, commitMs: commitMs, totalMs: totalMs)
+        }
 
         // Compute wide base zoom factor & default to 1x wide lens
         wideBaseZoomFactor = computeWideBaseZoomFactor(for: device)
@@ -908,12 +1069,26 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
         from connection: AVCaptureConnection
     ) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        controlLock.lock()
+        let firstFrameToken: Int?
+        if activeLaunchToken > 0 && emittedFirstFrameToken != activeLaunchToken {
+            emittedFirstFrameToken = activeLaunchToken
+            firstFrameToken = activeLaunchToken
+        } else {
+            firstFrameToken = nil
+        }
+        let telemetryActive = isTelemetryEnabled
+        controlLock.unlock()
+
+        if let firstFrameToken {
+            startupMetrics.recordFirstFrame(launchID: firstFrameToken)
+            onFirstFrameReceived?()
+        }
+
         previewState.updatePixelBuffer(pixelBuffer)
 
         // Only compute & forward hardware telemetry when Pro mode is active (0% overhead in Auto mode).
-        controlLock.lock()
-        let telemetryActive = isTelemetryEnabled
-        controlLock.unlock()
         guard telemetryActive else { return }
 
         let now = CACurrentMediaTime()
@@ -1042,6 +1217,7 @@ public final class VeyoCameraController {
     // Focus reticle & horizon level
     public var focusPointNormalized: CGPoint?
     public var isFocusLocked: Bool = false
+    public var isDraggingEV: Bool = false
     public var rollDegrees: Double = 0
 
     // Live Preset state
@@ -1053,6 +1229,10 @@ public final class VeyoCameraController {
     public var isHoldingOriginalPreview: Bool = false
     public var livePresetThumbnails: [String: UIImage] = [:]
 
+    public var hasActivePreset: Bool {
+        selectedPresetID != nil && !isHoldingOriginalPreview
+    }
+
     // Target Album & Capture Feedback
     public var targetProjectID: UUID?
     public var targetProjectName: String = "微影相机"
@@ -1061,7 +1241,9 @@ public final class VeyoCameraController {
     public var sessionCaptureCount: Int = 0
 
     // Engine & Bridge
+    public let startupMetrics = CameraStartupMetrics()
     public let previewState: CameraMetalPreviewState
+    public let previewLayer: AVCaptureVideoPreviewLayer
     @ObservationIgnored private let engine: CameraSessionEngine
     @ObservationIgnored private let photoEngine: PhotoEngine
     @ObservationIgnored private let motionManager = CMMotionManager()
@@ -1078,16 +1260,24 @@ public final class VeyoCameraController {
     @ObservationIgnored private var activeRecipe: PhotoPresetRecipe?
     @ObservationIgnored private var pinchStartDeviceZoom: CGFloat = 2.0
     @ObservationIgnored private var isViewActive: Bool = false
+    @ObservationIgnored private var isSessionStartInFlight: Bool = false
     @ObservationIgnored private var didRunDeferredSetupForSession: Bool = false
     @ObservationIgnored private weak var activeViewModel: DarkroomViewModel?
 
     public init(photoEngine: PhotoEngine) {
         self.photoEngine = photoEngine
         let preview = CameraMetalPreviewState(photoEngine: photoEngine)
+        let metrics = self.startupMetrics
+        let sessionEngine = CameraSessionEngine(previewState: preview, startupMetrics: metrics)
         self.previewState = preview
-        self.engine = CameraSessionEngine(previewState: preview)
+        self.engine = sessionEngine
 
-        // Synchronously read camera authorization so frame 0 mounts the Metal viewfinder immediately.
+        // Pre-bind AVCaptureVideoPreviewLayer before startRunning() to avoid main-thread AVFoundation lock contention.
+        let pLayer = AVCaptureVideoPreviewLayer(session: sessionEngine.session)
+        pLayer.videoGravity = .resizeAspectFill
+        self.previewLayer = pLayer
+
+        // Synchronously read camera authorization so frame 0 mounts the viewfinder immediately.
         self.isAuthorized = (AVCaptureDevice.authorizationStatus(for: .video) == .authorized)
 
         let defaults = UserDefaults.standard
@@ -1112,9 +1302,9 @@ public final class VeyoCameraController {
         }
         self.alsoSaveBakedPresetCopy = defaults.bool(forKey: "veyo.camera.saveBakedCopy")
 
-        engine.setTelemetryEnabled(savedMode == .pro)
+        sessionEngine.setTelemetryEnabled(savedMode == .pro)
 
-        preview.onFirstFrameRendered = { [weak self] in
+        sessionEngine.onFirstFrameReceived = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.hasLivePreviewFrame = true
@@ -1122,12 +1312,12 @@ public final class VeyoCameraController {
             }
         }
 
-        engine.onCapabilitiesUpdated = { [weak self] caps in
+        sessionEngine.onCapabilitiesUpdated = { [weak self] caps in
             Task { @MainActor [weak self] in
                 self?.applyCapabilities(caps)
             }
         }
-        engine.onTelemetryUpdated = { [weak self] t in
+        sessionEngine.onTelemetryUpdated = { [weak self] t in
             Task { @MainActor [weak self] in
                 self?.telemetry = t
                 if self?.isManualExposure == false {
@@ -1142,7 +1332,7 @@ public final class VeyoCameraController {
                 }
             }
         }
-        engine.onSessionError = { [weak self] msg in
+        sessionEngine.onSessionError = { [weak self] msg in
             Task { @MainActor [weak self] in
                 self?.showStatus(msg)
             }
@@ -1155,7 +1345,6 @@ public final class VeyoCameraController {
     public func prewarmSessionIfAuthorized() {
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
         isAuthorized = true
-        syncMetalRenderConfig()
         engine.prewarmConfiguration(position: isFrontCamera ? .front : .back)
     }
 
@@ -1163,50 +1352,65 @@ public final class VeyoCameraController {
     /// overlapping hardware spin-up with the ~300ms modal presentation transition.
     public func prepareForImmediatePresentation() {
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
+        guard !isSessionStartInFlight else { return }
+        isSessionStartInFlight = true
         isAuthorized = true
         permissionDeniedMessage = nil
         hasLivePreviewFrame = false
         didRunDeferredSetupForSession = false
-        previewState.setActive(true)
+        let token = startupMetrics.beginLaunch(isPrewarmed: engine.isSessionConfigured, reason: "tap")
+        previewState.setActive(true, presetRenderingEnabled: hasActivePreset)
         syncMetalRenderConfig()
-        engine.startFastPreview(position: isFrontCamera ? .front : .back)
+        engine.startFastPreview(position: isFrontCamera ? .front : .back, launchToken: token)
     }
 
     public func start(viewModel: DarkroomViewModel) async {
         activeViewModel = viewModel
         isViewActive = true
-        didRunDeferredSetupForSession = false
 
-        let camStatus = AVCaptureDevice.authorizationStatus(for: .video)
-        let granted: Bool
-        switch camStatus {
-        case .authorized:
-            granted = true
-        case .notDetermined:
-            granted = await AVCaptureDevice.requestAccess(for: .video)
-        default:
-            granted = false
+        if !isSessionStartInFlight {
+            let camStatus = AVCaptureDevice.authorizationStatus(for: .video)
+            let granted: Bool
+            switch camStatus {
+            case .authorized:
+                granted = true
+            case .notDetermined:
+                granted = await AVCaptureDevice.requestAccess(for: .video)
+            default:
+                granted = false
+            }
+
+            guard granted else {
+                isAuthorized = false
+                permissionDeniedMessage = "请在系统「设置 > 隐私与安全性 > 相机」中允许微影访问相机。"
+                return
+            }
+
+            isAuthorized = true
+            permissionDeniedMessage = nil
+            hasLivePreviewFrame = false
+            didRunDeferredSetupForSession = false
+            isSessionStartInFlight = true
+            let token = startupMetrics.beginLaunch(isPrewarmed: engine.isSessionConfigured, reason: "viewTask")
+            previewState.setActive(true, presetRenderingEnabled: hasActivePreset)
+            syncMetalRenderConfig()
+            engine.setTelemetryEnabled(shootingMode == .pro)
+            engine.startFastPreview(position: isFrontCamera ? .front : .back, launchToken: token)
+        } else {
+            engine.setTelemetryEnabled(shootingMode == .pro)
+            if hasLivePreviewFrame {
+                runDeferredSecondarySetupIfNeeded()
+            }
         }
-
-        guard granted else {
-            isAuthorized = false
-            permissionDeniedMessage = "请在系统「设置 > 隐私与安全性 > 相机」中允许微影访问相机。"
-            return
-        }
-
-        isAuthorized = true
-        permissionDeniedMessage = nil
-        previewState.setActive(true)
-        syncMetalRenderConfig()
-        engine.setTelemetryEnabled(shootingMode == .pro)
-        engine.startFastPreview(position: isFrontCamera ? .front : .back)
 
         // Fallback trigger for Phase-2 deferred setup if first-frame callback hasn't fired within 350ms
-        deferredSetupTask?.cancel()
-        deferredSetupTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(350))
-            guard let self, !Task.isCancelled, self.isViewActive else { return }
-            self.runDeferredSecondarySetupIfNeeded()
+        if !didRunDeferredSetupForSession {
+            deferredSetupTask?.cancel()
+            deferredSetupTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(350))
+                guard let self, !Task.isCancelled, self.isViewActive else { return }
+                self.runDeferredSecondarySetupIfNeeded()
+            }
         }
     }
 
@@ -1241,11 +1445,12 @@ public final class VeyoCameraController {
     }
 
     public func stop() {
+        isSessionStartInFlight = false
         isViewActive = false
         hasLivePreviewFrame = false
         deferredSetupTask?.cancel()
         deferredSetupTask = nil
-        previewState.setActive(false)
+        previewState.setActive(false, presetRenderingEnabled: false)
         engine.stop()
         motionManager.stopDeviceMotionUpdates()
         focusHideTask?.cancel()
@@ -1256,13 +1461,17 @@ public final class VeyoCameraController {
         guard isViewActive else { return }
         switch phase {
         case .background:
-            previewState.setActive(false)
+            isSessionStartInFlight = false
+            previewState.setActive(false, presetRenderingEnabled: false)
             engine.stop()
             motionManager.stopDeviceMotionUpdates()
         case .active:
             guard isAuthorized else { return }
-            previewState.setActive(true)
-            engine.startFastPreview(position: isFrontCamera ? .front : .back)
+            isSessionStartInFlight = true
+            hasLivePreviewFrame = false
+            let token = startupMetrics.beginLaunch(isPrewarmed: engine.isSessionConfigured, reason: "foreground")
+            previewState.setActive(true, presetRenderingEnabled: hasActivePreset)
+            engine.startFastPreview(position: isFrontCamera ? .front : .back, launchToken: token)
             updateMotionTracking()
         default:
             break
@@ -1290,6 +1499,13 @@ public final class VeyoCameraController {
         maxShutterSeconds = caps.maxExposureSeconds
         minEV = Double(caps.minEV)
         maxEV = Double(caps.maxEV)
+
+        if let conn = previewLayer.connection {
+            if conn.isVideoRotationAngleSupported(90) && conn.videoRotationAngle != 90 {
+                conn.videoRotationAngle = 90
+            }
+            conn.automaticallyAdjustsVideoMirroring = true
+        }
 
         // Graceful format fallback when switching lens (e.g. front camera doesn't support ProRAW)
         if captureFormat == .raw && !caps.supportsProRAW {

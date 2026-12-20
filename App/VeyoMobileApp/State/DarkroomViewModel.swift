@@ -3360,10 +3360,10 @@ public final class DarkroomViewModel {
 
     public func beginWhiteBalanceEyedropper() {
         guard activeAssetType == .photo,
-              let proxy = activePhotoProxy,
-              let engine = photoEngine else {
+              let proxy = activePhotoProxy else {
             return
         }
+        let engine = photoEngine
 
         if isSamplingWhiteBalance {
             cancelWhiteBalanceEyedropper(restoreSnapshot: true)
@@ -3413,10 +3413,10 @@ public final class DarkroomViewModel {
     public func sampleWhiteBalance(at normalizedPoint: CGPoint, triggerHaptic: Bool = true) {
         guard isSamplingWhiteBalance,
               activeAssetType == .photo,
-              let proxy = activePhotoProxy,
-              let engine = photoEngine else {
+              let proxy = activePhotoProxy else {
             return
         }
+        let engine = photoEngine
 
         let clipID = selectedClipID
         let currentGrade = photoGrade
@@ -3522,7 +3522,8 @@ public final class DarkroomViewModel {
             return
         }
 
-        guard let proxy = activePhotoProxy, let engine = photoEngine else { return }
+        guard let proxy = activePhotoProxy else { return }
+        let engine = photoEngine
         let clipID = selectedClipID
         let currentGrade = photoGrade
         let queue = photoRenderQueue
@@ -3696,7 +3697,7 @@ public final class DarkroomViewModel {
                 }
             }
 
-            guard let baseCI = engine.makePresetPreviewBase(from: proxy, maxLongEdge: 220) else { return }
+            let baseCI = engine.makePresetPreviewBase(from: proxy, maxLongEdge: 220)
             for rec in session.recommendations {
                 if Task.isCancelled { return }
                 var previewGrade = baselineGrade

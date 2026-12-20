@@ -104,6 +104,7 @@ struct WorkspaceTimelineView: View {
     private let rulerHeight: CGFloat = 24
 
     var body: some View {
+        let isEditingTransition = viewModel.activeTransitionEditClipID != nil
         VStack(spacing: 0) {
             monitorSection
                 .frame(maxWidth: .infinity)
@@ -113,25 +114,34 @@ struct WorkspaceTimelineView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
 
-            timelineCanvas
-                .frame(height: 118)
-
-            if let tool = activeInlineTool, let clip = viewModel.selectedWorkspaceClip {
-                inlineToolBar(tool: tool, clip: clip)
+            if isEditingTransition {
+                WorkspaceTransitionDockView(viewModel: viewModel)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
+            } else {
+                timelineCanvas
+                    .frame(height: 118)
 
-            bottomActionToolbar
-                .padding(.top, 8)
-                .padding(.bottom, 10)
-                .background(VeyoTheme.surface.opacity(0.95))
+                if let tool = activeInlineTool, let clip = viewModel.selectedWorkspaceClip {
+                    inlineToolBar(tool: tool, clip: clip)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                bottomActionToolbar
+                    .padding(.top, 8)
+                    .padding(.bottom, 10)
+                    .background(VeyoTheme.surface.opacity(0.95))
+            }
         }
+        .animation(.developPanelSpring, value: isEditingTransition)
         .background(VeyoTheme.canvas)
         .onAppear {
             viewModel.prepareWorkspaceOnEnter()
         }
         .onDisappear {
             viewModel.pauseWorkspacePlayback()
+            if viewModel.activeTransitionEditClipID != nil {
+                viewModel.cancelWorkspaceTransitionEdit()
+            }
         }
     }
 
@@ -230,27 +240,30 @@ struct WorkspaceTimelineView: View {
     // MARK: - Middle Transport Bar
 
     private var transportBar: some View {
-        HStack {
+        let isEditingTransition = viewModel.activeTransitionEditClipID != nil
+        return HStack {
             HStack(spacing: 14) {
-                Button {
-                    viewModel.undoWorkspaceEdit()
-                } label: {
-                    Image(systemName: "arrow.uturn.backward")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(viewModel.canUndoWorkspace ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
-                        .frame(width: 32, height: 32)
-                }
-                .disabled(!viewModel.canUndoWorkspace)
+                if !isEditingTransition {
+                    Button {
+                        viewModel.undoWorkspaceEdit()
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(viewModel.canUndoWorkspace ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                            .frame(width: 32, height: 32)
+                    }
+                    .disabled(!viewModel.canUndoWorkspace)
 
-                Button {
-                    viewModel.redoWorkspaceEdit()
-                } label: {
-                    Image(systemName: "arrow.uturn.forward")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(viewModel.canRedoWorkspace ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
-                        .frame(width: 32, height: 32)
+                    Button {
+                        viewModel.redoWorkspaceEdit()
+                    } label: {
+                        Image(systemName: "arrow.uturn.forward")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(viewModel.canRedoWorkspace ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                            .frame(width: 32, height: 32)
+                    }
+                    .disabled(!viewModel.canRedoWorkspace)
                 }
-                .disabled(!viewModel.canRedoWorkspace)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -548,25 +561,26 @@ struct WorkspaceTimelineView: View {
     }
 
     private func transitionBadge(for clip: WorkspaceTimelineClip) -> some View {
-        Menu {
-            ForEach(WorkspaceTransitionStyle.allCases) { style in
-                Button {
-                    viewModel.updateWorkspaceClipTransition(id: clip.id, style: style)
-                } label: {
-                    Label(style.displayName, systemImage: style.systemImage)
-                }
+        let activeConfig = clip.resolvedTransition
+        let hasTransition = activeConfig != nil
+        return Button {
+            activeInlineTool = nil
+            withAnimation(.developPanelSpring) {
+                viewModel.openWorkspaceTransitionEditor(for: clip.id)
             }
         } label: {
             ZStack {
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(Color.white)
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(hasTransition ? VeyoTheme.accent : Color.white)
                     .frame(width: 22, height: 22)
                     .shadow(color: .black.opacity(0.45), radius: 2)
-                Image(systemName: clip.transitionToNext == .none ? "circle.fill" : clip.transitionToNext.systemImage)
-                    .font(.system(size: clip.transitionToNext == .none ? 6 : 11, weight: .bold))
-                    .foregroundStyle(clip.transitionToNext == .none ? Color.black : VeyoTheme.accent)
+                Image(systemName: hasTransition ? WorkspaceTransitionCatalog.symbolName(for: activeConfig?.effectID ?? "") : "plus")
+                    .font(.system(size: hasTransition ? 11 : 12, weight: .bold))
+                    .foregroundStyle(hasTransition ? VeyoTheme.onAccent : Color.black)
             }
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel(hasTransition ? "编辑转场：\(activeConfig?.name ?? "")" : "添加转场")
     }
 
     // MARK: - Inline Speed / Volume Control
@@ -759,6 +773,218 @@ struct WorkspaceTimelineView: View {
         let m = clamped / 60
         let s = clamped % 60
         return String(format: "%02d:%02d", m, s)
+    }
+}
+
+// MARK: - Dedicated Inline Transition Picker Dock (CapCut-Style + Cloud-Extensible Scaffold)
+
+private struct WorkspaceTransitionDockView: View {
+    @Bindable var viewModel: DarkroomViewModel
+    @State private var selectedCategory: WorkspaceTransitionCategory = .basic
+
+    private var activeTransition: WorkspaceTransitionConfig? {
+        viewModel.activeTransitionEditClip?.resolvedTransition
+    }
+
+    private var currentCategoryEntries: [WorkspaceTransitionCatalogEntry] {
+        WorkspaceTransitionCatalog.entries(in: selectedCategory, cloudEntries: viewModel.cloudTransitionEntries)
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            // Optional Duration Slider Row (shown smoothly when a transition is active)
+            if let transition = activeTransition {
+                HStack(spacing: 10) {
+                    Text("转场时长")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(VeyoTheme.textSecondary)
+
+                    Slider(
+                        value: Binding(
+                            get: { transition.durationSeconds },
+                            set: { viewModel.updateActiveWorkspaceTransitionDuration($0) }
+                        ),
+                        in: WorkspaceTransitionConfig.minDurationSeconds...WorkspaceTransitionConfig.maxDurationSeconds,
+                        step: 0.05
+                    )
+                    .tint(VeyoTheme.accent)
+
+                    Text(String(format: "%.1fs", transition.durationSeconds))
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(VeyoTheme.accent)
+                        .frame(width: 38, alignment: .trailing)
+                }
+                .padding(.horizontal, 16)
+                .transition(.opacity)
+            }
+
+            // Category Tab Bar: [⊘ Clear] | 基础转场 | 运镜转场 | 遮罩转场 | 特效转场 | 云端
+            HStack(spacing: 14) {
+                Button {
+                    viewModel.previewWorkspaceTransition(nil)
+                } label: {
+                    Image(systemName: "nosign")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(activeTransition == nil ? VeyoTheme.accent : VeyoTheme.textSecondary)
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("无转场")
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 18) {
+                        ForEach(WorkspaceTransitionCategory.allCases) { category in
+                            let isSelected = selectedCategory == category
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    selectedCategory = category
+                                }
+                            } label: {
+                                VStack(spacing: 4) {
+                                    Text(category.displayName)
+                                        .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
+                                        .foregroundStyle(isSelected ? VeyoTheme.accent : VeyoTheme.textPrimary.opacity(0.85))
+
+                                    Circle()
+                                        .fill(isSelected ? VeyoTheme.accent : Color.clear)
+                                        .frame(width: 4, height: 4)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.trailing, 12)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+
+            // Effect Cards Strip (or Lightweight Cloud Catalog Placeholder)
+            if selectedCategory == .cloud && currentCategoryEntries.isEmpty {
+                HStack(spacing: 12) {
+                    Image(systemName: "icloud.and.arrow.down")
+                        .font(.system(size: 22, weight: .medium))
+                        .foregroundStyle(VeyoTheme.accent)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("云端转场库（即将接入）")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                        Text("按需拉取云端特效包，保持 App 轻量化并支持持续扩展")
+                            .font(.system(size: 11))
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 14)
+                .frame(height: 86)
+                .background(VeyoTheme.controlSurface.opacity(0.85), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(VeyoTheme.border, lineWidth: 1)
+                )
+                .padding(.horizontal, 16)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(currentCategoryEntries) { entry in
+                            let isSelected = activeTransition?.effectID == entry.id
+                            Button {
+                                viewModel.previewWorkspaceTransition(entry)
+                            } label: {
+                                VStack(spacing: 6) {
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(isSelected ? VeyoTheme.accent.opacity(0.18) : VeyoTheme.controlSurface)
+                                            .frame(width: 58, height: 58)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .stroke(isSelected ? VeyoTheme.accent : VeyoTheme.border.opacity(0.8), lineWidth: isSelected ? 1.8 : 1)
+                                            )
+
+                                        Image(systemName: entry.symbolName)
+                                            .font(.system(size: 22, weight: .medium))
+                                            .foregroundStyle(isSelected ? VeyoTheme.accent : VeyoTheme.textPrimary)
+                                    }
+
+                                    Text(entry.name)
+                                        .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                                        .foregroundStyle(isSelected ? VeyoTheme.textPrimary : VeyoTheme.textSecondary)
+                                        .lineLimit(1)
+                                        .frame(width: 62)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+                .frame(height: 86)
+            }
+
+            // Bottom Action Bar: [×] | [应用到全局] | [✓]
+            HStack {
+                Button {
+                    withAnimation(.developPanelSpring) {
+                        viewModel.cancelWorkspaceTransitionEdit()
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                        .frame(width: 44, height: 34)
+                        .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("取消")
+
+                Spacer()
+
+                Button {
+                    viewModel.applyActiveWorkspaceTransitionToAll()
+                } label: {
+                    Text("应用到全局")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 8)
+                        .background(VeyoTheme.controlSurface, in: Capsule())
+                        .overlay(Capsule().stroke(VeyoTheme.border, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(viewModel.workspaceTimeline.clips.count < 2)
+
+                Spacer()
+
+                Button {
+                    withAnimation(.developPanelSpring) {
+                        viewModel.commitWorkspaceTransitionEdit()
+                    }
+                } label: {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(VeyoTheme.onAccent)
+                        .frame(width: 44, height: 34)
+                        .background(VeyoTheme.accent, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("确认")
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+            .padding(.bottom, 10)
+            .background(VeyoTheme.surface.opacity(0.95))
+        }
+        .padding(.top, 8)
+        .background(VeyoTheme.canvas)
+        .onAppear {
+            if let activeID = activeTransition?.effectID,
+               let entry = WorkspaceTransitionCatalog.entry(for: activeID, cloudEntries: viewModel.cloudTransitionEntries) {
+                selectedCategory = entry.category
+            }
+        }
     }
 }
 

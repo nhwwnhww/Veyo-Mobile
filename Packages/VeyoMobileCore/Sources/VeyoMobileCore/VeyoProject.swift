@@ -166,6 +166,8 @@ public struct WorkspaceTimelineClip: Identifiable, Codable, Equatable, Sendable 
     public var volume: Double
     public var transitionToNext: WorkspaceTransitionStyle
     public var transitionDurationSeconds: Double
+    /// Rich, macOS-parity outgoing transition configuration (supports built-in & future cloud effects).
+    public var outgoingTransition: WorkspaceTransitionConfig?
 
     public init(
         id: UUID = UUID(),
@@ -175,7 +177,8 @@ public struct WorkspaceTimelineClip: Identifiable, Codable, Equatable, Sendable 
         speed: Double = 1.0,
         volume: Double = 1.0,
         transitionToNext: WorkspaceTransitionStyle = .none,
-        transitionDurationSeconds: Double = 0.4
+        transitionDurationSeconds: Double = 0.4,
+        outgoingTransition: WorkspaceTransitionConfig? = nil
     ) {
         self.id = id
         self.mediaItemID = mediaItemID
@@ -184,7 +187,71 @@ public struct WorkspaceTimelineClip: Identifiable, Codable, Equatable, Sendable 
         self.speed = min(max(speed, 0.25), 4.0)
         self.volume = min(max(volume, 0.0), 1.0)
         self.transitionToNext = transitionToNext
-        self.transitionDurationSeconds = min(max(transitionDurationSeconds, 0.1), 1.5)
+        self.transitionDurationSeconds = min(max(transitionDurationSeconds, 0.1), 2.0)
+        self.outgoingTransition = outgoingTransition
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case mediaItemID
+        case sourceStartSeconds
+        case sourceEndSeconds
+        case speed
+        case volume
+        case transitionToNext
+        case transitionDurationSeconds
+        case outgoingTransition
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.mediaItemID = try container.decode(UUID.self, forKey: .mediaItemID)
+        let start = max(0, try container.decodeIfPresent(Double.self, forKey: .sourceStartSeconds) ?? 0)
+        let end = try container.decodeIfPresent(Double.self, forKey: .sourceEndSeconds) ?? (start + 3.0)
+        self.sourceStartSeconds = start
+        self.sourceEndSeconds = max(start + 0.1, end)
+        let rawSpeed = try container.decodeIfPresent(Double.self, forKey: .speed) ?? 1.0
+        self.speed = min(max(rawSpeed, 0.25), 4.0)
+        let rawVolume = try container.decodeIfPresent(Double.self, forKey: .volume) ?? 1.0
+        self.volume = min(max(rawVolume, 0.0), 1.0)
+        self.transitionToNext = try container.decodeIfPresent(WorkspaceTransitionStyle.self, forKey: .transitionToNext) ?? .none
+        let rawDur = try container.decodeIfPresent(Double.self, forKey: .transitionDurationSeconds) ?? 0.4
+        self.transitionDurationSeconds = min(max(rawDur, 0.1), 2.0)
+        self.outgoingTransition = try container.decodeIfPresent(WorkspaceTransitionConfig.self, forKey: .outgoingTransition)
+    }
+
+    /// Unified active transition config, seamlessly bridging legacy `transitionToNext` values.
+    public var resolvedTransition: WorkspaceTransitionConfig? {
+        if let outgoingTransition {
+            return outgoingTransition
+        }
+        switch transitionToNext {
+        case .none:
+            return nil
+        case .crossDissolve:
+            return WorkspaceTransitionConfig(
+                effectID: "cross_dissolve",
+                name: "叠化",
+                durationSeconds: transitionDurationSeconds
+            )
+        case .dipToBlack:
+            return WorkspaceTransitionConfig(
+                effectID: "dip_to_black",
+                name: "黑场",
+                durationSeconds: transitionDurationSeconds
+            )
+        }
+    }
+
+    public mutating func setTransition(_ config: WorkspaceTransitionConfig?) {
+        self.outgoingTransition = config
+        if let config {
+            self.transitionToNext = config.legacyStyle
+            self.transitionDurationSeconds = config.durationSeconds
+        } else {
+            self.transitionToNext = .none
+        }
     }
 
     public var sourceDurationSeconds: Double {

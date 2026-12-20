@@ -246,6 +246,8 @@ public final class DarkroomViewModel {
     public var workspaceActivePhotoImage: UIImage? = nil
     public var workspaceUndoStack: [WorkspaceTimelineSequence] = []
     public var workspaceRedoStack: [WorkspaceTimelineSequence] = []
+    public var activeTransitionEditClipID: UUID? = nil
+    public var cloudTransitionEntries: [WorkspaceTransitionCatalogEntry] = []
     public var isShowingWorkspaceAddSheet: Bool = false
     public var isReplacingWorkspaceClip: Bool = false
     public var isShowingWorkspaceExportSheet: Bool = false
@@ -303,6 +305,7 @@ public final class DarkroomViewModel {
     private var videoSmartGradeBaselineGrade: MobileGradeConfiguration?
     private var videoSmartGradeClipID: UUID?
     private var videoSmartGradeDidCommit: Bool = false
+    private var transitionEditSnapshotTimeline: WorkspaceTimelineSequence? = nil
     private var trimFilmstripTask: Task<Void, Never>?
     private var presetThumbnailSignature: String?
     private var photoRenderGeneration: Int = 0
@@ -6080,7 +6083,7 @@ public final class DarkroomViewModel {
 
         var left = clip
         left.sourceEndSeconds = splitSource
-        left.transitionToNext = .none
+        left.setTransition(nil)
 
         let right = WorkspaceTimelineClip(
             mediaItemID: clip.mediaItemID,
@@ -6089,7 +6092,8 @@ public final class DarkroomViewModel {
             speed: clip.speed,
             volume: clip.volume,
             transitionToNext: clip.transitionToNext,
-            transitionDurationSeconds: clip.transitionDurationSeconds
+            transitionDurationSeconds: clip.transitionDurationSeconds,
+            outgoingTransition: clip.outgoingTransition
         )
         workspaceTimeline.clips[hit.index] = left
         workspaceTimeline.clips.insert(right, at: hit.index + 1)
@@ -6206,11 +6210,98 @@ public final class DarkroomViewModel {
         schedulePersistActiveProject()
     }
 
+    public var activeTransitionEditClip: WorkspaceTimelineClip? {
+        guard let id = activeTransitionEditClipID else { return nil }
+        return workspaceTimeline.clips.first(where: { $0.id == id })
+    }
+
     public func updateWorkspaceClipTransition(id: UUID, style: WorkspaceTransitionStyle) {
         guard let index = workspaceTimeline.clips.firstIndex(where: { $0.id == id }) else { return }
         pushWorkspaceUndoSnapshot()
-        workspaceTimeline.clips[index].transitionToNext = style
+        switch style {
+        case .none:
+            workspaceTimeline.clips[index].setTransition(nil)
+        case .crossDissolve:
+            let entry = WorkspaceTransitionCatalog.entry(for: "cross_dissolve")
+            workspaceTimeline.clips[index].setTransition(entry?.makeTransitionConfig() ?? WorkspaceTransitionConfig(effectID: "cross_dissolve", name: "叠化"))
+        case .dipToBlack:
+            let entry = WorkspaceTransitionCatalog.entry(for: "dip_to_black")
+            workspaceTimeline.clips[index].setTransition(entry?.makeTransitionConfig() ?? WorkspaceTransitionConfig(effectID: "dip_to_black", name: "黑场", durationSeconds: 0.60))
+        }
         schedulePersistActiveProject()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    public func openWorkspaceTransitionEditor(for clipID: UUID) {
+        guard let index = workspaceTimeline.clips.firstIndex(where: { $0.id == clipID }),
+              index < workspaceTimeline.clips.count - 1 else { return }
+        pauseWorkspacePlayback()
+        transitionEditSnapshotTimeline = workspaceTimeline
+        activeTransitionEditClipID = clipID
+        if let boundary = workspaceTimeline.endTime(for: clipID) {
+            seekWorkspace(to: max(0, boundary - 0.05), accurate: true)
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    public func previewWorkspaceTransition(_ entry: WorkspaceTransitionCatalogEntry?) {
+        guard let clipID = activeTransitionEditClipID,
+              let index = workspaceTimeline.clips.firstIndex(where: { $0.id == clipID }) else { return }
+        if let entry {
+            let existingDuration = workspaceTimeline.clips[index].resolvedTransition?.durationSeconds
+            var config = entry.makeTransitionConfig()
+            if let existingDuration {
+                config.durationSeconds = existingDuration
+            }
+            workspaceTimeline.clips[index].setTransition(config)
+        } else {
+            workspaceTimeline.clips[index].setTransition(nil)
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    public func updateActiveWorkspaceTransitionDuration(_ duration: Double) {
+        guard let clipID = activeTransitionEditClipID,
+              let index = workspaceTimeline.clips.firstIndex(where: { $0.id == clipID }),
+              var current = workspaceTimeline.clips[index].resolvedTransition else { return }
+        let clamped = min(max(WorkspaceTransitionConfig.minDurationSeconds, duration), WorkspaceTransitionConfig.maxDurationSeconds)
+        current.durationSeconds = clamped
+        workspaceTimeline.clips[index].setTransition(current)
+    }
+
+    public func applyActiveWorkspaceTransitionToAll() {
+        guard let clipID = activeTransitionEditClipID,
+              let sourceClip = workspaceTimeline.clips.first(where: { $0.id == clipID }) else { return }
+        let targetConfig = sourceClip.resolvedTransition
+        let cutCount = max(0, workspaceTimeline.clips.count - 1)
+        guard cutCount > 0 else { return }
+        for idx in 0..<cutCount {
+            workspaceTimeline.clips[idx].setTransition(targetConfig)
+        }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        showToast(targetConfig == nil ? "已清除全部切点转场" : "已将「\(targetConfig?.name ?? "转场")」应用到全部 \(cutCount) 处切点")
+    }
+
+    public func commitWorkspaceTransitionEdit() {
+        if let snapshot = transitionEditSnapshotTimeline, snapshot != workspaceTimeline {
+            workspaceUndoStack.append(snapshot)
+            if workspaceUndoStack.count > 30 {
+                workspaceUndoStack.removeFirst(workspaceUndoStack.count - 30)
+            }
+            workspaceRedoStack.removeAll()
+            schedulePersistActiveProject()
+        }
+        transitionEditSnapshotTimeline = nil
+        activeTransitionEditClipID = nil
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    public func cancelWorkspaceTransitionEdit() {
+        if let snapshot = transitionEditSnapshotTimeline {
+            workspaceTimeline = snapshot
+        }
+        transitionEditSnapshotTimeline = nil
+        activeTransitionEditClipID = nil
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 

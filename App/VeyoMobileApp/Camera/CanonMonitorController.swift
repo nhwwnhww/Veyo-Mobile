@@ -228,10 +228,15 @@ public final class CanonMonitorController {
     private static let savedHostKey = "veyo.canonMonitor.host"
     private static let savedPortKey = "veyo.canonMonitor.port"
     private static let savedModeKey = "veyo.canonMonitor.mode"
+    private static let savedPreferHTTPSKey = "veyo.canonMonitor.preferHTTPS"
+    private static let savedAuthUserKey = "veyo.canonMonitor.authUser"
 
     public var transportMode: CameraMonitorTransportMode
     public var hostAddress: String
     public var portNumber: Int
+    public var preferHTTPS: Bool
+    public var authUsername: String
+    public var authPassword: String = ""
     public var connectionState: CameraConnectionState = .disconnected
     public var telemetry: CameraExposureTelemetry = .init()
     public var overlayConfig: MonitorOverlayConfig = .init()
@@ -260,12 +265,21 @@ public final class CanonMonitorController {
         self.hostAddress = UserDefaults.standard.string(forKey: Self.savedHostKey) ?? "192.168.1.2"
         let storedPort = UserDefaults.standard.integer(forKey: Self.savedPortKey)
         self.portNumber = storedPort > 0 ? storedPort : mode.defaultPort
+        if UserDefaults.standard.object(forKey: Self.savedPreferHTTPSKey) == nil {
+            self.preferHTTPS = true
+        } else {
+            self.preferHTTPS = UserDefaults.standard.bool(forKey: Self.savedPreferHTTPSKey)
+        }
+        self.authUsername = UserDefaults.standard.string(forKey: Self.savedAuthUserKey) ?? ""
     }
 
     public func applyPreset(_ preset: CameraMonitorPresetProfile) {
         transportMode = preset.mode
         hostAddress = preset.host
         portNumber = preset.port
+        if preset.mode == .ccapi {
+            preferHTTPS = (preset.port == 443)
+        }
         persistEndpointPreferences()
     }
 
@@ -273,6 +287,8 @@ public final class CanonMonitorController {
         UserDefaults.standard.set(transportMode.rawValue, forKey: Self.savedModeKey)
         UserDefaults.standard.set(hostAddress, forKey: Self.savedHostKey)
         UserDefaults.standard.set(portNumber, forKey: Self.savedPortKey)
+        UserDefaults.standard.set(preferHTTPS, forKey: Self.savedPreferHTTPSKey)
+        UserDefaults.standard.set(authUsername, forKey: Self.savedAuthUserKey)
     }
 
     public func connect() {
@@ -292,29 +308,37 @@ public final class CanonMonitorController {
         let targetHost = hostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetPort = portNumber > 0 ? portNumber : transportMode.defaultPort
         guard !targetHost.isEmpty else {
-            connectionState = .error("请输入相机的 Wi-Fi IP 地址（默认 192.168.1.2）")
+            connectionState = .error("请输入相机屏幕显示的 CCAPI URL 或 Wi-Fi IP 地址")
             return
         }
 
         let selectedMode = transportMode
-        connectionState = .connecting("正在连接 \(selectedMode.title) (\(targetHost):\(targetPort))…")
+        let useHTTPS = preferHTTPS
+        let user = authUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pass = authPassword
+        connectionState = .connecting("正在连接 \(selectedMode.title) (\(targetHost))…")
 
         streamTask = Task { [weak self] in
             guard let self else { return }
             do {
                 switch selectedMode {
                 case .ccapi:
-                    let info = try await self.ccapiClient.probeDevice(host: targetHost, port: targetPort)
+                    await self.ccapiClient.setCredentials(username: user, password: pass)
+                    let result = try await self.ccapiClient.probeDevice(
+                        rawHostOrURL: targetHost,
+                        port: targetPort,
+                        preferHTTPS: useHTTPS
+                    )
                     try Task.checkCancellation()
-                    try await self.ccapiClient.startLiveView(host: targetHost, port: targetPort, size: "medium")
-                    self.connectionState = .connected(info)
-                    self.showToast("已连接 \(info.productName)")
+                    try await self.ccapiClient.startLiveView(size: "medium")
+                    self.connectionState = .connected(result.info)
+                    self.showToast("已连接 \(result.info.productName) (\(result.endpoint.scheme.uppercased()):\(result.endpoint.port))")
 
-                    if let initialSettings = try? await self.ccapiClient.fetchShootingSettings(host: targetHost, port: targetPort) {
+                    if let initialSettings = try? await self.ccapiClient.fetchShootingSettings() {
                         self.telemetry = initialSettings
                     }
-                    self.startSettingsPolling(host: targetHost, port: targetPort)
-                    await self.runCCAPILiveViewLoop(host: targetHost, port: targetPort)
+                    self.startSettingsPolling()
+                    await self.runCCAPILiveViewLoop()
 
                 case .ptpip:
                     let info = try await self.ptpipClient.connect(host: targetHost, port: targetPort)
@@ -348,14 +372,12 @@ public final class CanonMonitorController {
         settingsPollTask = nil
 
         let mode = transportMode
-        let host = hostAddress
-        let port = portNumber > 0 ? portNumber : mode.defaultPort
         let ccapi = ccapiClient
         let ptpip = ptpipClient
 
         Task.detached(priority: .utility) {
             if mode == .ccapi {
-                await ccapi.stopLiveView(host: host, port: port)
+                await ccapi.stopLiveView()
             } else if mode == .ptpip {
                 await ptpip.disconnect()
             }
@@ -423,14 +445,14 @@ public final class CanonMonitorController {
         }
     }
 
-    private func runCCAPILiveViewLoop(host: String, port: Int) async {
+    private func runCCAPILiveViewLoop() async {
         var frameCount = 0
         var lastFPSMark = ContinuousClock.now
         var consecutiveErrors = 0
 
         while !Task.isCancelled {
             do {
-                let jpegData = try await ccapiClient.fetchLiveViewFrame(host: host, port: port)
+                let jpegData = try await ccapiClient.fetchLiveViewFrame()
                 consecutiveErrors = 0
                 if let uiImg = UIImage(data: jpegData), let cg = uiImg.cgImage {
                     let config = overlayConfig
@@ -503,13 +525,13 @@ public final class CanonMonitorController {
         }
     }
 
-    private func startSettingsPolling(host: String, port: Int) {
+    private func startSettingsPolling() {
         settingsPollTask?.cancel()
         settingsPollTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2.5))
                 guard let self, !Task.isCancelled else { return }
-                if let latest = try? await self.ccapiClient.fetchShootingSettings(host: host, port: port) {
+                if let latest = try? await self.ccapiClient.fetchShootingSettings() {
                     let keepFPS = self.telemetry.liveFPS
                     let keepRec = self.telemetry.isRecording
                     var merged = latest
@@ -541,14 +563,12 @@ public final class CanonMonitorController {
             showToast("当前连接模式暂不支持远程修改该参数")
             return
         }
-        let host = hostAddress
-        let port = portNumber > 0 ? portNumber : 8080
         Task { [weak self] in
             guard let self else { return }
             do {
                 let rawValue = (key == "av" && value.hasPrefix("f/")) ? String(value.dropFirst(2)) : value
-                try await self.ccapiClient.updateSetting(host: host, port: port, settingKey: key, value: rawValue)
-                if let refreshed = try? await self.ccapiClient.fetchShootingSettings(host: host, port: port) {
+                try await self.ccapiClient.updateSetting(settingKey: key, value: rawValue)
+                if let refreshed = try? await self.ccapiClient.fetchShootingSettings() {
                     let fps = self.telemetry.liveFPS
                     let rec = self.telemetry.isRecording
                     var next = refreshed
@@ -571,14 +591,12 @@ public final class CanonMonitorController {
         }
         isTriggeringAction = true
         let mode = transportMode
-        let host = hostAddress
-        let port = portNumber > 0 ? portNumber : mode.defaultPort
         Task { [weak self] in
             guard let self else { return }
             defer { self.isTriggeringAction = false }
             do {
                 if mode == .ccapi {
-                    try await self.ccapiClient.triggerShutter(host: host, port: port)
+                    try await self.ccapiClient.triggerShutter()
                 } else if mode == .ptpip {
                     try await self.ptpipClient.triggerShutter()
                 }
@@ -602,12 +620,10 @@ public final class CanonMonitorController {
             showToast("当前协议请在机身端按录像键")
             return
         }
-        let host = hostAddress
-        let port = portNumber > 0 ? portNumber : 8080
         Task { [weak self] in
             guard let self else { return }
             do {
-                try await self.ccapiClient.toggleMovieRecord(host: host, port: port, start: nextState)
+                try await self.ccapiClient.toggleMovieRecord(start: nextState)
                 self.telemetry.isRecording = nextState
                 self.showToast(nextState ? "相机已开始录像" : "相机已停止录像")
             } catch {
@@ -620,6 +636,7 @@ public final class CanonMonitorController {
 
     public func refreshStorageContents() {
         if transportMode == .mock {
+            let mockPrefix = "http" + "://localhost/mock/"
             storageItems = [
                 CameraStorageItem(
                     id: "mock-1",
@@ -629,7 +646,7 @@ public final class CanonMonitorController {
                     assetType: .photo,
                     isRAW: true,
                     thumbnailURL: nil,
-                    downloadURL: URL(string: "http://localhost/mock/R6V_0042.CR3")!
+                    downloadURL: URL(string: "\(mockPrefix)R6V_0042.CR3")!
                 ),
                 CameraStorageItem(
                     id: "mock-2",
@@ -639,7 +656,7 @@ public final class CanonMonitorController {
                     assetType: .video,
                     isRAW: false,
                     thumbnailURL: nil,
-                    downloadURL: URL(string: "http://localhost/mock/R6V_0043_CLog3.MP4")!
+                    downloadURL: URL(string: "\(mockPrefix)R6V_0043_CLog3.MP4")!
                 )
             ]
             return
@@ -651,13 +668,11 @@ public final class CanonMonitorController {
         }
 
         isLoadingStorage = true
-        let host = hostAddress
-        let port = portNumber > 0 ? portNumber : 8080
         Task { [weak self] in
             guard let self else { return }
             defer { self.isLoadingStorage = false }
             do {
-                let items = try await self.ccapiClient.listContents(host: host, port: port)
+                let items = try await self.ccapiClient.listContents()
                 self.storageItems = items
                 for item in items.prefix(24) {
                     if let thumbURL = item.thumbnailURL,

@@ -778,14 +778,15 @@ private struct CanonConnectionSheet: View {
                     }
 
                     if controller.transportMode == .ccapi || controller.transportMode == .ptpip {
-                        HStack {
-                            Text("相机 IP")
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(controller.transportMode == .ccapi ? "相机 URL 或 IP 地址" : "相机 IP 地址")
+                                .font(.caption)
                                 .foregroundStyle(VeyoTheme.textSecondary)
-                            Spacer()
-                            TextField("192.168.1.2", text: $controller.hostAddress)
-                                .multilineTextAlignment(.trailing)
-                                .keyboardType(.decimalPad)
-                                .font(.body.monospaced())
+                            TextField("192.168.1.2 或粘贴屏幕完整地址", text: $controller.hostAddress)
+                                .keyboardType(.URL)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.footnote.monospaced())
                         }
 
                         HStack {
@@ -802,6 +803,39 @@ private struct CanonConnectionSheet: View {
                                     }
                                 }
                         }
+
+                        if controller.transportMode == .ccapi {
+                            Toggle("优先 HTTPS 安全连接 (443)", isOn: $controller.preferHTTPS)
+                                .onChange(of: controller.preferHTTPS) { _, isOn in
+                                    if isOn && controller.portNumber == 8080 {
+                                        controller.portNumber = 443
+                                        portText = "443"
+                                    } else if !isOn && controller.portNumber == 443 {
+                                        controller.portNumber = 8080
+                                        portText = "8080"
+                                    }
+                                }
+
+                            HStack {
+                                Text("用户名（可选）")
+                                    .foregroundStyle(VeyoTheme.textSecondary)
+                                Spacer()
+                                TextField("未开启认证可留空", text: $controller.authUsername)
+                                    .multilineTextAlignment(.trailing)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .font(.footnote.monospaced())
+                            }
+
+                            HStack {
+                                Text("密码（可选）")
+                                    .foregroundStyle(VeyoTheme.textSecondary)
+                                Spacer()
+                                SecureField("未开启认证可留空", text: $controller.authPassword)
+                                    .multilineTextAlignment(.trailing)
+                                    .font(.footnote.monospaced())
+                            }
+                        }
                     }
 
                     Text(controller.transportMode.subtitle)
@@ -809,11 +843,11 @@ private struct CanonConnectionSheet: View {
                         .foregroundStyle(VeyoTheme.textMuted)
                 }
 
-                Section("佳能机身配对步骤") {
+                Section("佳能 CCAPI 快速连接指南") {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("1. 打开相机「通信设置 → Wi-Fi/蓝牙连接」，开启相机 Wi-Fi 热点（或连入 iPhone 个人热点）。")
-                        Text("2. R6 Mark II (固件 1.7.0+) 激活 CCAPI 后，在机身查看 IP 与端口（通常为 192.168.1.2:8080）。")
-                        Text("3. R6 V 若未开启 CCAPI，可选择「Canon PTP/IP」协议（默认端口 15740）进行无线直连。")
+                        Text("1. 最稳方式：打开 iPhone 个人热点（开启「最大兼容性」），在相机「Wi-Fi/蓝牙连接 → 添加设备 → CCAPI」中连接该热点，机身上会显示简短的 IPv4 地址（如 172.20.10.x）。")
+                        Text("2. 直接粘贴：如果机身屏幕显示 [fe80::...]:443/ccapi，可直接完整粘贴到上方输入框，App 已自动信任佳能自签名 HTTPS 证书并自动探测 iOS 网卡接口。")
+                        Text("3. 注意：机身开启「摄像头接入点」或连入同一路由器后，保持屏幕停留在等待连接界面再点「立即连接」。")
                     }
                     .font(.caption)
                     .foregroundStyle(VeyoTheme.textSecondary)

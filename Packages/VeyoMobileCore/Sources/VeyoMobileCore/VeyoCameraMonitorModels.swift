@@ -40,7 +40,7 @@ public enum CameraMonitorTransportMode: String, Codable, CaseIterable, Identifia
 
     public var defaultPort: Int {
         switch self {
-        case .ccapi: 8080
+        case .ccapi: 443
         case .ptpip: 15740
         case .mock: 0
         case .uvcExternal: 0
@@ -250,28 +250,28 @@ public struct CameraMonitorPresetProfile: Identifiable, Hashable, Sendable {
 
     public static let defaults: [CameraMonitorPresetProfile] = [
         CameraMonitorPresetProfile(
-            id: "canon-r6ii-ccapi",
-            name: "EOS R6 Mark II · CCAPI",
-            subtitle: "相机 Wi-Fi 热点默认地址 (需固件 1.7.0+ 激活 CCAPI)",
+            id: "canon-r6v-ccapi",
+            name: "EOS R6 V · CCAPI (HTTPS)",
+            subtitle: "新版 CCAPI 默认端口 443 · 支持直接粘贴机身屏幕 URL 或 IPv4",
             mode: .ccapi,
             host: "192.168.1.2",
-            port: 8080
+            port: 443
+        ),
+        CameraMonitorPresetProfile(
+            id: "canon-r6ii-ccapi",
+            name: "EOS R6 Mark II · CCAPI (HTTPS)",
+            subtitle: "固件 1.7.0+ CCAPI 默认 443（自动兼容旧版 8080）",
+            mode: .ccapi,
+            host: "192.168.1.2",
+            port: 443
         ),
         CameraMonitorPresetProfile(
             id: "canon-r6v-ptpip",
             name: "EOS R6 V · PTP/IP",
-            subtitle: "相机 Wi-Fi 遥控默认地址 (无需激活 CCAPI)",
+            subtitle: "相机 Wi-Fi 遥控默认地址（无需激活 CCAPI）",
             mode: .ptpip,
             host: "192.168.1.2",
             port: 15740
-        ),
-        CameraMonitorPresetProfile(
-            id: "canon-r6v-ccapi",
-            name: "EOS R6 V · CCAPI",
-            subtitle: "若机身已开启 CCAPI 时使用",
-            mode: .ccapi,
-            host: "192.168.1.2",
-            port: 8080
         ),
         CameraMonitorPresetProfile(
             id: "mock-clog3",

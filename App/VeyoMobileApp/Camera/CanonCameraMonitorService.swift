@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import Network
 import UIKit
@@ -15,7 +16,7 @@ public enum CanonMonitorServiceError: LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidEndpoint:
-            "无效的相机 IP 或端口地址。"
+            "无效的相机 URL、IP 或端口地址。"
         case .httpError(let code, let detail):
             "相机返回错误 (\(code))：\(detail)"
         case .decodingFailed(let detail):
@@ -30,90 +31,348 @@ public enum CanonMonitorServiceError: LocalizedError, Sendable {
     }
 }
 
-// MARK: - Canon CCAPI (HTTP REST over Wi-Fi)
+// MARK: - Self-Signed HTTPS & Optional Digest Auth Delegate for Canon CCAPI
 
-/// Official Canon Camera Control API (CCAPI) HTTP/JSON client.
-/// Works with EOS R6 Mark II (Firmware 1.7.0+ with CCAPI activated) and any CCAPI-enabled EOS R body.
-public actor CanonCCAPIClient {
-    private let session: URLSession
-    private var apiVersionPrefix: String = "ver100"
-    private var contentsVersionPrefix: String = "ver110"
+private final class CanonCCAPISessionDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var username: String = ""
+    private var password: String = ""
 
-    public init() {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 6.0
-        config.timeoutIntervalForResource = 30.0
-        config.waitsForConnectivity = false
-        self.session = URLSession(configuration: config)
+    func setCredentials(username: String, password: String) {
+        lock.lock()
+        self.username = username
+        self.password = password
+        lock.unlock()
     }
 
-    private func makeURL(host: String, port: Int, path: String, queryItems: [URLQueryItem]? = nil) throws -> URL {
-        var components = URLComponents()
-        components.scheme = "http"
-        components.host = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        components.port = port
-        components.path = path.hasPrefix("/") ? path : "/\(path)"
-        components.queryItems = queryItems
-        guard let url = components.url else {
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        handleChallenge(challenge, completionHandler: completionHandler)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        handleChallenge(challenge, completionHandler: completionHandler)
+    }
+
+    private func handleChallenge(
+        _ challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        let method = challenge.protectionSpace.authenticationMethod
+        if method == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            // Canon CCAPI on EOS R6 V / R6 Mark II serves HTTPS on port 443 using a camera self-signed certificate.
+            completionHandler(.useCredential, URLCredential(trust: trust))
+            return
+        }
+        if method == NSURLAuthenticationMethodHTTPDigest || method == NSURLAuthenticationMethodHTTPBasic {
+            lock.lock()
+            let user = username
+            let pass = password
+            lock.unlock()
+            if !user.isEmpty || !pass.isEmpty {
+                let cred = URLCredential(user: user, password: pass, persistence: .forSession)
+                completionHandler(.useCredential, cred)
+                return
+            }
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+}
+
+// MARK: - Endpoint Parser & Active Interface Discovery
+
+public struct ResolvedCCAPIEndpoint: Equatable, Sendable {
+    public let scheme: String      // "https" or "http"
+    public let hostLiteral: String // IPv4 or bracketed IPv6 with optional %25iface scope
+    public let displayHost: String
+    public let port: Int
+
+    public func makeURL(path: String, queryItems: [URLQueryItem]? = nil) throws -> URL {
+        let normalizedPath = path.hasPrefix("/") ? path : "/\(path)"
+        let sep = "://"
+        var raw = "\(scheme)\(sep)\(hostLiteral):\(port)\(normalizedPath)"
+        if let queryItems, !queryItems.isEmpty {
+            let queryStr = queryItems.compactMap { item -> String? in
+                guard let v = item.value else { return item.name }
+                return "\(item.name)=\(v)"
+            }.joined(separator: "&")
+            if !queryStr.isEmpty {
+                raw += "?\(queryStr)"
+            }
+        }
+        guard let url = URL(string: raw) else {
             throw CanonMonitorServiceError.invalidEndpoint
         }
         return url
     }
+}
 
-    public func probeDevice(host: String, port: Int) async throws -> CameraDeviceInfo {
-        let rootURL = try makeURL(host: host, port: port, path: "/ccapi")
-        let (rootData, rootResp) = try await session.data(from: rootURL)
-        try validateHTTP(rootResp, data: rootData)
+private enum NetworkInterfaceHelper {
+    /// Returns active UP+RUNNING IPv6-capable interface names on iOS (Wi-Fi en0, hotspot bridge100, USB Ethernet enX, etc.).
+    static func activeIPv6InterfaceNames() -> [String] {
+        var names: [String] = []
+        var ifaddrPointer: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPointer) == 0, let firstAddr = ifaddrPointer else {
+            return ["en0", "en1", "en2", "en3", "en4", "en5", "bridge100"]
+        }
+        defer { freeifaddrs(ifaddrPointer) }
 
-        var supportedVersions: [String] = []
-        if let json = try? JSONSerialization.jsonObject(with: rootData) as? [String: Any] {
-            supportedVersions = Array(json.keys).sorted()
-            if supportedVersions.contains("ver120") {
-                contentsVersionPrefix = "ver120"
-            } else if supportedVersions.contains("ver110") {
-                contentsVersionPrefix = "ver110"
-            } else {
-                contentsVersionPrefix = "ver100"
+        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = ptr {
+            let flags = Int32(current.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isRunning = (flags & IFF_RUNNING) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            if isUp && isRunning && !isLoopback,
+               let addr = current.pointee.ifa_addr,
+               addr.pointee.sa_family == UInt8(AF_INET6) {
+                let name = String(cString: current.pointee.ifa_name)
+                if !name.hasPrefix("pdp_ip") && !name.hasPrefix("utun") && !name.hasPrefix("awdl") && !names.contains(name) {
+                    names.append(name)
+                }
             }
-            apiVersionPrefix = supportedVersions.contains("ver100") ? "ver100" : (supportedVersions.first ?? "ver100")
+            ptr = current.pointee.ifa_next
         }
 
-        // Fetch device information
-        var productName = "Canon EOS (CCAPI)"
-        var firmware = ""
-        var serial = ""
-        if let infoURL = try? makeURL(host: host, port: port, path: "/ccapi/\(apiVersionPrefix)/deviceinformation"),
-           let (infoData, infoResp) = try? await session.data(from: infoURL),
-           (infoResp as? HTTPURLResponse)?.statusCode == 200,
-           let infoJSON = try? JSONSerialization.jsonObject(with: infoData) as? [String: Any] {
-            productName = (infoJSON["productname"] as? String) ?? productName
-            firmware = (infoJSON["firmwareversion"] as? String) ?? ""
-            serial = (infoJSON["serialnumber"] as? String) ?? ""
+        let preferred = ["en0", "en1", "en2", "en3", "en4", "en5", "en6", "bridge100"]
+        for p in preferred where !names.contains(p) {
+            names.append(p)
         }
+        return names
+    }
+}
 
-        // Fetch battery status
-        var battery = "—"
-        if let batURL = try? makeURL(host: host, port: port, path: "/ccapi/\(apiVersionPrefix)/devicestatus/battery"),
-           let (batData, batResp) = try? await session.data(from: batURL),
-           (batResp as? HTTPURLResponse)?.statusCode == 200,
-           let batJSON = try? JSONSerialization.jsonObject(with: batData) as? [String: Any],
-           let level = batJSON["level"] as? String {
-            battery = level.uppercased()
-        }
+// MARK: - Canon CCAPI (HTTP/HTTPS REST over Wi-Fi or USB-LAN)
 
-        return CameraDeviceInfo(
-            productName: productName,
-            firmwareVersion: firmware,
-            serialNumber: serial,
-            ipAddress: host,
-            transportMode: .ccapi,
-            batteryLevel: battery,
-            supportedAPIVersions: supportedVersions
-        )
+/// Official Canon Camera Control API (CCAPI) client supporting:
+/// - HTTPS (port 443) with camera self-signed TLS certificate
+/// - HTTP (port 8080) legacy CCAPI fallback
+/// - IPv4 and IPv6 Link-Local (fe80::) with automatic iOS interface scope probing
+/// - Full URL input pasted straight from the camera screen
+public actor CanonCCAPIClient {
+    private let delegate: CanonCCAPISessionDelegate
+    private let session: URLSession
+    private var activeEndpoint: ResolvedCCAPIEndpoint?
+    private var apiVersionPrefix: String = "ver100"
+    private var contentsVersionPrefix: String = "ver110"
+
+    public init() {
+        let del = CanonCCAPISessionDelegate()
+        self.delegate = del
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 4.5
+        config.timeoutIntervalForResource = 30.0
+        config.waitsForConnectivity = false
+        self.session = URLSession(configuration: config, delegate: del, delegateQueue: nil)
     }
 
-    public func startLiveView(host: String, port: Int, size: String = "medium") async throws {
-        let url = try makeURL(host: host, port: port, path: "/ccapi/\(apiVersionPrefix)/shooting/liveview")
+    public func setCredentials(username: String, password: String) {
+        delegate.setCredentials(username: username, password: password)
+    }
+
+    public func probeDevice(
+        rawHostOrURL: String,
+        port: Int,
+        preferHTTPS: Bool = true
+    ) async throws -> (info: CameraDeviceInfo, endpoint: ResolvedCCAPIEndpoint) {
+        let candidates = buildCandidateEndpoints(rawInput: rawHostOrURL, fallbackPort: port, preferHTTPS: preferHTTPS)
+        guard !candidates.isEmpty else {
+            throw CanonMonitorServiceError.invalidEndpoint
+        }
+
+        var lastError: Error = CanonMonitorServiceError.invalidEndpoint
+        for candidate in candidates {
+            try Task.checkCancellation()
+            do {
+                let rootURL = try candidate.makeURL(path: "/ccapi")
+                var req = URLRequest(url: rootURL)
+                req.timeoutInterval = 3.0
+                let (rootData, rootResp) = try await session.data(for: req)
+                try validateHTTP(rootResp, data: rootData)
+
+                self.activeEndpoint = candidate
+                var supportedVersions: [String] = []
+                if let json = try? JSONSerialization.jsonObject(with: rootData) as? [String: Any] {
+                    supportedVersions = Array(json.keys).sorted()
+                    if supportedVersions.contains("ver120") {
+                        contentsVersionPrefix = "ver120"
+                    } else if supportedVersions.contains("ver110") {
+                        contentsVersionPrefix = "ver110"
+                    } else {
+                        contentsVersionPrefix = "ver100"
+                    }
+                    apiVersionPrefix = supportedVersions.contains("ver100") ? "ver100" : (supportedVersions.first ?? "ver100")
+                }
+
+                var productName = "Canon EOS (CCAPI)"
+                var firmware = ""
+                var serial = ""
+                if let infoURL = try? candidate.makeURL(path: "/ccapi/\(apiVersionPrefix)/deviceinformation"),
+                   let (infoData, infoResp) = try? await session.data(from: infoURL),
+                   (infoResp as? HTTPURLResponse)?.statusCode == 200,
+                   let infoJSON = try? JSONSerialization.jsonObject(with: infoData) as? [String: Any] {
+                    productName = (infoJSON["productname"] as? String) ?? productName
+                    firmware = (infoJSON["firmwareversion"] as? String) ?? ""
+                    serial = (infoJSON["serialnumber"] as? String) ?? ""
+                }
+
+                var battery = "—"
+                if let batURL = try? candidate.makeURL(path: "/ccapi/\(apiVersionPrefix)/devicestatus/battery"),
+                   let (batData, batResp) = try? await session.data(from: batURL),
+                   (batResp as? HTTPURLResponse)?.statusCode == 200,
+                   let batJSON = try? JSONSerialization.jsonObject(with: batData) as? [String: Any],
+                   let level = batJSON["level"] as? String {
+                    battery = level.uppercased()
+                }
+
+                let info = CameraDeviceInfo(
+                    productName: productName,
+                    firmwareVersion: firmware,
+                    serialNumber: serial,
+                    ipAddress: candidate.displayHost,
+                    transportMode: .ccapi,
+                    batteryLevel: battery,
+                    supportedAPIVersions: supportedVersions
+                )
+                return (info, candidate)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+            }
+        }
+
+        throw lastError
+    }
+
+    private func buildCandidateEndpoints(
+        rawInput: String,
+        fallbackPort: Int,
+        preferHTTPS: Bool
+    ) -> [ResolvedCCAPIEndpoint] {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        var explicitScheme: String?
+        var explicitPort: Int?
+        var extractedHost = trimmed
+
+        let httpsPrefix = "https" + "://"
+        let httpPrefix = "http" + "://"
+        if extractedHost.lowercased().hasPrefix(httpsPrefix) {
+            explicitScheme = "https"
+            extractedHost = String(extractedHost.dropFirst(httpsPrefix.count))
+        } else if extractedHost.lowercased().hasPrefix(httpPrefix) {
+            explicitScheme = "http"
+            extractedHost = String(extractedHost.dropFirst(httpPrefix.count))
+        }
+
+        if let slashIdx = extractedHost.firstIndex(of: "/") {
+            extractedHost = String(extractedHost[..<slashIdx])
+        }
+
+        let isIPv6: Bool
+        var bareHost: String
+        if extractedHost.hasPrefix("[") {
+            isIPv6 = true
+            if let closeBracket = extractedHost.firstIndex(of: "]") {
+                bareHost = String(extractedHost[extractedHost.index(after: extractedHost.startIndex)..<closeBracket])
+                let remainder = extractedHost[extractedHost.index(after: closeBracket)...]
+                if remainder.hasPrefix(":"), let p = Int(remainder.dropFirst()), p > 0 {
+                    explicitPort = p
+                }
+            } else {
+                bareHost = extractedHost.replacingOccurrences(of: "[", with: "").replacingOccurrences(of: "]", with: "")
+            }
+        } else if extractedHost.filter({ $0 == ":" }).count >= 2 {
+            isIPv6 = true
+            bareHost = extractedHost
+        } else {
+            isIPv6 = false
+            if let colonIdx = extractedHost.lastIndex(of: ":"),
+               let p = Int(extractedHost[extractedHost.index(after: colonIdx)...]), p > 0 {
+                explicitPort = p
+                bareHost = String(extractedHost[..<colonIdx])
+            } else {
+                bareHost = extractedHost
+            }
+        }
+
+        bareHost = bareHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !bareHost.isEmpty else { return [] }
+
+        var schemePorts: [(String, Int)] = []
+        if let explicitScheme {
+            let p = explicitPort ?? (explicitScheme == "https" ? 443 : 8080)
+            schemePorts.append((explicitScheme, p))
+        } else if let explicitPort {
+            let primaryScheme = explicitPort == 443 ? "https" : (preferHTTPS ? "https" : "http")
+            schemePorts.append((primaryScheme, explicitPort))
+            let altScheme = primaryScheme == "https" ? "http" : "https"
+            schemePorts.append((altScheme, explicitPort))
+        } else if fallbackPort == 443 || (fallbackPort <= 0 && preferHTTPS) {
+            schemePorts.append(("https", 443))
+            schemePorts.append(("http", 8080))
+        } else if fallbackPort == 8080 {
+            schemePorts.append(("http", 8080))
+            schemePorts.append(("https", 443))
+        } else {
+            schemePorts.append((preferHTTPS ? "https" : "http", fallbackPort))
+            schemePorts.append(("https", 443))
+            schemePorts.append(("http", 8080))
+        }
+
+        var hostLiterals: [String] = []
+        if isIPv6 {
+            let lower = bareHost.lowercased()
+            if lower.hasPrefix("fe80:") && !bareHost.contains("%") {
+                let interfaces = NetworkInterfaceHelper.activeIPv6InterfaceNames()
+                for iface in interfaces {
+                    hostLiterals.append("[\(bareHost)%25\(iface)]")
+                }
+                hostLiterals.append("[\(bareHost)]")
+            } else {
+                let encoded = bareHost.replacingOccurrences(of: "%", with: "%25")
+                    .replacingOccurrences(of: "%2525", with: "%25")
+                hostLiterals.append("[\(encoded)]")
+            }
+        } else {
+            hostLiterals.append(bareHost)
+        }
+
+        var results: [ResolvedCCAPIEndpoint] = []
+        for (scheme, p) in schemePorts {
+            for literal in hostLiterals {
+                results.append(ResolvedCCAPIEndpoint(
+                    scheme: scheme,
+                    hostLiteral: literal,
+                    displayHost: bareHost,
+                    port: p
+                ))
+            }
+        }
+        return results
+    }
+
+    private func requireEndpoint() throws -> ResolvedCCAPIEndpoint {
+        guard let activeEndpoint else {
+            throw CanonMonitorServiceError.invalidEndpoint
+        }
+        return activeEndpoint
+    }
+
+    public func startLiveView(size: String = "medium") async throws {
+        let ep = try requireEndpoint()
+        let url = try ep.makeURL(path: "/ccapi/\(apiVersionPrefix)/shooting/liveview")
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -126,8 +385,9 @@ public actor CanonCCAPIClient {
         try validateHTTP(response, data: data)
     }
 
-    public func stopLiveView(host: String, port: Int) async {
-        guard let url = try? makeURL(host: host, port: port, path: "/ccapi/\(apiVersionPrefix)/shooting/liveview") else { return }
+    public func stopLiveView() async {
+        guard let ep = activeEndpoint,
+              let url = try? ep.makeURL(path: "/ccapi/\(apiVersionPrefix)/shooting/liveview") else { return }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -136,10 +396,12 @@ public actor CanonCCAPIClient {
             "cameradisplay": "on"
         ])
         _ = try? await session.data(for: request)
+        activeEndpoint = nil
     }
 
-    public func fetchLiveViewFrame(host: String, port: Int) async throws -> Data {
-        let url = try makeURL(host: host, port: port, path: "/ccapi/\(apiVersionPrefix)/shooting/liveview/flip")
+    public func fetchLiveViewFrame() async throws -> Data {
+        let ep = try requireEndpoint()
+        let url = try ep.makeURL(path: "/ccapi/\(apiVersionPrefix)/shooting/liveview/flip")
         var request = URLRequest(url: url)
         request.timeoutInterval = 3.0
         let (data, response) = try await session.data(for: request)
@@ -150,8 +412,9 @@ public actor CanonCCAPIClient {
         return data
     }
 
-    public func fetchShootingSettings(host: String, port: Int) async throws -> CameraExposureTelemetry {
-        let url = try makeURL(host: host, port: port, path: "/ccapi/\(apiVersionPrefix)/shooting/settings")
+    public func fetchShootingSettings() async throws -> CameraExposureTelemetry {
+        let ep = try requireEndpoint()
+        let url = try ep.makeURL(path: "/ccapi/\(apiVersionPrefix)/shooting/settings")
         let (data, response) = try await session.data(from: url)
         try validateHTTP(response, data: data)
 
@@ -189,8 +452,9 @@ public actor CanonCCAPIClient {
         )
     }
 
-    public func updateSetting(host: String, port: Int, settingKey: String, value: String) async throws {
-        let url = try makeURL(host: host, port: port, path: "/ccapi/\(apiVersionPrefix)/shooting/settings/\(settingKey)")
+    public func updateSetting(settingKey: String, value: String) async throws {
+        let ep = try requireEndpoint()
+        let url = try ep.makeURL(path: "/ccapi/\(apiVersionPrefix)/shooting/settings/\(settingKey)")
         var request = URLRequest(url: url)
         request.httpMethod = "PUT"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -199,8 +463,9 @@ public actor CanonCCAPIClient {
         try validateHTTP(response, data: data)
     }
 
-    public func triggerShutter(host: String, port: Int) async throws {
-        let url = try makeURL(host: host, port: port, path: "/ccapi/\(apiVersionPrefix)/shooting/control/shutterbutton")
+    public func triggerShutter() async throws {
+        let ep = try requireEndpoint()
+        let url = try ep.makeURL(path: "/ccapi/\(apiVersionPrefix)/shooting/control/shutterbutton")
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -211,8 +476,9 @@ public actor CanonCCAPIClient {
         try validateHTTP(response, data: data)
     }
 
-    public func toggleMovieRecord(host: String, port: Int, start: Bool) async throws {
-        let url = try makeURL(host: host, port: port, path: "/ccapi/\(apiVersionPrefix)/shooting/control/recbutton")
+    public func toggleMovieRecord(start: Bool) async throws {
+        let ep = try requireEndpoint()
+        let url = try ep.makeURL(path: "/ccapi/\(apiVersionPrefix)/shooting/control/recbutton")
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -223,8 +489,9 @@ public actor CanonCCAPIClient {
         try validateHTTP(response, data: data)
     }
 
-    public func listContents(host: String, port: Int, maxItems: Int = 60) async throws -> [CameraStorageItem] {
-        let rootURL = try makeURL(host: host, port: port, path: "/ccapi/\(contentsVersionPrefix)/contents")
+    public func listContents(maxItems: Int = 60) async throws -> [CameraStorageItem] {
+        let ep = try requireEndpoint()
+        let rootURL = try ep.makeURL(path: "/ccapi/\(contentsVersionPrefix)/contents")
         let (rootData, rootResp) = try await session.data(from: rootURL)
         try validateHTTP(rootResp, data: rootData)
 
@@ -232,20 +499,20 @@ public actor CanonCCAPIClient {
         var results: [CameraStorageItem] = []
 
         for storageStr in storageURLs {
-            guard let storageURL = URL(string: storageStr),
+            guard let storageURL = resolveReturnedURL(storageStr, endpoint: ep),
                   let (dirData, dirResp) = try? await session.data(from: storageURL),
                   (dirResp as? HTTPURLResponse)?.statusCode == 200 else { continue }
             let folderURLs = extractURLStrings(from: dirData)
 
             for folderStr in folderURLs.reversed() {
-                guard let folderURL = URL(string: folderStr),
+                guard let folderURL = resolveReturnedURL(folderStr, endpoint: ep),
                       let (fileData, fileResp) = try? await session.data(from: folderURL),
                       (fileResp as? HTTPURLResponse)?.statusCode == 200 else { continue }
                 let fileURLs = extractURLStrings(from: fileData)
                 let dirName = folderURL.lastPathComponent
 
                 for fileStr in fileURLs.reversed() {
-                    guard let fileURL = URL(string: fileStr) else { continue }
+                    guard let fileURL = resolveReturnedURL(fileStr, endpoint: ep) else { continue }
                     let filename = fileURL.lastPathComponent
                     let ext = fileURL.pathExtension.lowercased()
                     let isVideo = ["mp4", "mov", "crm", "mxf"].contains(ext)
@@ -271,6 +538,19 @@ public actor CanonCCAPIClient {
             }
         }
         return results
+    }
+
+    private func resolveReturnedURL(_ raw: String, endpoint: ResolvedCCAPIEndpoint) -> URL? {
+        if raw.hasPrefix("/") {
+            return try? endpoint.makeURL(path: raw)
+        }
+        if let parsed = URL(string: raw), let path = parsed.path.isEmpty ? nil : parsed.path {
+            if endpoint.hostLiteral.contains("%25") {
+                return try? endpoint.makeURL(path: path)
+            }
+            return parsed
+        }
+        return nil
     }
 
     public func fetchThumbnailData(url: URL) async -> Data? {
@@ -332,8 +612,6 @@ public actor CanonCCAPIClient {
 
 // MARK: - Canon PTP/IP (TCP 15740 over Wi-Fi)
 
-/// Lightweight CIPA DC-005 PTP/IP client using Network.framework (`NWConnection`).
-/// Enables connecting to Canon EOS R6 V / R6 II over Wi-Fi Remote Control without CCAPI activation.
 public actor CanonPTPIPClient {
     private var commandConnection: NWConnection?
     private var transactionID: UInt32 = 1
@@ -352,11 +630,9 @@ public actor CanonPTPIPClient {
 
         try await waitUntilReady(connection: connection)
 
-        // 1. Send Init_Command_Request (Type = 0x00000001)
         let initPacket = buildInitCommandRequest(friendlyName: "VeyoMobile")
         try await send(data: initPacket, on: connection)
 
-        // 2. Read Init_Command_Ack (Type = 0x00000002)
         let ackPayload = try await readPTPIPPacket(from: connection)
         guard ackPayload.count >= 8 else {
             throw CanonMonitorServiceError.ptpipFailed("握手响应过短")
@@ -366,7 +642,6 @@ public actor CanonPTPIPClient {
             throw CanonMonitorServiceError.ptpipFailed("相机拒绝了 PTP/IP 配对请求（请在相机 Wi-Fi 菜单确认连接）")
         }
 
-        // Parse camera friendly name (UTF-16LE starting at offset 28)
         let cameraName: String = {
             guard ackPayload.count > 30 else { return "Canon EOS (PTP/IP)" }
             let nameSlice = ackPayload.subdata(in: 28..<ackPayload.count)
@@ -375,11 +650,9 @@ public actor CanonPTPIPClient {
             return decoded.isEmpty ? "Canon EOS (PTP/IP)" : decoded
         }()
 
-        // 3. OpenSession (OpCode 0x1002, sessionID = 1)
         _ = try? await sendOperation(opCode: 0x1002, params: [1], on: connection)
         sessionOpen = true
 
-        // 4. Enable Canon Remote Mode (0x9114, param 1) + Event Mode (0x9115, param 1)
         _ = try? await sendOperation(opCode: 0x9114, params: [1], on: connection)
         _ = try? await sendOperation(opCode: 0x9115, params: [1], on: connection)
 
@@ -398,9 +671,7 @@ public actor CanonPTPIPClient {
         guard let connection = commandConnection, sessionOpen else {
             throw CanonMonitorServiceError.ptpipFailed("未建立 PTP/IP 会话")
         }
-        // Canon EOS_GetViewFinderData (0x9153, param 0x00100000)
         let payload = try await sendOperation(opCode: 0x9153, params: [0x0010_0000], on: connection)
-        // Locate embedded JPEG SOI (0xFF 0xD8) ... EOI (0xFF 0xD9)
         if let jpeg = extractJPEG(from: payload) {
             return jpeg
         }
@@ -411,7 +682,6 @@ public actor CanonPTPIPClient {
         guard let connection = commandConnection, sessionOpen else {
             throw CanonMonitorServiceError.ptpipFailed("未建立 PTP/IP 会话")
         }
-        // Canon EOS_RemoteReleaseOn (0x9128, full press = 2) -> Off (0x9129)
         _ = try await sendOperation(opCode: 0x9128, params: [2, 0], on: connection)
         try? await Task.sleep(for: .milliseconds(120))
         _ = try? await sendOperation(opCode: 0x9129, params: [2], on: connection)
@@ -501,8 +771,8 @@ public actor CanonPTPIPClient {
         var packet = Data()
         let length = UInt32(18 + params.count * 4)
         packet.appendLE(length)
-        packet.appendLE(UInt32(0x0000_0006)) // Cmd_Request
-        packet.appendLE(UInt32(0x0000_0001)) // DataPhaseInfo: no data out
+        packet.appendLE(UInt32(0x0000_0006))
+        packet.appendLE(UInt32(0x0000_0001))
         packet.appendLE(opCode)
         packet.appendLE(txID)
         for p in params {
@@ -516,11 +786,11 @@ public actor CanonPTPIPClient {
             guard resp.count >= 8 else { continue }
             let type = resp.readUInt32LE(at: 4)
             switch type {
-            case 0x0000_0007: // Cmd_Response
+            case 0x0000_0007:
                 return accumulatedData
-            case 0x0000_0009: // Start_Data_Packet
+            case 0x0000_0009:
                 continue
-            case 0x0000_000A, 0x0000_000C: // Data_Packet / End_Data_Packet
+            case 0x0000_000A, 0x0000_000C:
                 if resp.count > 12 {
                     accumulatedData.append(resp.subdata(in: 12..<resp.count))
                 }
@@ -536,9 +806,8 @@ public actor CanonPTPIPClient {
         for scalar in friendlyName.utf16 {
             nameData.appendLE(scalar)
         }
-        nameData.appendLE(UInt16(0)) // null terminator
+        nameData.appendLE(UInt16(0))
 
-        // Fixed deterministic GUID for VeyoMobile
         let guidBytes: [UInt8] = [
             0x56, 0x45, 0x59, 0x4F, 0x4D, 0x4F, 0x42, 0x49,
             0x4C, 0x45, 0x32, 0x30, 0x32, 0x36, 0x52, 0x36
@@ -546,10 +815,10 @@ public actor CanonPTPIPClient {
         let totalLength = UInt32(8 + 16 + nameData.count + 4)
         var data = Data(capacity: Int(totalLength))
         data.appendLE(totalLength)
-        data.appendLE(UInt32(0x0000_0001)) // Init_Command_Request
+        data.appendLE(UInt32(0x0000_0001))
         data.append(contentsOf: guidBytes)
         data.append(nameData)
-        data.appendLE(UInt32(0x0001_0000)) // Protocol version 1.0
+        data.appendLE(UInt32(0x0001_0000))
         return data
     }
 
@@ -607,8 +876,6 @@ private extension Data {
 
 // MARK: - Built-In C-Log3 Mock Monitor Frame Generator
 
-/// Renders a realistic flat C-Log3-style animated test frame with sharp edges (for focus peaking),
-/// bright highlight sweep (for zebra), and color patches (for verifying LUT restoration).
 public enum MockMonitorFrameGenerator {
     public static func renderFrame(phase: Double, isRecording: Bool) -> CGImage? {
         let width = 960
@@ -628,7 +895,6 @@ public enum MockMonitorFrameGenerator {
             return nil
         }
 
-        // Flat C-Log3 low-contrast sky-to-mountain backdrop (lifted blacks ~0.18, rolled highlights ~0.78)
         let skyColors = [
             CGColor(red: 0.34, green: 0.41, blue: 0.48, alpha: 1.0),
             CGColor(red: 0.56, green: 0.53, blue: 0.49, alpha: 1.0),
@@ -643,7 +909,6 @@ public enum MockMonitorFrameGenerator {
             )
         }
 
-        // Animated golden sun / specular highlight (triggers Zebra > 92%)
         let sunX = CGFloat(width) * (0.30 + 0.40 * (0.5 + 0.5 * sin(phase * 0.6)))
         let sunY = CGFloat(height) * 0.66
         let sunColors = [
@@ -662,7 +927,6 @@ public enum MockMonitorFrameGenerator {
             )
         }
 
-        // Crisp mountain silhouette + sharp focus chart lines (ideal for Focus Peaking verification)
         ctx.setFillColor(red: 0.22, green: 0.24, blue: 0.26, alpha: 1.0)
         ctx.beginPath()
         ctx.move(to: CGPoint(x: 0, y: 0))
@@ -676,7 +940,6 @@ public enum MockMonitorFrameGenerator {
         ctx.closePath()
         ctx.fillPath()
 
-        // High-contrast sharpness target reticle in center
         ctx.setStrokeColor(red: 0.82, green: 0.84, blue: 0.86, alpha: 0.85)
         ctx.setLineWidth(2.0)
         let cx = CGFloat(width) * 0.5
@@ -692,14 +955,13 @@ public enum MockMonitorFrameGenerator {
         ctx.addLine(to: CGPoint(x: cx, y: cy + 68))
         ctx.strokePath()
 
-        // ColorChecker-style flat log swatches at lower-left to make LUT changes unmistakable
         let swatches: [(CGFloat, CGFloat, CGFloat)] = [
-            (0.62, 0.45, 0.38), // skin light
-            (0.42, 0.55, 0.65), // sky cyan
-            (0.45, 0.56, 0.40), // foliage green
-            (0.66, 0.40, 0.42), // red
-            (0.72, 0.64, 0.38), // warm yellow
-            (0.32, 0.46, 0.52)  // teal shadow
+            (0.62, 0.45, 0.38),
+            (0.42, 0.55, 0.65),
+            (0.45, 0.56, 0.40),
+            (0.66, 0.40, 0.42),
+            (0.72, 0.64, 0.38),
+            (0.32, 0.46, 0.52)
         ]
         for (idx, c) in swatches.enumerated() {
             ctx.setFillColor(red: c.0, green: c.1, blue: c.2, alpha: 0.92)
@@ -710,7 +972,6 @@ public enum MockMonitorFrameGenerator {
             ctx.stroke(rect)
         }
 
-        // Subtle animated pulse dot when recording
         if isRecording {
             let alpha = 0.55 + 0.45 * sin(phase * 4.0)
             ctx.setFillColor(red: 0.95, green: 0.20, blue: 0.20, alpha: alpha)

@@ -1098,8 +1098,6 @@ struct WorkspaceTimelineView: View {
                     .monospacedDigit()
                     .foregroundStyle(VeyoTheme.textPrimary)
                     .frame(width: 34, alignment: .trailing)
-            }
-
             default:
                 EmptyView()
             }

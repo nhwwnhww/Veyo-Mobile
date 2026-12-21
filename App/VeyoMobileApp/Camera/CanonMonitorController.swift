@@ -36,6 +36,17 @@ private actor MonitorImageProcessor {
         }
     }
 
+    func renderMockFrame(
+        phase: Double,
+        isRecording: Bool,
+        config: MonitorOverlayConfig
+    ) -> MonitorFrameRenderOutput {
+        guard let cg = MockMonitorFrameGenerator.renderFrame(phase: phase, isRecording: isRecording) else {
+            return MonitorFrameRenderOutput(image: nil, histogram: .empty)
+        }
+        return process(sourceCGImage: cg, config: config)
+    }
+
     func process(
         sourceCGImage: CGImage,
         config: MonitorOverlayConfig
@@ -394,14 +405,11 @@ public final class CanonMonitorController {
                 guard let self else { return }
                 let config = self.overlayConfig
                 let isRec = self.telemetry.isRecording
-                let processor = self.processor
-
-                let rendered: MonitorFrameRenderOutput = await Task.detached(priority: .userInitiated) {
-                    guard let cg = MockMonitorFrameGenerator.renderFrame(phase: phase, isRecording: isRec) else {
-                        return MonitorFrameRenderOutput(image: nil, histogram: .empty)
-                    }
-                    return await processor.process(sourceCGImage: cg, config: config)
-                }.value
+                let rendered = await self.processor.renderMockFrame(
+                    phase: phase,
+                    isRecording: isRec,
+                    config: config
+                )
 
                 guard !Task.isCancelled else { return }
                 if let img = rendered.image {

@@ -11,7 +11,7 @@ private enum HomeRootTab: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .inspiration: "灵感书签"
+        case .inspiration: "灵感"
         case .develop: "实际开发"
         case .assetHub: "素材库"
         }
@@ -19,7 +19,7 @@ private enum HomeRootTab: String, CaseIterable, Identifiable, Sendable {
 
     var systemImage: String {
         switch self {
-        case .inspiration: "book.pages"
+        case .inspiration: "sparkles.rectangle.stack"
         case .develop: "slider.horizontal.3"
         case .assetHub: "square.stack.3d.up"
         }
@@ -27,7 +27,7 @@ private enum HomeRootTab: String, CaseIterable, Identifiable, Sendable {
 
     var activeSystemImage: String {
         switch self {
-        case .inspiration: "book.pages.fill"
+        case .inspiration: "sparkles.rectangle.stack.fill"
         case .develop: "slider.horizontal.3"
         case .assetHub: "square.stack.3d.up.fill"
         }
@@ -74,9 +74,24 @@ private enum ProjectHomeFilter: String, CaseIterable, Identifiable {
     }
 }
 
+private enum InspirationSubTab: String, CaseIterable, Identifiable {
+    case templates = "智慧模板"
+    case bookmarks = "灵感书签"
+
+    var id: String { rawValue }
+
+    var systemImage: String {
+        switch self {
+        case .templates: "wand.and.stars"
+        case .bookmarks: "book.pages"
+        }
+    }
+}
+
 struct ProjectsHomeView: View {
     @Bindable var viewModel: DarkroomViewModel
     @State private var activeRootTab: HomeRootTab = .develop
+    @State private var activeInspirationSubTab: InspirationSubTab = .templates
     @State private var activeFilter: ProjectHomeFilter = .all
     @State private var isShowingCreateSheet = false
     @State private var renamingProject: VeyoProject?
@@ -218,34 +233,70 @@ struct ProjectsHomeView: View {
     }
 
     private var inspirationHomeContent: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             inspirationHeaderBar
                 .padding(.horizontal, 16)
                 .padding(.top, 6)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("精选视觉杂志")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(VeyoTheme.textSecondary)
-                        .padding(.horizontal, 2)
-
-                    LazyVStack(spacing: 12) {
-                        ForEach(InspirationBookmark.curatedDefaults) { bookmark in
-                            inspirationBookmarkCard(bookmark)
+            // Dual sub-tab switcher: 智慧模板 | 灵感书签
+            HStack(spacing: 8) {
+                ForEach(InspirationSubTab.allCases) { tab in
+                    let isSelected = activeInspirationSubTab == tab
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            activeInspirationSubTab = tab
                         }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: tab.systemImage)
+                                .font(.system(size: 12, weight: .semibold))
+                            Text(tab.rawValue)
+                                .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                        }
+                        .foregroundStyle(isSelected ? VeyoTheme.onAccent : VeyoTheme.textSecondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(isSelected ? VeyoTheme.accent : VeyoTheme.surface)
+                        )
                     }
-
-                    Text("点击后将在应用内原生 Safari 打开，浏览完毕点左上角「完成」即可无缝返回。")
-                        .font(.caption2)
-                        .foregroundStyle(VeyoTheme.textMuted)
-                        .padding(.top, 4)
-                        .padding(.horizontal, 2)
+                    .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 4)
-                .padding(.bottom, 20)
             }
+            .padding(.horizontal, 16)
+
+            Group {
+                switch activeInspirationSubTab {
+                case .templates:
+                    SmartTemplatesView(viewModel: viewModel)
+                case .bookmarks:
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            Text("精选视觉杂志")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                                .padding(.horizontal, 2)
+
+                            LazyVStack(spacing: 12) {
+                                ForEach(InspirationBookmark.curatedDefaults) { bookmark in
+                                    inspirationBookmarkCard(bookmark)
+                                }
+                            }
+
+                            Text("点击后将在应用内原生 Safari 打开，浏览完毕点左上角「完成」即可无缝返回。")
+                                .font(.caption2)
+                                .foregroundStyle(VeyoTheme.textMuted)
+                                .padding(.top, 4)
+                                .padding(.horizontal, 2)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
+                        .padding(.bottom, 20)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -257,7 +308,7 @@ struct ProjectsHomeView: View {
                     .scaledToFit()
                     .frame(width: 26, height: 26)
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                Text("微影 · 灵感书签")
+                Text("微影 · 灵感与模板")
                     .font(.headline.weight(.bold))
                     .foregroundStyle(VeyoTheme.textPrimary)
             }
@@ -265,10 +316,10 @@ struct ProjectsHomeView: View {
             Spacer()
 
             HStack(spacing: 4) {
-                Image(systemName: "safari")
+                Image(systemName: activeInspirationSubTab == .templates ? "wand.and.stars" : "safari")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(VeyoTheme.accent)
-                Text("内置浏览")
+                Text(activeInspirationSubTab == .templates ? "一键套用" : "内置浏览")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(VeyoTheme.textSecondary)
             }

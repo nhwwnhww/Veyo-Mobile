@@ -486,7 +486,7 @@ public struct VeyoCloudPresetEntry: Identifiable, Codable, Equatable, Hashable, 
     }
 }
 
-/// Unified Google Drive Master Manifest (`manifest.json`) governing Music, LUTs, and Presets from a single share link.
+/// Unified Google Drive Master Manifest (`manifest.json`) governing Music, LUTs, Presets, and Smart Templates.
 /// Backward-compatible with legacy music-only `catalog.json` (`tracks` key).
 public struct VeyoCloudAssetManifest: Codable, Equatable, Sendable {
     public var version: Int
@@ -495,6 +495,7 @@ public struct VeyoCloudAssetManifest: Codable, Equatable, Sendable {
     public var music: [WorkspaceMusicCatalogEntry]
     public var luts: [VeyoCloudLUTEntry]
     public var presets: [VeyoCloudPresetEntry]
+    public var templates: [VeyoSmartTemplate]
 
     public init(
         version: Int = 1,
@@ -502,7 +503,8 @@ public struct VeyoCloudAssetManifest: Codable, Equatable, Sendable {
         updatedAt: String? = nil,
         music: [WorkspaceMusicCatalogEntry] = [],
         luts: [VeyoCloudLUTEntry] = [],
-        presets: [VeyoCloudPresetEntry] = []
+        presets: [VeyoCloudPresetEntry] = [],
+        templates: [VeyoSmartTemplate] = []
     ) {
         self.version = version
         self.name = name
@@ -510,6 +512,7 @@ public struct VeyoCloudAssetManifest: Codable, Equatable, Sendable {
         self.music = music
         self.luts = luts
         self.presets = presets
+        self.templates = templates
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -520,6 +523,7 @@ public struct VeyoCloudAssetManifest: Codable, Equatable, Sendable {
         case tracks
         case luts
         case presets
+        case templates
     }
 
     public init(from decoder: Decoder) throws {
@@ -532,6 +536,7 @@ public struct VeyoCloudAssetManifest: Codable, Equatable, Sendable {
         self.music = explicitMusic ?? legacyTracks ?? []
         self.luts = try container.decodeIfPresent([VeyoCloudLUTEntry].self, forKey: .luts) ?? []
         self.presets = try container.decodeIfPresent([VeyoCloudPresetEntry].self, forKey: .presets) ?? []
+        self.templates = try container.decodeIfPresent([VeyoSmartTemplate].self, forKey: .templates) ?? []
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -542,5 +547,6 @@ public struct VeyoCloudAssetManifest: Codable, Equatable, Sendable {
         try container.encode(music, forKey: .music)
         try container.encode(luts, forKey: .luts)
         try container.encode(presets, forKey: .presets)
+        try container.encode(templates, forKey: .templates)
     }
 }

@@ -258,6 +258,9 @@ public final class DarkroomViewModel {
     public var workspaceMusicCatalogTracks: [WorkspaceMusicCatalogEntry] = []
     public var cloudLUTEntries: [VeyoCloudLUTEntry] = []
     public var cloudPresetEntries: [VeyoCloudPresetEntry] = []
+    public var cloudSmartTemplates: [VeyoSmartTemplate] = []
+    public var isApplyingSmartTemplate: Bool = false
+    public var allSmartTemplates: [VeyoSmartTemplate] { VeyoSmartTemplate.builtInTemplates + cloudSmartTemplates }
     public var workspaceMusicCatalogName: String? = nil
     public var isLoadingWorkspaceMusicCatalog: Bool = false
     public var workspaceMusicErrorMessage: String? = nil
@@ -6972,6 +6975,7 @@ public final class DarkroomViewModel {
             workspaceMusicCatalogTracks = []
             cloudLUTEntries = []
             cloudPresetEntries = []
+            cloudSmartTemplates = []
             workspaceMusicCatalogName = nil
             workspaceMusicErrorMessage = nil
             return
@@ -6985,6 +6989,7 @@ public final class DarkroomViewModel {
                 self.workspaceMusicCatalogTracks = manifest.music
                 self.cloudLUTEntries = manifest.luts
                 self.cloudPresetEntries = manifest.presets
+                self.cloudSmartTemplates = manifest.templates
                 self.workspaceMusicCatalogName = manifest.name
                 self.isLoadingWorkspaceMusicCatalog = false
             } catch {
@@ -6992,6 +6997,163 @@ public final class DarkroomViewModel {
                 self.workspaceMusicErrorMessage = error.localizedDescription
             }
         }
+    }
+
+    /// Creates a new video project and auto-assembles a Workspace timeline from a Smart Template + picked Photos assets.
+    @discardableResult
+    public func applySmartTemplate(
+        _ template: VeyoSmartTemplate,
+        pickedItems: [PhotosPickerItem],
+        selectedMusicItem: LocalMusicLibraryItem?
+    ) async -> Bool {
+        guard !pickedItems.isEmpty, !isApplyingSmartTemplate else { return false }
+        isApplyingSmartTemplate = true
+        importErrorMessage = nil
+        defer { isApplyingSmartTemplate = false }
+
+        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        guard status == .authorized || status == .limited else {
+            importErrorMessage = "需要系统相册访问权限以套用智慧模板。"
+            return false
+        }
+
+        let identifiers = pickedItems.compactMap(\.itemIdentifier)
+        guard !identifiers.isEmpty else {
+            importErrorMessage = "未能读取所选相册素材的标识符，请重试。"
+            return false
+        }
+
+        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil)
+        var byID: [String: PHAsset] = [:]
+        fetchResult.enumerateObjects { asset, _, _ in
+            if asset.mediaType == .video || asset.mediaType == .image {
+                byID[asset.localIdentifier] = asset
+            }
+        }
+        // Preserve user's selection order so picked assets map 1-to-1 to template slots
+        let orderedAssets = identifiers.compactMap { byID[$0] }
+        guard !orderedAssets.isEmpty else {
+            importErrorMessage = "所选素材中没有可用的视频或照片。"
+            return false
+        }
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM-dd HH:mm"
+        let projectName = "\(template.title) · \(formatter.string(from: Date()))"
+        guard let created = ProjectStore.createProject(name: projectName, workflowMode: .video) else {
+            importErrorMessage = "无法创建模板工程。"
+            return false
+        }
+        refreshProjectsList()
+        openProject(created)
+
+        var addedItemIDs: [UUID] = []
+        var assembledClips: [WorkspaceTimelineClip] = []
+        let count = min(template.slots.count, orderedAssets.count)
+
+        for idx in 0..<count {
+            let slot = template.slots[idx]
+            let phAsset = orderedAssets[idx]
+            let isPhoto = phAsset.mediaType == .image
+            let resources = PHAssetResource.assetResources(for: phAsset)
+            let primaryResource: PHAssetResource? = isPhoto
+                ? (resources.first(where: { $0.type == .fullSizePhoto || $0.type == .photo }) ?? resources.first)
+                : (resources.first(where: { $0.type == .video }) ?? resources.first)
+            let defaultExt = isPhoto ? "HEIC" : "MOV"
+            let filename = primaryResource?.originalFilename ?? "IMG_\(phAsset.localIdentifier.prefix(8)).\(defaultExt)"
+            let fileSize = (primaryResource?.value(forKey: "fileSize") as? NSNumber)?.int64Value
+            let virtualURL = URL(fileURLWithPath: "/photos/\(phAsset.localIdentifier)/\(filename)")
+            let formatBadge = isPhoto
+                ? PhotoSupportedFormats.formatBadge(forFileExtension: (filename as NSString).pathExtension)
+                : nil
+
+            let mediaItem: MediaBinItem
+            if let existing = mediaItems.first(where: { $0.photoLocalIdentifier == phAsset.localIdentifier }) {
+                mediaItem = existing
+            } else {
+                let createdItem = MediaBinItem(
+                    url: virtualURL,
+                    filename: filename,
+                    containerKind: .standardVideo,
+                    assetType: isPhoto ? .photo : .video,
+                    captureDate: phAsset.creationDate ?? Date(),
+                    importedDate: Date(),
+                    rating: 0,
+                    metadata: nil,
+                    fileSizeBytes: fileSize,
+                    isTemporaryCopy: false,
+                    scopeRootID: nil,
+                    availability: .available,
+                    relativePath: nil,
+                    bookmarkData: nil,
+                    folderBookmarkKey: nil,
+                    photoLocalIdentifier: phAsset.localIdentifier,
+                    photoFormatBadge: formatBadge
+                )
+                mediaItems.append(createdItem)
+                addedItemIDs.append(createdItem.id)
+                mediaItem = createdItem
+            }
+
+            let clipSpeed = isPhoto ? 1.0 : slot.speed
+            let sourceStart: Double
+            let sourceEnd: Double
+            if isPhoto {
+                sourceStart = 0
+                sourceEnd = slot.durationSeconds
+            } else {
+                let assetDur = max(0.5, phAsset.duration)
+                let neededSrc = slot.durationSeconds * clipSpeed
+                if assetDur > neededSrc + 0.4 {
+                    // Skip initial shaky frames by starting ~30% into the clip
+                    sourceStart = min((assetDur - neededSrc) * 0.3, assetDur - neededSrc)
+                    sourceEnd = min(assetDur, sourceStart + neededSrc)
+                } else {
+                    sourceStart = 0
+                    sourceEnd = assetDur
+                }
+            }
+
+            let isLast = (idx == count - 1)
+            let clip = WorkspaceTimelineClip(
+                mediaItemID: mediaItem.id,
+                sourceStartSeconds: sourceStart,
+                sourceEndSeconds: max(sourceStart + 0.3, sourceEnd),
+                speed: clipSpeed,
+                volume: template.muteOriginalAudio ? 0.0 : 1.0,
+                transitionToNext: isLast ? .none : slot.transitionToNext,
+                transitionDurationSeconds: slot.transitionDurationSeconds
+            )
+            assembledClips.append(clip)
+        }
+
+        var sequence = WorkspaceTimelineSequence(
+            clips: assembledClips,
+            isOriginalAudioMuted: template.muteOriginalAudio,
+            audioClips: []
+        )
+
+        if let musicItem = selectedMusicItem {
+            var bgmClip = musicItem.makeWorkspaceAudioClip(preferredTimelineDuration: sequence.totalDurationSeconds)
+            bgmClip.fadeInSeconds = template.musicFadeInSeconds
+            bgmClip.fadeOutSeconds = template.musicFadeOutSeconds
+            sequence.audioClips = [bgmClip]
+        }
+
+        workspaceTimeline = sequence
+        selectedWorkspaceClipID = assembledClips.first?.id
+        selectedWorkspaceAudioClipID = nil
+        workspacePlayheadSeconds = 0
+        workspaceUndoStack.removeAll()
+        workspaceRedoStack.removeAll()
+
+        persistActiveProject()
+        enqueueMetadataAndThumbnails(for: addedItemIDs)
+        switchTab(to: .workspace)
+        prepareWorkspaceOnEnter()
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        showToast("已套用模板「\(template.title)」")
+        return true
     }
 
     public func downloadCloudMusicToLibrary(_ entry: WorkspaceMusicCatalogEntry) {

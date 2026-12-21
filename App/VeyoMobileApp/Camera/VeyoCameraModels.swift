@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import VeyoMobileCore
 
@@ -280,63 +281,63 @@ public enum CameraBeautyLook: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .clearGlow:
             return CameraBeautyRecipe(
-                smoothStrength: 0.62,
-                deYellowCoolShift: 0.58,
-                fairnessLift: 0.52,
-                blushStrength: 0.38,
+                smoothStrength: 0.64,
+                deYellowCoolShift: 0.60,
+                fairnessLift: 0.54,
+                blushStrength: 0.36,
                 blushRGB: (0.98, 0.54, 0.58),
-                lipStrength: 0.44,
-                lipRGB: (0.92, 0.36, 0.42),
-                eyeBrightenStrength: 0.58,
-                underEyeLiftStrength: 0.55,
+                lipStrength: 0.46,
+                lipRGB: (0.94, 0.38, 0.42),
+                eyeBrightenStrength: 0.60,
+                underEyeLiftStrength: 0.56,
                 faceSlimStrength: 0.54,
-                eyeEnlargeStrength: 0.14,
-                microContrast: 0.12
+                eyeEnlargeStrength: 0.13,
+                microContrast: 0.14
             )
         case .porcelainFair:
             return CameraBeautyRecipe(
-                smoothStrength: 0.78,
-                deYellowCoolShift: 0.76,
+                smoothStrength: 0.80,
+                deYellowCoolShift: 0.78,
                 fairnessLift: 0.74,
-                blushStrength: 0.52,
+                blushStrength: 0.48,
                 blushRGB: (0.99, 0.52, 0.62),
-                lipStrength: 0.68,
-                lipRGB: (0.93, 0.24, 0.34),
-                eyeBrightenStrength: 0.65,
+                lipStrength: 0.66,
+                lipRGB: (0.92, 0.24, 0.36),
+                eyeBrightenStrength: 0.66,
                 underEyeLiftStrength: 0.68,
                 faceSlimStrength: 0.62,
-                eyeEnlargeStrength: 0.18,
+                eyeEnlargeStrength: 0.16,
                 microContrast: 0.08
             )
         case .oxygenCool:
             return CameraBeautyRecipe(
                 smoothStrength: 0.68,
-                deYellowCoolShift: 0.88,
-                fairnessLift: 0.68,
-                blushStrength: 0.30,
+                deYellowCoolShift: 0.86,
+                fairnessLift: 0.66,
+                blushStrength: 0.28,
                 blushRGB: (0.96, 0.58, 0.68),
-                lipStrength: 0.38,
-                lipRGB: (0.88, 0.40, 0.48),
-                eyeBrightenStrength: 0.60,
+                lipStrength: 0.40,
+                lipRGB: (0.86, 0.38, 0.48),
+                eyeBrightenStrength: 0.62,
                 underEyeLiftStrength: 0.62,
                 faceSlimStrength: 0.56,
-                eyeEnlargeStrength: 0.12,
-                microContrast: 0.10
+                eyeEnlargeStrength: 0.11,
+                microContrast: 0.12
             )
         case .cinemaHD:
             return CameraBeautyRecipe(
-                smoothStrength: 0.36,
-                deYellowCoolShift: 0.34,
-                fairnessLift: 0.28,
-                blushStrength: 0.20,
+                smoothStrength: 0.38,
+                deYellowCoolShift: 0.36,
+                fairnessLift: 0.30,
+                blushStrength: 0.22,
                 blushRGB: (0.92, 0.52, 0.52),
-                lipStrength: 0.32,
-                lipRGB: (0.84, 0.32, 0.36),
-                eyeBrightenStrength: 0.70,
-                underEyeLiftStrength: 0.48,
+                lipStrength: 0.34,
+                lipRGB: (0.82, 0.34, 0.38),
+                eyeBrightenStrength: 0.72,
+                underEyeLiftStrength: 0.50,
                 faceSlimStrength: 0.44,
                 eyeEnlargeStrength: 0.08,
-                microContrast: 0.26
+                microContrast: 0.28
             )
         }
     }

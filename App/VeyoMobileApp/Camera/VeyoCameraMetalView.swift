@@ -97,13 +97,22 @@ public final class CameraMetalPreviewState: @unchecked Sendable {
         return (queue, ctx)
     }
 
-    private static func makePerfTag(isFront: Bool, grade: PhotoGradeSettings, beauty: CameraBeautySettings) -> String {
+    private static func makePerfTag(isFront: Bool, grade: PhotoGradeSettings, beauty: CameraBeautySettings, isHDR: Bool) -> String {
         let lens = isFront ? "front" : "back"
+        let lookTag: String = switch beauty.selectedLook {
+        case .clearGlow: "clear:"
+        case .porcelainFair: "fair:"
+        case .oxygenCool: "cool:"
+        case .cinemaHD: "hd:"
+        case nil: ""
+        }
         var parts: [String] = []
-        if beauty.isBeautyEnabled && beauty.beautyIntensity > 0.01 { parts.append("beauty") }
-        if beauty.isFaceSlimEnabled && beauty.faceSlimIntensity > 0.01 { parts.append("slim") }
+        if beauty.isBeautyEnabled && beauty.beautyIntensity > 0.01 { parts.append("skin") }
+        if beauty.isMakeupEnabled && beauty.makeupIntensity > 0.01 { parts.append("makeup") }
+        if beauty.isFaceSlimEnabled && beauty.faceSlimIntensity > 0.01 { parts.append("warp") }
         if grade.isEdited { parts.append("preset") }
-        return "\(lens)|\(parts.isEmpty ? "none" : parts.joined(separator: "+"))"
+        let mode = parts.isEmpty ? "none" : parts.joined(separator: "+")
+        return "\(lens)|\(lookTag)\(mode)|\(isHDR ? "HDR" : "SDR")"
     }
 
     public func resetFaceTracking() {
@@ -212,7 +221,7 @@ public final class CameraMetalPreviewState: @unchecked Sendable {
         isFrontCamera: Bool = false
     ) {
         let shouldRenderGPU = !isBypassingGrade && (grade.isEdited || beauty.isActive)
-        let perfTag = Self.makePerfTag(isFront: isFrontCamera, grade: grade, beauty: beauty)
+        let perfTag = Self.makePerfTag(isFront: isFrontCamera, grade: grade, beauty: beauty, isHDR: isHDREnabled)
         lock.lock()
         let wasEnabled = isPresetRenderingEnabled
         let tagChanged = (perfTag != activePerfTag)
@@ -1011,6 +1020,10 @@ public final class CameraFaceLandmarkTracker: @unchecked Sendable {
         func lerpPt(_ a: CGPoint, _ b: CGPoint) -> CGPoint {
             CGPoint(x: lerp(a.x, b.x), y: lerp(a.y, b.y))
         }
+        func lerpPoints(_ prev: [CGPoint], _ next: [CGPoint]) -> [CGPoint] {
+            guard prev.count == next.count, !next.isEmpty else { return next }
+            return zip(prev, next).map { lerpPt($0, $1) }
+        }
         let rect = CGRect(
             x: lerp(previous.faceRect.origin.x, next.faceRect.origin.x),
             y: lerp(previous.faceRect.origin.y, next.faceRect.origin.y),
@@ -1038,8 +1051,8 @@ public final class CameraFaceLandmarkTracker: @unchecked Sendable {
             mouthCenter: lerpPt(previous.mouthCenter, next.mouthCenter),
             mouthWidth: lerp(previous.mouthWidth, next.mouthWidth),
             mouthHeight: lerp(previous.mouthHeight, next.mouthHeight),
-            outerLipPoints: next.outerLipPoints,
-            innerLipPoints: next.innerLipPoints,
+            outerLipPoints: lerpPoints(previous.outerLipPoints, next.outerLipPoints),
+            innerLipPoints: lerpPoints(previous.innerLipPoints, next.innerLipPoints),
             timestamp: next.timestamp
         )
     }
@@ -1095,6 +1108,22 @@ private final class FaceSlimWarpKernelCache: @unchecked Sendable {
         return -u * (strengthPx * w);
     }
 
+    static inline float2 veyoEyeEnlargeOffset(float2 p, float2 center, float radius, float strength) {
+        if (strength <= 0.001f || radius <= 2.0f) {
+            return float2(0.0f);
+        }
+        float2 d = p - center;
+        float r2 = dot(d, d);
+        float rad2 = radius * radius;
+        if (r2 >= rad2) {
+            return float2(0.0f);
+        }
+        float q2 = r2 / rad2;
+        float oneMinusQ2 = 1.0f - q2;
+        float k = oneMinusQ2 * oneMinusQ2;
+        return -d * (strength * k);
+    }
+
     extern "C" {
         [[stitchable]] float2 veyoFaceSlimWarp(
             float4 leftCheek,
@@ -1103,6 +1132,8 @@ private final class FaceSlimWarpKernelCache: @unchecked Sendable {
             float4 rightJaw,
             float4 cheekRadiiAndStrength,
             float4 jawRadiiAndStrength,
+            float4 eyeCenters,
+            float4 eyeParams,
             coreimage::destination dest
         ) {
             float2 p = dest.coord();
@@ -1120,6 +1151,9 @@ private final class FaceSlimWarpKernelCache: @unchecked Sendable {
             offset += veyoDirectionalAnchorOffset(p, leftJaw.xy, leftJaw.zw, jawRIn, jawROut, jawRTan, jawRadiiAndStrength.z);
             offset += veyoDirectionalAnchorOffset(p, rightJaw.xy, rightJaw.zw, jawRIn, jawROut, jawRTan, jawRadiiAndStrength.w);
 
+            offset += veyoEyeEnlargeOffset(p, eyeCenters.xy, eyeParams.x, eyeParams.z);
+            offset += veyoEyeEnlargeOffset(p, eyeCenters.zw, eyeParams.y, eyeParams.w);
+
             return p + offset;
         }
     }
@@ -1135,6 +1169,185 @@ private final class FaceSlimWarpKernelCache: @unchecked Sendable {
                 .first
         }
         return cachedKernel
+    }
+}
+
+// MARK: - Inline Metal Beauty & Eye-Brighten Kernel Cache
+
+private final class BeautyMetalKernelCache: @unchecked Sendable {
+    static let shared = BeautyMetalKernelCache()
+
+    private let lock = NSLock()
+    private var didAttemptCompile = false
+    private var cachedSkinKernel: CIKernel?
+    private var cachedEyeKernel: CIColorKernel?
+
+    private static let metalSource = """
+    #include <CoreImage/CoreImage.h>
+    using namespace metal;
+
+    static inline float3 linearToPerceptual(float3 c) {
+        return pow(clamp(c, 0.0f, 1.0f), float3(1.0f / 2.2f));
+    }
+
+    static inline float3 perceptualToLinear(float3 g) {
+        return pow(clamp(g, 0.0f, 1.0f), float3(2.2f));
+    }
+
+    static inline float computeYCbCrSkinProb(float3 g) {
+        float luma = dot(g, float3(0.299f, 0.587f, 0.114f));
+        float cb = 128.0f + (-0.168736f * g.r - 0.331264f * g.g + 0.5f * g.b) * 255.0f;
+        float cr = 128.0f + (0.5f * g.r - 0.418688f * g.g - 0.081312f * g.b) * 255.0f;
+        float cbW = smoothstep(72.0f, 86.0f, cb) * (1.0f - smoothstep(118.0f, 134.0f, cb));
+        float crW = smoothstep(127.0f, 139.0f, cr) * (1.0f - smoothstep(166.0f, 180.0f, cr));
+        float lumaW = smoothstep(0.09f, 0.22f, luma);
+        return cbW * crW * lumaW;
+    }
+
+    extern "C" {
+        [[stitchable]] float4 veyoSkinBilateralBeauty(
+            coreimage::sampler src,
+            float4 params,       // x=smoothT, y=deYellowT, z=fairT, w=microContrast
+            float4 stepAndSigma, // x=stepPx, y=sigmaR, z=hasFace, w=unused
+            float4 faceOval,     // xy=faceCenterPx, z=radiusX, w=radiusY
+            coreimage::destination dest
+        ) {
+            float2 p = dest.coord();
+            float4 center = src.sample(src.transform(p));
+            float3 hdrExcess = max(center.rgb - float3(1.0f), float3(0.0f));
+            float3 gCenter = linearToPerceptual(center.rgb);
+
+            float faceWeight = 1.0f;
+            if (stepAndSigma.z > 0.5f) {
+                // Shift oval slightly downward to cover face + neck while keeping walls/clothing neutral.
+                float2 rel = p - float2(faceOval.x, faceOval.y - faceOval.w * 0.14f);
+                float rx = max(faceOval.z, 1.0f);
+                float ry = max(faceOval.w, 1.0f);
+                float d = length(float2(rel.x / rx, rel.y / ry));
+                faceWeight = 1.0f - smoothstep(0.72f, 1.55f, d);
+            }
+
+            float skinProb = computeYCbCrSkinProb(gCenter);
+            float skinMask = skinProb * faceWeight;
+            if (skinMask <= 0.02f) {
+                return center;
+            }
+
+            float smoothT = params.x;
+            float deYellowT = params.y;
+            float fairT = params.z;
+            float microContrast = params.w;
+            float stepPx = stepAndSigma.x;
+            float sigmaR = max(stepAndSigma.y, 0.02f);
+            float invTwoSigmaR2 = 0.5f / (sigmaR * sigmaR);
+
+            // 13-tap 2-ring edge-preserving bilateral filter (4 inner ortho + 4 mid diag + 4 outer ortho)
+            float3 accum = gCenter;
+            float wSum = 1.0f;
+            if (smoothT > 0.01f && stepPx > 0.25f) {
+                const float2 offsets[12] = {
+                    float2( 1.0f,  0.0f), float2(-1.0f,  0.0f),
+                    float2( 0.0f,  1.0f), float2( 0.0f, -1.0f),
+                    float2( 1.0f,  1.0f), float2(-1.0f,  1.0f),
+                    float2( 1.0f, -1.0f), float2(-1.0f, -1.0f),
+                    float2( 2.2f,  0.0f), float2(-2.2f,  0.0f),
+                    float2( 0.0f,  2.2f), float2( 0.0f, -2.2f)
+                };
+                const float spatialW[12] = {
+                    0.82f, 0.82f, 0.82f, 0.82f,
+                    0.56f, 0.56f, 0.56f, 0.56f,
+                    0.34f, 0.34f, 0.34f, 0.34f
+                };
+                for (int i = 0; i < 12; ++i) {
+                    float2 sp = p + offsets[i] * stepPx;
+                    float3 gs = linearToPerceptual(src.sample(src.transform(sp)).rgb);
+                    float3 diff = gs - gCenter;
+                    float rangeW = exp(-dot(diff, diff) * invTwoSigmaR2);
+                    float w = spatialW[i] * rangeW;
+                    accum += gs * w;
+                    wSum += w;
+                }
+            }
+            float3 gSmooth = accum / wSum;
+            float smoothMix = clamp(skinMask * (0.38f + 0.52f * smoothT), 0.0f, 0.92f);
+            float3 gOut = mix(gCenter, gSmooth, smoothMix);
+
+            // Skin-only porcelain shadow/midtone lift
+            float liftAmt = fairT * skinMask;
+            gOut += (0.20f * liftAmt) * gOut * (1.0f - gOut) * 1.45f + (0.026f * liftAmt) * (1.0f - gOut);
+
+            // Skin-only de-yellow & cool-rosy separation (background wall stays 100% color-accurate)
+            float dy = deYellowT * skinMask;
+            gOut.r += 0.014f * dy * (1.0f - gOut.r);
+            gOut.g -= 0.018f * dy * gOut.g;
+            gOut.b += 0.036f * dy * (1.0f - gOut.b);
+            float lumaOut = dot(gOut, float3(0.299f, 0.587f, 0.114f));
+            gOut = mix(float3(lumaOut), gOut, 1.0f - 0.10f * dy);
+
+            if (microContrast > 0.005f) {
+                float cAmt = microContrast * skinMask * 0.18f;
+                float3 sCurve = gOut * gOut * (3.0f - 2.0f * gOut);
+                gOut = mix(gOut, sCurve, cAmt);
+            }
+
+            float3 linearOut = perceptualToLinear(gOut) + hdrExcess;
+            return float4(linearOut, center.a);
+        }
+
+        [[stitchable]] float4 veyoEyeBrighten(
+            coreimage::sample_t s,
+            float4 eyeCenters,  // xy=leftEyePx, zw=rightEyePx
+            float4 eyeParams,   // x=radiusPx, y=strength, z=unused, w=unused
+            coreimage::destination dest
+        ) {
+            float strength = eyeParams.y;
+            float rad = max(eyeParams.x, 1.0f);
+            if (strength <= 0.005f) {
+                return s;
+            }
+            float2 p = dest.coord();
+            float dL = length(p - eyeCenters.xy) / rad;
+            float dR = length(p - eyeCenters.zw) / rad;
+            float d = min(dL, dR);
+            if (d >= 1.0f) {
+                return s;
+            }
+            float mask = (1.0f - smoothstep(0.35f, 1.0f, d)) * strength;
+
+            float3 hdrExcess = max(s.rgb - float3(1.0f), float3(0.0f));
+            float3 g = linearToPerceptual(s.rgb);
+            float luma = dot(g, float3(0.299f, 0.587f, 0.114f));
+
+            float scleraW = smoothstep(0.38f, 0.72f, luma);
+            float pupilW = 1.0f - smoothstep(0.08f, 0.30f, luma);
+            g += float3(0.06f, 0.065f, 0.085f) * (scleraW * mask);
+            g *= (1.0f - 0.14f * pupilW * mask);
+
+            return float4(perceptualToLinear(g) + hdrExcess, s.a);
+        }
+    }
+    """
+
+    private func compileIfNeededLocked() {
+        guard !didAttemptCompile else { return }
+        didAttemptCompile = true
+        guard let kernels = try? CIKernel.kernels(withMetalString: Self.metalSource) else { return }
+        cachedSkinKernel = kernels.first { $0.name == "veyoSkinBilateralBeauty" }
+        cachedEyeKernel = kernels.compactMap { $0 as? CIColorKernel }.first { $0.name == "veyoEyeBrighten" }
+    }
+
+    func skinBilateralKernel() -> CIKernel? {
+        lock.lock()
+        defer { lock.unlock() }
+        compileIfNeededLocked()
+        return cachedSkinKernel
+    }
+
+    func eyeBrightenKernel() -> CIColorKernel? {
+        lock.lock()
+        defer { lock.unlock() }
+        compileIfNeededLocked()
+        return cachedEyeKernel
     }
 }
 
@@ -1159,14 +1372,20 @@ public enum CameraBeautyProcessor {
 
         var output = input
 
-        // 1. One-Tap Face Slimming (Antigravity single-pass directional Metal CIWarpKernel with pose-adaptive attenuation)
+        // 1. One-Tap Face Slimming + Subtle Natural Eye Enlarge (single-pass Metal CIWarpKernel with pose attenuation)
         if settings.isFaceSlimEnabled, settings.faceSlimIntensity > 0.01, let face {
             let effectiveSlim = min(1.0, settings.faceSlimIntensity * masterScale * (0.55 + 0.65 * recipe.faceSlimStrength))
-            output = applyFaceSlimming(to: output, extent: extent, face: face, intensity: effectiveSlim)
+            let effectiveEyeEnlarge = min(0.22, settings.faceSlimIntensity * masterScale * recipe.eyeEnlargeStrength)
+            output = applyFaceSlimming(
+                to: output,
+                extent: extent,
+                face: face,
+                slimIntensity: effectiveSlim,
+                eyeEnlargeIntensity: effectiveEyeEnlarge
+            )
         }
 
-        // 2. Beauty v2 Skin Quality: 0.5x fast smoothing + De-Yellow Cool-Fair tone (no indoor yellowing, preserves eyes/hair)
-        // [Antigravity Upgrade Hook #1]: Replace smoothing pass with inline YCbCr skin-masked bilateral Metal CIColorKernel.
+        // 2. Beauty v2 Skin Quality: YCbCr skin-masked 13-tap bilateral Metal CIKernel + skin-only cool-fair/de-yellow
         if settings.isBeautyEnabled, settings.beautyIntensity > 0.01 {
             let beautyScale = min(1.0, settings.beautyIntensity * masterScale)
             output = applyPortraitBeauty(
@@ -1179,8 +1398,7 @@ public enum CameraBeautyProcessor {
             )
         }
 
-        // 3. Beauty v2 Micro-Makeup Layer: Under-eye lift, apple-cheek blush, water-gloss lip tint, eye brighten
-        // [Antigravity Upgrade Hook #2]: Upgrade lip mask to exact outer/inner lip polygon Metal shader.
+        // 3. Beauty v2 Micro-Makeup Layer: Under-eye lift, apple-cheek blush, teeth-safe polygon lip tint + water-gloss, live eye brighten
         if settings.isMakeupEnabled, settings.makeupIntensity > 0.01, let face {
             let makeupScale = min(1.0, settings.makeupIntensity * masterScale)
             output = applyLandmarkMicroMakeup(
@@ -1200,9 +1418,10 @@ public enum CameraBeautyProcessor {
         to image: CIImage,
         extent: CGRect,
         face: CameraTrackedFaceGeometry,
-        intensity: Double
+        slimIntensity: Double,
+        eyeEnlargeIntensity: Double
     ) -> CIImage {
-        let clampedIntensity = min(max(intensity, 0.0), 1.0)
+        let clampedIntensity = min(max(slimIntensity, 0.0), 1.0)
         let faceWidthPx = face.faceRect.width * extent.width
         let faceHeightPx = face.faceRect.height * extent.height
         let baseSize = max(faceWidthPx, faceHeightPx)
@@ -1240,8 +1459,17 @@ public enum CameraBeautyProcessor {
         let leftJawStr = baseJawDisp * face.leftSideWeight
         let rightJawStr = baseJawDisp * face.rightSideWeight
 
+        // Fused subtle eye enlargement inside the same single warp pass
+        let leftEyePx = toPixel(face.leftEyeCenter)
+        let rightEyePx = toPixel(face.rightEyeCenter)
+        let eyeRadPx = max(14.0, face.eyeRadius * extent.width * 1.45)
+        let clampedEye = min(max(eyeEnlargeIntensity, 0.0), 0.22)
+        let leftEyeStr = CGFloat(clampedEye) * face.leftSideWeight
+        let rightEyeStr = CGFloat(clampedEye) * face.rightSideWeight
+        let maxEyeDisp = max(leftEyeStr, rightEyeStr) * eyeRadPx
+
         let maxStr = max(max(leftCheekStr, rightCheekStr), max(leftJawStr, rightJawStr))
-        guard maxStr > 0.05 else { return image }
+        guard max(maxStr, maxEyeDisp) > 0.05 else { return image }
 
         let cheekRIn = max(24.0, halfFaceWidth * 0.80)
         let cheekROut = max(halfFaceWidth * 0.50, max(leftCheekStr, rightCheekStr) * 3.6)
@@ -1250,14 +1478,16 @@ public enum CameraBeautyProcessor {
 
         if let warpKernel = FaceSlimWarpKernelCache.shared.kernel() {
             let clamped = image.clampedToExtent()
-            let roiPad = maxStr + 4.0
+            let roiPad = max(maxStr, maxEyeDisp) + 4.0
             let args: [Any] = [
                 CIVector(x: leftCheekPx.x, y: leftCheekPx.y, z: cheekTarget.x, w: cheekTarget.y),
                 CIVector(x: rightCheekPx.x, y: rightCheekPx.y, z: cheekTarget.x, w: cheekTarget.y),
                 CIVector(x: leftJawPx.x, y: leftJawPx.y, z: jawTarget.x, w: jawTarget.y),
                 CIVector(x: rightJawPx.x, y: rightJawPx.y, z: jawTarget.x, w: jawTarget.y),
                 CIVector(x: cheekRIn, y: cheekROut, z: leftCheekStr, w: rightCheekStr),
-                CIVector(x: jawRIn, y: jawROut, z: leftJawStr, w: rightJawStr)
+                CIVector(x: jawRIn, y: jawROut, z: leftJawStr, w: rightJawStr),
+                CIVector(x: leftEyePx.x, y: leftEyePx.y, z: rightEyePx.x, w: rightEyePx.y),
+                CIVector(x: eyeRadPx, y: eyeRadPx, z: leftEyeStr, w: rightEyeStr)
             ]
             if let warped = warpKernel.apply(
                 extent: extent,
@@ -1310,7 +1540,40 @@ public enum CameraBeautyProcessor {
         let fairT = min(1.0, scale * recipe.fairnessLift)
         let clamped = image.clampedToExtent()
 
-        // Step A: 0.5x downsampled smoothing in preview (= 4x fewer pixels for smooth 60fps).
+        // Preferred path: single-pass inline Metal YCbCr skin-masked 13-tap bilateral filter + skin-only cool-fair de-yellow.
+        if let skinKernel = BeautyMetalKernelCache.shared.skinBilateralKernel() {
+            let minSide = min(extent.width, extent.height)
+            let stepPx = min(max(minSide * 0.0022, 1.4), 5.5)
+            let sigmaR = 0.055 + 0.045 * smoothT
+            let hasFace: CGFloat = face != nil ? 1.0 : 0.0
+            let ovalX = face.map { extent.origin.x + $0.faceRect.midX * extent.width } ?? extent.midX
+            let ovalY = face.map { extent.origin.y + $0.faceRect.midY * extent.height } ?? extent.midY
+            let ovalRx = face.map { max(24.0, $0.faceRect.width * extent.width * 0.82) } ?? extent.width
+            let ovalRy = face.map { max(28.0, $0.faceRect.height * extent.height * 0.95) } ?? extent.height
+            let roiPad = ceil(stepPx * 2.35) + 2.0
+
+            if var result = skinKernel.apply(
+                extent: extent,
+                roiCallback: { _, rect in rect.insetBy(dx: -roiPad, dy: -roiPad) },
+                arguments: [
+                    clamped,
+                    CIVector(x: smoothT, y: deYellowT, z: fairT, w: recipe.microContrast * scale),
+                    CIVector(x: stepPx, y: sigmaR, z: hasFace, w: 0),
+                    CIVector(x: ovalX, y: ovalY, z: ovalRx, w: ovalRy)
+                ]
+            )?.cropped(to: extent) {
+                if !isPreview && recipe.microContrast > 0.05 {
+                    let sharpen = CIFilter.sharpenLuminance()
+                    sharpen.inputImage = result
+                    sharpen.sharpness = Float(0.18 + 0.16 * recipe.microContrast * scale)
+                    sharpen.radius = 1.3
+                    result = (sharpen.outputImage ?? result).cropped(to: extent)
+                }
+                return result
+            }
+        }
+
+        // Fallback CoreImage path if dynamic stitchable Metal libraries are unavailable.
         let smoothingScale: CGFloat = isPreview ? 0.5 : 0.75
         let invScale = 1.0 / smoothingScale
         let downsampled = clamped.transformed(by: CGAffineTransform(scaleX: smoothingScale, y: smoothingScale))
@@ -1443,36 +1706,212 @@ public enum CameraBeautyProcessor {
             working = compositeRadialSoftLight(over: working, extent: extent, center: toPixel(face.rightBlushCenter), innerRadius: blushRad * 0.18, outerRadius: blushRad, color: blushColor)
         }
 
-        // 3C. Water-gloss natural lip tint anchored to Vision outerLips bounds
+        // 3C. Teeth-safe feathered polygon lip tint + subtle lower-lip water-gloss highlight
         let lipT = min(1.0, scale * recipe.lipStrength)
         if lipT > 0.02 {
-            let mouthPx = toPixel(face.mouthCenter)
-            let mouthW = max(16.0, face.mouthWidth * extent.width)
-            let mouthH = max(8.0, face.mouthHeight * extent.height)
             let lipColor = CIColor(
                 red: CGFloat(recipe.lipRGB.0),
                 green: CGFloat(recipe.lipRGB.1),
                 blue: CGFloat(recipe.lipRGB.2),
-                alpha: CGFloat(0.46 * lipT)
+                alpha: CGFloat(0.54 * lipT)
             )
-            working = compositeEllipticalSoftLight(over: working, extent: extent, center: mouthPx, radiusX: mouthW * 0.56, radiusY: mouthH * 0.62, color: lipColor)
+            if face.outerLipPoints.count >= 4,
+               let lipMaskResult = buildFeatheredLipMask(
+                outerPoints: face.outerLipPoints,
+                innerPoints: face.innerLipPoints,
+                mouthWidth: face.mouthWidth,
+                mouthHeight: face.mouthHeight,
+                extent: extent
+               ) {
+                // Soft-light tint + restrained direct translucent tint strictly inside the lip polygon
+                let solidLip = CIImage(color: lipColor).cropped(to: extent)
+                let softBlend = CIFilter.softLightBlendMode()
+                softBlend.inputImage = solidLip
+                softBlend.backgroundImage = working
+                var tinted = (softBlend.outputImage ?? working).cropped(to: extent)
+
+                let directTint = CIImage(color: CIColor(
+                    red: lipColor.red,
+                    green: lipColor.green,
+                    blue: lipColor.blue,
+                    alpha: CGFloat(0.14 * lipT)
+                )).cropped(to: extent)
+                tinted = directTint.composited(over: tinted).cropped(to: extent)
+
+                let maskBlend = CIFilter.blendWithMask()
+                maskBlend.inputImage = tinted
+                maskBlend.backgroundImage = working
+                maskBlend.maskImage = lipMaskResult.mask
+                working = (maskBlend.outputImage ?? working).cropped(to: extent)
+
+                // Subtle lower-lip water-gloss specular highlight masked strictly inside lips
+                let mouthW = max(16.0, face.mouthWidth * extent.width)
+                let mouthH = max(8.0, face.mouthHeight * extent.height)
+                let glossGrad = CIFilter.radialGradient()
+                glossGrad.center = .zero
+                glossGrad.radius0 = 0.0
+                glossGrad.radius1 = 1.0
+                glossGrad.color0 = CIColor(red: 1.0, green: 0.98, blue: 1.0, alpha: CGFloat(0.24 * lipT))
+                glossGrad.color1 = CIColor(red: 1.0, green: 0.98, blue: 1.0, alpha: 0.0)
+                if let unitGloss = glossGrad.outputImage {
+                    let gx = max(4.0, mouthW * 0.24)
+                    let gy = max(2.5, mouthH * 0.16)
+                    let glossTransform = CGAffineTransform(
+                        translationX: lipMaskResult.highlightCenter.x,
+                        y: lipMaskResult.highlightCenter.y
+                    ).scaledBy(x: gx, y: gy)
+                    let glossOverlay = unitGloss.transformed(by: glossTransform).cropped(to: extent)
+                    let screen = CIFilter.screenBlendMode()
+                    screen.inputImage = glossOverlay
+                    screen.backgroundImage = working
+                    if let glossed = screen.outputImage?.cropped(to: extent) {
+                        let glossMaskBlend = CIFilter.blendWithMask()
+                        glossMaskBlend.inputImage = glossed
+                        glossMaskBlend.backgroundImage = working
+                        glossMaskBlend.maskImage = lipMaskResult.mask
+                        working = (glossMaskBlend.outputImage ?? working).cropped(to: extent)
+                    }
+                }
+            } else {
+                let mouthPx = toPixel(face.mouthCenter)
+                let mouthW = max(16.0, face.mouthWidth * extent.width)
+                let mouthH = max(8.0, face.mouthHeight * extent.height)
+                working = compositeEllipticalSoftLight(over: working, extent: extent, center: mouthPx, radiusX: mouthW * 0.56, radiusY: mouthH * 0.62, color: lipColor)
+            }
         }
 
-        // 3D. Eye crispness & catchlight lift (kept ultra-light in preview; full unsharp mask on still capture)
+        // 3D. Live sclera/pupil eye brightening (single-pass Metal CIColorKernel) + still-capture unsharp crispness
         let eyeT = min(1.0, scale * recipe.eyeBrightenStrength)
-        if eyeT > 0.02 && !isPreview {
-            let crisp = CIFilter.unsharpMask()
-            crisp.inputImage = working
-            crisp.intensity = Float(0.42 * eyeT)
-            crisp.radius = 1.6
-            if let crispedEyes = crisp.outputImage?.cropped(to: extent) {
-                let eyeRad = Float(max(12, face.eyeRadius * extent.width * 1.15))
-                working = blendLocalizedCircle(foreground: crispedEyes, background: working, extent: extent, center: toPixel(face.leftEyeCenter), radius: eyeRad)
-                working = blendLocalizedCircle(foreground: crispedEyes, background: working, extent: extent, center: toPixel(face.rightEyeCenter), radius: eyeRad)
+        if eyeT > 0.02 {
+            let leftEyePx = toPixel(face.leftEyeCenter)
+            let rightEyePx = toPixel(face.rightEyeCenter)
+            let eyeRad = max(12.0, face.eyeRadius * extent.width * 1.15)
+            if let eyeKernel = BeautyMetalKernelCache.shared.eyeBrightenKernel(),
+               let brightened = eyeKernel.apply(
+                extent: extent,
+                arguments: [
+                    working,
+                    CIVector(x: leftEyePx.x, y: leftEyePx.y, z: rightEyePx.x, w: rightEyePx.y),
+                    CIVector(x: eyeRad, y: eyeT, z: 0, w: 0)
+                ]
+               ) {
+                working = brightened.cropped(to: extent)
+            }
+            if !isPreview {
+                let crisp = CIFilter.unsharpMask()
+                crisp.inputImage = working
+                crisp.intensity = Float(0.36 * eyeT)
+                crisp.radius = 1.5
+                if let crispedEyes = crisp.outputImage?.cropped(to: extent) {
+                    working = blendLocalizedCircle(foreground: crispedEyes, background: working, extent: extent, center: leftEyePx, radius: Float(eyeRad))
+                    working = blendLocalizedCircle(foreground: crispedEyes, background: working, extent: extent, center: rightEyePx, radius: Float(eyeRad))
+                }
             }
         }
 
         return working.cropped(to: extent)
+    }
+
+    private static func buildFeatheredLipMask(
+        outerPoints: [CGPoint],
+        innerPoints: [CGPoint],
+        mouthWidth: CGFloat,
+        mouthHeight: CGFloat,
+        extent: CGRect
+    ) -> (mask: CIImage, highlightCenter: CGPoint)? {
+        guard outerPoints.count >= 4 else { return nil }
+        let pxOuter = outerPoints.map {
+            CGPoint(x: extent.origin.x + $0.x * extent.width, y: extent.origin.y + $0.y * extent.height)
+        }
+        guard let minX = pxOuter.map(\.x).min(),
+              let maxX = pxOuter.map(\.x).max(),
+              let minY = pxOuter.map(\.y).min(),
+              let maxY = pxOuter.map(\.y).max() else {
+            return nil
+        }
+
+        let padX = max(6.0, (maxX - minX) * 0.18)
+        let padY = max(6.0, (maxY - minY) * 0.30)
+        let rawBounds = CGRect(
+            x: minX - padX,
+            y: minY - padY,
+            width: (maxX - minX) + padX * 2.0,
+            height: (maxY - minY) + padY * 2.0
+        )
+        let bounds = rawBounds.intersection(extent)
+        guard !bounds.isNull, bounds.width > 4, bounds.height > 4 else { return nil }
+
+        let texSize = 128
+        guard let ctx = CGContext(
+            data: nil,
+            width: texSize,
+            height: texSize,
+            bitsPerComponent: 8,
+            bytesPerRow: texSize,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else {
+            return nil
+        }
+
+        ctx.setFillColor(gray: 0.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: texSize, height: texSize))
+
+        func mapPoint(_ p: CGPoint) -> CGPoint {
+            CGPoint(
+                x: (p.x - bounds.origin.x) / bounds.width * CGFloat(texSize),
+                y: (p.y - bounds.origin.y) / bounds.height * CGFloat(texSize)
+            )
+        }
+
+        // Fill outer lip contour white
+        ctx.beginPath()
+        let firstOuter = mapPoint(pxOuter[0])
+        ctx.move(to: firstOuter)
+        for pt in pxOuter.dropFirst() {
+            ctx.addLine(to: mapPoint(pt))
+        }
+        ctx.closePath()
+        ctx.setFillColor(gray: 1.0, alpha: 1.0)
+        ctx.fillPath()
+
+        // Subtract inner lip opening when smiling with open mouth so teeth stay 100% un-tinted
+        if innerPoints.count >= 3 {
+            let innerYs = innerPoints.map(\.y)
+            let innerH = (innerYs.max() ?? 0) - (innerYs.min() ?? 0)
+            let mouthAspect = mouthHeight / max(0.001, mouthWidth)
+            let isOpenMouth = (mouthAspect > 0.30) || (innerH > mouthHeight * 0.16)
+            if isOpenMouth {
+                let pxInner = innerPoints.map {
+                    CGPoint(x: extent.origin.x + $0.x * extent.width, y: extent.origin.y + $0.y * extent.height)
+                }
+                ctx.beginPath()
+                ctx.move(to: mapPoint(pxInner[0]))
+                for pt in pxInner.dropFirst() {
+                    ctx.addLine(to: mapPoint(pt))
+                }
+                ctx.closePath()
+                ctx.setFillColor(gray: 0.0, alpha: 1.0)
+                ctx.fillPath()
+            }
+        }
+
+        guard let cgMask = ctx.makeImage() else { return nil }
+        let texRect = CGRect(x: 0, y: 0, width: texSize, height: texSize)
+        let blurred = CIImage(cgImage: cgMask)
+            .clampedToExtent()
+            .applyingGaussianBlur(sigma: 2.5)
+            .cropped(to: texRect)
+        let placed = blurred.transformed(
+            by: CGAffineTransform(translationX: bounds.origin.x, y: bounds.origin.y)
+                .scaledBy(x: bounds.width / CGFloat(texSize), y: bounds.height / CGFloat(texSize))
+        )
+        let fullMask = placed.composited(over: CIImage(color: .black).cropped(to: extent)).cropped(to: extent)
+
+        // Position lower-lip gloss slightly below mouth center toward lower lip midpoint
+        let midX = (minX + maxX) * 0.5
+        let highlightY = minY + (maxY - minY) * 0.24
+        return (mask: fullMask, highlightCenter: CGPoint(x: midX, y: highlightY))
     }
 
     private static func compositeRadialSoftLight(

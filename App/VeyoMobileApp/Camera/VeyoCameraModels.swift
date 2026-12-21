@@ -174,6 +174,7 @@ public struct CameraZoomPreset: Identifiable, Hashable, Sendable {
 
 /// Simulated / depth-assisted portrait aperture stops (when device supports depth data delivery).
 public enum CameraApertureStop: Double, CaseIterable, Identifiable, Sendable {
+    case auto = 0.0
     case f1_4 = 1.4
     case f1_8 = 1.8
     case f2_0 = 2.0
@@ -184,8 +185,26 @@ public enum CameraApertureStop: Double, CaseIterable, Identifiable, Sendable {
 
     public var id: Double { rawValue }
 
+    public var isAuto: Bool {
+        self == .auto
+    }
+
+    public var numericStop: Double? {
+        self == .auto ? nil : rawValue
+    }
+
     public var label: String {
-        String(format: "f/%.1f", rawValue)
+        switch self {
+        case .auto: "自动"
+        default: String(format: "f/%.1f", rawValue)
+        }
+    }
+
+    public var compactLabel: String {
+        switch self {
+        case .auto: "自动"
+        default: String(format: "%.1f", rawValue)
+        }
     }
 }
 

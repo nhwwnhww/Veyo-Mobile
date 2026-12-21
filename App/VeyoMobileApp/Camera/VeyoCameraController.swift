@@ -1220,7 +1220,7 @@ public final class VeyoCameraController {
             reconfigureOutputs()
         }
     }
-    public var selectedApertureStop: CameraApertureStop = .f2_0
+    public var selectedApertureStop: CameraApertureStop = .auto
 
     // Pro manual parameters
     public var activeProParameter: CameraProParameter = .ev
@@ -1963,7 +1963,7 @@ public final class VeyoCameraController {
         let chosenFlash = flashMode
         let chosenHDR = isHDREnabled
         let chosenDepth = isPortraitDepthEnabled && supportsPortraitDepth && chosenFormat == .heif
-        let chosenAperture = chosenDepth ? selectedApertureStop.rawValue : nil
+        let chosenAperture = chosenDepth ? selectedApertureStop.numericStop : nil
         let targetProject = targetProjectID ?? viewModel.ensureDefaultCameraProject().id
         let exportCfg = viewModel.exportConfig
 
@@ -2090,7 +2090,11 @@ public final class VeyoCameraController {
 
         var badgeParts: [String] = [payload.format == .raw ? "ProRAW" : payload.format.shortLabel]
         if payload.isHDR { badgeParts.append("HDR") }
-        if let f = payload.apertureStop { badgeParts.append(String(format: "f/%.1f", f)) }
+        if let f = payload.apertureStop {
+            badgeParts.append(String(format: "f/%.1f", f))
+        } else if payload.isDepthIncluded {
+            badgeParts.append("f/自动")
+        }
         if didBakeBeauty {
             if let look = beauty.selectedLook {
                 badgeParts.append(look.title)

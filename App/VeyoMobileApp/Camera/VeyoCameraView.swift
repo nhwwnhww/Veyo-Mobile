@@ -204,7 +204,7 @@ struct VeyoCameraView: View {
     }
 
     private var rightSideToolRail: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 10) {
             // Flip Camera
             rightRailButton(icon: "arrow.triangle.2.circlepath", label: "翻转") {
                 controller.toggleFrontBackCamera()
@@ -227,17 +227,17 @@ struct VeyoCameraView: View {
 
             // Hold-to-Compare A/B Original (visible whenever beauty or preset is active)
             if controller.hasActiveBeautyEffects || controller.selectedPresetID != nil {
-                VStack(spacing: 3) {
+                VStack(spacing: 4) {
                     Image(systemName: controller.isHoldingOriginalPreview ? "eye.slash.fill" : "eye.fill")
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.system(size: 20, weight: .semibold))
                         .foregroundStyle(controller.isHoldingOriginalPreview ? VeyoTheme.ratingStar : VeyoTheme.accent)
                         .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
                     Text(controller.isHoldingOriginalPreview ? "原图" : "对比")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.92))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.94))
                         .shadow(color: .black.opacity(0.65), radius: 2, y: 1)
                 }
-                .frame(width: 40)
+                .frame(minWidth: 52, minHeight: 48)
                 .contentShape(Rectangle())
                 .onLongPressGesture(minimumDuration: 0.05, pressing: { pressing in
                     controller.setHoldingOriginalPreview(pressing)
@@ -298,23 +298,24 @@ struct VeyoCameraView: View {
                         .disabled(!supported)
                     }
                 } label: {
-                    VStack(spacing: 3) {
+                    VStack(spacing: 4) {
                         Text(controller.captureFormat.shortLabel)
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
                             .foregroundStyle(controller.captureFormat == .raw ? VeyoTheme.ratingStar : .white)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 3)
-                            .background(Color.black.opacity(0.36), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3.5)
+                            .background(Color.black.opacity(0.38), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .stroke(controller.captureFormat == .raw ? VeyoTheme.ratingStar.opacity(0.85) : .white.opacity(0.28), lineWidth: 0.8)
+                                    .stroke(controller.captureFormat == .raw ? VeyoTheme.ratingStar.opacity(0.85) : .white.opacity(0.3), lineWidth: 0.85)
                             )
                         Text("格式")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.88))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.9))
                             .shadow(color: .black.opacity(0.65), radius: 2, y: 1)
                     }
-                    .frame(width: 40)
+                    .frame(minWidth: 52, minHeight: 48)
+                    .contentShape(Rectangle())
                 }
 
                 // HDR
@@ -339,17 +340,19 @@ struct VeyoCameraView: View {
                     isRightRailExpanded.toggle()
                 }
             } label: {
-                VStack(spacing: 2) {
+                VStack(spacing: 3) {
                     Image(systemName: isRightRailExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.9))
-                        .frame(width: 26, height: 26)
-                        .background(Color.black.opacity(0.38), in: Circle())
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .frame(width: 32, height: 32)
+                        .background(Color.black.opacity(0.42), in: Circle())
                     Text(isRightRailExpanded ? "收起" : "更多")
-                        .font(.system(size: 9, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.82))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.86))
                         .shadow(color: .black.opacity(0.65), radius: 2, y: 1)
                 }
+                .frame(minWidth: 52, minHeight: 48)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
@@ -364,17 +367,18 @@ struct VeyoCameraView: View {
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            VStack(spacing: 3) {
+            VStack(spacing: 4) {
                 Image(systemName: icon)
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.system(size: 21, weight: .semibold))
                     .foregroundStyle(tint ?? (isHighlighted ? VeyoTheme.accent : .white))
                     .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
                 Text(label)
-                    .font(.system(size: 10, weight: isHighlighted ? .bold : .medium))
-                    .foregroundStyle(isHighlighted ? VeyoTheme.accent : .white.opacity(0.9))
+                    .font(.system(size: 11, weight: isHighlighted ? .bold : .medium))
+                    .foregroundStyle(isHighlighted ? VeyoTheme.accent : .white.opacity(0.92))
                     .shadow(color: .black.opacity(0.65), radius: 2, y: 1)
             }
-            .frame(width: 40)
+            .frame(minWidth: 52, minHeight: 48)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -438,7 +442,7 @@ struct VeyoCameraView: View {
                         Image(systemName: "f.cursive")
                             .font(.system(size: 14, weight: .bold))
                         if controller.isPortraitDepthEnabled {
-                            Text(String(format: "%.1f", controller.selectedApertureStop.rawValue))
+                            Text(controller.selectedApertureStop.compactLabel)
                                 .font(.system(size: 9, weight: .bold, design: .monospaced))
                         }
                     }
@@ -983,7 +987,7 @@ private struct CameraProTelemetryBadgeView: View {
     var body: some View {
         let t = controller.telemetry
         HStack(spacing: 6) {
-            Text(controller.isPortraitDepthEnabled ? controller.selectedApertureStop.label : t.formattedAperture)
+            Text((controller.isPortraitDepthEnabled && !controller.selectedApertureStop.isAuto) ? controller.selectedApertureStop.label : t.formattedAperture)
             Text("ISO \(Int(t.iso.rounded()))")
             Text(t.formattedShutter)
             Text("\(Int(t.whiteBalanceKelvin.rounded()))K")

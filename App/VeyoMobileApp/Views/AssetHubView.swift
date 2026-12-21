@@ -481,7 +481,7 @@ struct AssetHubView: View {
                                     Text(preset.name)
                                         .font(.system(size: 14, weight: .semibold))
                                         .foregroundStyle(VeyoTheme.textPrimary)
-                                    Text(preset.category.displayName)
+                                    Text(preset.subtitle.isEmpty ? "自定义照片预设" : preset.subtitle)
                                         .font(.system(size: 11))
                                         .foregroundStyle(VeyoTheme.textSecondary)
                                 }

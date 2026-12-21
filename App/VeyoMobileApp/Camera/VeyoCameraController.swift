@@ -1108,6 +1108,34 @@ private final class CameraSessionEngine: NSObject, AVCaptureVideoDataOutputSampl
     }
 }
 
+// MARK: - Non-Isolated CoreMotion Horizon Bridge
+
+private final class CameraMotionBridge: @unchecked Sendable {
+    private let motionManager = CMMotionManager()
+    private let motionQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.veyo.mobile.camera.motion"
+        q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .utility
+        return q
+    }()
+
+    func start(onRollDegrees: @escaping @Sendable (Double) -> Void) {
+        guard motionManager.isDeviceMotionAvailable, !motionManager.isDeviceMotionActive else { return }
+        motionManager.deviceMotionUpdateInterval = 1.0 / 20.0
+        motionManager.startDeviceMotionUpdates(to: motionQueue) { motion, _ in
+            guard let motion else { return }
+            let g = motion.gravity
+            let degrees = atan2(g.x, -g.y) * 180.0 / .pi
+            onRollDegrees(degrees)
+        }
+    }
+
+    func stop() {
+        motionManager.stopDeviceMotionUpdates()
+    }
+}
+
 // MARK: - MainActor Observable Camera Controller
 
 @MainActor
@@ -1246,14 +1274,7 @@ public final class VeyoCameraController {
     public let previewLayer: AVCaptureVideoPreviewLayer
     @ObservationIgnored private let engine: CameraSessionEngine
     @ObservationIgnored private let photoEngine: PhotoEngine
-    @ObservationIgnored private let motionManager = CMMotionManager()
-    @ObservationIgnored private let motionQueue: OperationQueue = {
-        let q = OperationQueue()
-        q.name = "com.veyo.mobile.camera.motion"
-        q.maxConcurrentOperationCount = 1
-        q.qualityOfService = .utility
-        return q
-    }()
+    @ObservationIgnored private let motionBridge = CameraMotionBridge()
     @ObservationIgnored private var focusHideTask: Task<Void, Never>?
     @ObservationIgnored private var statusDismissTask: Task<Void, Never>?
     @ObservationIgnored private var deferredSetupTask: Task<Void, Never>?
@@ -1452,7 +1473,7 @@ public final class VeyoCameraController {
         deferredSetupTask = nil
         previewState.setActive(false, presetRenderingEnabled: false)
         engine.stop()
-        motionManager.stopDeviceMotionUpdates()
+        motionBridge.stop()
         focusHideTask?.cancel()
         statusDismissTask?.cancel()
     }
@@ -1464,7 +1485,7 @@ public final class VeyoCameraController {
             isSessionStartInFlight = false
             previewState.setActive(false, presetRenderingEnabled: false)
             engine.stop()
-            motionManager.stopDeviceMotionUpdates()
+            motionBridge.stop()
         case .active:
             guard isAuthorized else { return }
             isSessionStartInFlight = true
@@ -1971,7 +1992,7 @@ public final class VeyoCameraController {
         }
     }
 
-    private func saveOriginalToPhotos(
+    private nonisolated func saveOriginalToPhotos(
         stillData: Data,
         liveMovieURL: URL?,
         filename: String,
@@ -2018,14 +2039,8 @@ public final class VeyoCameraController {
     // MARK: - CoreMotion Horizon Level (Background Queue)
 
     private func updateMotionTracking() {
-        if showLevel && isViewActive && motionManager.isDeviceMotionAvailable {
-            guard !motionManager.isDeviceMotionActive else { return }
-            motionManager.deviceMotionUpdateInterval = 1.0 / 20.0
-            motionManager.startDeviceMotionUpdates(to: motionQueue) { [weak self] motion, _ in
-                guard let motion else { return }
-                let g = motion.gravity
-                let angleRad = atan2(g.x, -g.y)
-                let degrees = angleRad * 180.0 / .pi
+        if showLevel && isViewActive {
+            motionBridge.start { [weak self] degrees in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     if abs(self.rollDegrees - degrees) >= 0.45 {
@@ -2034,7 +2049,7 @@ public final class VeyoCameraController {
                 }
             }
         } else {
-            motionManager.stopDeviceMotionUpdates()
+            motionBridge.stop()
             rollDegrees = 0
         }
     }

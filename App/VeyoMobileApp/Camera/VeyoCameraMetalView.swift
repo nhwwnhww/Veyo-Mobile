@@ -422,7 +422,6 @@ final class CameraDualPathViewfinderView: UIView {
     private let previewState: CameraMetalPreviewState
     private var showsPresetOverlay: Bool = false
     private var didNotifyMount: Bool = false
-    private var didApplyInitialRotation: Bool = false
     private var onViewfinderMounted: (() -> Void)?
 
     init(
@@ -454,7 +453,9 @@ final class CameraDualPathViewfinderView: UIView {
             previewLayer.removeFromSuperlayer()
             layer.insertSublayer(previewLayer, at: 0)
         }
-        previewLayer.videoGravity = .resizeAspectFill
+        if previewLayer.videoGravity != .resizeAspectFill {
+            previewLayer.videoGravity = .resizeAspectFill
+        }
         CATransaction.commit()
 
         metalView.isUserInteractionEnabled = false
@@ -513,12 +514,6 @@ final class CameraDualPathViewfinderView: UIView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         previewLayer.frame = bounds
-        if !didApplyInitialRotation, let conn = previewLayer.connection {
-            if conn.isVideoRotationAngleSupported(90), conn.videoRotationAngle != 90 {
-                conn.videoRotationAngle = 90
-            }
-            didApplyInitialRotation = true
-        }
         CATransaction.commit()
 
         metalView.frame = bounds

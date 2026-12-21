@@ -330,14 +330,20 @@ public final class CanonMonitorController {
                         preferHTTPS: useHTTPS
                     )
                     try Task.checkCancellation()
-                    try await self.ccapiClient.startLiveView(size: "medium")
                     self.connectionState = .connected(result.info)
-                    self.showToast("已连接 \(result.info.productName) (\(result.endpoint.scheme.uppercased()):\(result.endpoint.port))")
 
                     if let initialSettings = try? await self.ccapiClient.fetchShootingSettings() {
                         self.telemetry = initialSettings
                     }
                     self.startSettingsPolling()
+
+                    do {
+                        try await self.ccapiClient.startLiveView(size: "medium")
+                        self.showToast("已连接 \(result.info.productName) (\(result.endpoint.scheme.uppercased()):\(result.endpoint.port))")
+                    } catch {
+                        // Camera may still be on the Wi-Fi menu screen; keep connected and retry liveview smoothly.
+                        self.showToast("已连上 \(result.info.productName)，请轻按快门退出机身菜单开启实时取景")
+                    }
                     await self.runCCAPILiveViewLoop()
 
                 case .ptpip:
@@ -476,11 +482,14 @@ public final class CanonMonitorController {
                 return
             } catch {
                 consecutiveErrors += 1
-                if consecutiveErrors >= 8 {
+                if consecutiveErrors == 3 || consecutiveErrors == 8 {
+                    try? await ccapiClient.startLiveView(size: "medium")
+                }
+                if consecutiveErrors >= 15 {
                     connectionState = .error("实时取景中断：\(error.localizedDescription)")
                     return
                 }
-                try? await Task.sleep(for: .milliseconds(180))
+                try? await Task.sleep(for: .milliseconds(450))
             }
         }
     }

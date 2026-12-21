@@ -164,6 +164,7 @@ public actor CanonCCAPIClient {
     private var activeEndpoint: ResolvedCCAPIEndpoint?
     private var apiVersionPrefix: String = "ver100"
     private var contentsVersionPrefix: String = "ver110"
+    private var advertisedPaths: [String] = []
 
     public init() {
         let del = CanonCCAPISessionDelegate()
@@ -197,26 +198,40 @@ public actor CanonCCAPIClient {
                 var req = URLRequest(url: rootURL)
                 req.timeoutInterval = 3.0
                 let (rootData, rootResp) = try await session.data(for: req)
-                try validateHTTP(rootResp, data: rootData)
+                try validateHTTP(rootResp, data: rootData, path: "/ccapi")
 
                 self.activeEndpoint = candidate
                 var supportedVersions: [String] = []
+                var discoveredPaths: [String] = []
                 if let json = try? JSONSerialization.jsonObject(with: rootData) as? [String: Any] {
                     supportedVersions = Array(json.keys).sorted()
+                    for ver in supportedVersions {
+                        if let entries = json[ver] as? [[String: Any]] {
+                            for entry in entries {
+                                if let p = entry["path"] as? String {
+                                    discoveredPaths.append(p)
+                                } else if let u = entry["url"] as? String, let parsed = URL(string: u), !parsed.path.isEmpty {
+                                    discoveredPaths.append(parsed.path)
+                                }
+                            }
+                        }
+                    }
                     if supportedVersions.contains("ver120") {
                         contentsVersionPrefix = "ver120"
                     } else if supportedVersions.contains("ver110") {
                         contentsVersionPrefix = "ver110"
                     } else {
-                        contentsVersionPrefix = "ver100"
+                        contentsVersionPrefix = supportedVersions.last ?? "ver100"
                     }
                     apiVersionPrefix = supportedVersions.contains("ver100") ? "ver100" : (supportedVersions.first ?? "ver100")
                 }
+                self.advertisedPaths = discoveredPaths
 
                 var productName = "Canon EOS (CCAPI)"
                 var firmware = ""
                 var serial = ""
-                if let infoURL = try? candidate.makeURL(path: "/ccapi/\(apiVersionPrefix)/deviceinformation"),
+                let infoPath = resolvePath(suffix: "/deviceinformation")
+                if let infoURL = try? candidate.makeURL(path: infoPath),
                    let (infoData, infoResp) = try? await session.data(from: infoURL),
                    (infoResp as? HTTPURLResponse)?.statusCode == 200,
                    let infoJSON = try? JSONSerialization.jsonObject(with: infoData) as? [String: Any] {
@@ -226,7 +241,8 @@ public actor CanonCCAPIClient {
                 }
 
                 var battery = "—"
-                if let batURL = try? candidate.makeURL(path: "/ccapi/\(apiVersionPrefix)/devicestatus/battery"),
+                let batPath = resolvePath(suffix: "/devicestatus/battery")
+                if let batURL = try? candidate.makeURL(path: batPath),
                    let (batData, batResp) = try? await session.data(from: batURL),
                    (batResp as? HTTPURLResponse)?.statusCode == 200,
                    let batJSON = try? JSONSerialization.jsonObject(with: batData) as? [String: Any],
@@ -252,6 +268,16 @@ public actor CanonCCAPIClient {
         }
 
         throw lastError
+    }
+
+    private func resolvePath(suffix: String, fallbackVersion: String? = nil) -> String {
+        let normalizedSuffix = suffix.hasPrefix("/") ? suffix : "/\(suffix)"
+        let matches = advertisedPaths.filter { $0.hasSuffix(normalizedSuffix) }.sorted()
+        if let best = matches.last {
+            return best
+        }
+        let ver = fallbackVersion ?? apiVersionPrefix
+        return "/ccapi/\(ver)\(normalizedSuffix)"
     }
 
     private func buildCandidateEndpoints(
@@ -372,7 +398,8 @@ public actor CanonCCAPIClient {
 
     public func startLiveView(size: String = "medium") async throws {
         let ep = try requireEndpoint()
-        let url = try ep.makeURL(path: "/ccapi/\(apiVersionPrefix)/shooting/liveview")
+        let path = resolvePath(suffix: "/shooting/liveview")
+        let url = try ep.makeURL(path: path)
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -382,12 +409,13 @@ public actor CanonCCAPIClient {
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         let (data, response) = try await session.data(for: request)
-        try validateHTTP(response, data: data)
+        try validateHTTP(response, data: data, path: path)
     }
 
     public func stopLiveView() async {
+        let path = resolvePath(suffix: "/shooting/liveview")
         guard let ep = activeEndpoint,
-              let url = try? ep.makeURL(path: "/ccapi/\(apiVersionPrefix)/shooting/liveview") else { return }
+              let url = try? ep.makeURL(path: path) else { return }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -401,11 +429,12 @@ public actor CanonCCAPIClient {
 
     public func fetchLiveViewFrame() async throws -> Data {
         let ep = try requireEndpoint()
-        let url = try ep.makeURL(path: "/ccapi/\(apiVersionPrefix)/shooting/liveview/flip")
+        let path = resolvePath(suffix: "/shooting/liveview/flip")
+        let url = try ep.makeURL(path: path)
         var request = URLRequest(url: url)
         request.timeoutInterval = 3.0
         let (data, response) = try await session.data(for: request)
-        try validateHTTP(response, data: data)
+        try validateHTTP(response, data: data, path: path)
         guard data.count > 100 else {
             throw CanonMonitorServiceError.liveViewUnavailable
         }
@@ -414,9 +443,10 @@ public actor CanonCCAPIClient {
 
     public func fetchShootingSettings() async throws -> CameraExposureTelemetry {
         let ep = try requireEndpoint()
-        let url = try ep.makeURL(path: "/ccapi/\(apiVersionPrefix)/shooting/settings")
+        let path = resolvePath(suffix: "/shooting/settings")
+        let url = try ep.makeURL(path: path)
         let (data, response) = try await session.data(from: url)
-        try validateHTTP(response, data: data)
+        try validateHTTP(response, data: data, path: path)
 
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw CanonMonitorServiceError.decodingFailed("settings JSON 格式异常")
@@ -454,18 +484,20 @@ public actor CanonCCAPIClient {
 
     public func updateSetting(settingKey: String, value: String) async throws {
         let ep = try requireEndpoint()
-        let url = try ep.makeURL(path: "/ccapi/\(apiVersionPrefix)/shooting/settings/\(settingKey)")
+        let path = resolvePath(suffix: "/shooting/settings/\(settingKey)")
+        let url = try ep.makeURL(path: path)
         var request = URLRequest(url: url)
         request.httpMethod = "PUT"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: ["value": value])
         let (data, response) = try await session.data(for: request)
-        try validateHTTP(response, data: data)
+        try validateHTTP(response, data: data, path: path)
     }
 
     public func triggerShutter() async throws {
         let ep = try requireEndpoint()
-        let url = try ep.makeURL(path: "/ccapi/\(apiVersionPrefix)/shooting/control/shutterbutton")
+        let path = resolvePath(suffix: "/shooting/control/shutterbutton")
+        let url = try ep.makeURL(path: path)
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -473,12 +505,13 @@ public actor CanonCCAPIClient {
             "af": true
         ])
         let (data, response) = try await session.data(for: request)
-        try validateHTTP(response, data: data)
+        try validateHTTP(response, data: data, path: path)
     }
 
     public func toggleMovieRecord(start: Bool) async throws {
         let ep = try requireEndpoint()
-        let url = try ep.makeURL(path: "/ccapi/\(apiVersionPrefix)/shooting/control/recbutton")
+        let path = resolvePath(suffix: "/shooting/control/recbutton")
+        let url = try ep.makeURL(path: path)
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -486,14 +519,15 @@ public actor CanonCCAPIClient {
             "action": start ? "start" : "stop"
         ])
         let (data, response) = try await session.data(for: request)
-        try validateHTTP(response, data: data)
+        try validateHTTP(response, data: data, path: path)
     }
 
     public func listContents(maxItems: Int = 60) async throws -> [CameraStorageItem] {
         let ep = try requireEndpoint()
-        let rootURL = try ep.makeURL(path: "/ccapi/\(contentsVersionPrefix)/contents")
+        let path = resolvePath(suffix: "/contents", fallbackVersion: contentsVersionPrefix)
+        let rootURL = try ep.makeURL(path: path)
         let (rootData, rootResp) = try await session.data(from: rootURL)
-        try validateHTTP(rootResp, data: rootData)
+        try validateHTTP(rootResp, data: rootData, path: path)
 
         let storageURLs = extractURLStrings(from: rootData)
         var results: [CameraStorageItem] = []
@@ -571,7 +605,7 @@ public actor CanonCCAPIClient {
 
         let destination = targetDir.appendingPathComponent(filename)
         let (tempURL, response) = try await session.download(from: remoteURL)
-        try validateHTTP(response, data: nil)
+        try validateHTTP(response, data: nil, path: remoteURL.path)
         if FileManager.default.fileExists(atPath: destination.path) {
             try? FileManager.default.removeItem(at: destination)
         }
@@ -592,7 +626,7 @@ public actor CanonCCAPIClient {
         return []
     }
 
-    private func validateHTTP(_ response: URLResponse, data: Data?) throws {
+    private func validateHTTP(_ response: URLResponse, data: Data?, path: String? = nil) throws {
         guard let http = response as? HTTPURLResponse else {
             throw CanonMonitorServiceError.invalidEndpoint
         }
@@ -605,7 +639,8 @@ public actor CanonCCAPIClient {
             } else {
                 msg = HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
             }
-            throw CanonMonitorServiceError.httpError(http.statusCode, msg)
+            let suffix = path.map { " [\($0)]" } ?? ""
+            throw CanonMonitorServiceError.httpError(http.statusCode, "\(msg)\(suffix)")
         }
     }
 }

@@ -1223,6 +1223,8 @@ private struct CameraLaunchCurtainView: View {
 
     @State private var hasCompletedInitialWarmup = false
     @State private var isBreathing = false
+    @State private var isSpinning = false
+    @State private var isSweeping = false
 
     private var isVisible: Bool {
         !hasCompletedInitialWarmup
@@ -1252,9 +1254,9 @@ private struct CameraLaunchCurtainView: View {
                     // Subtle vignette for crisp typography contrast in the lower negative space
                     LinearGradient(
                         colors: [
-                            Color.black.opacity(0.28),
+                            Color.black.opacity(0.26),
                             Color.clear,
-                            Color.black.opacity(0.72)
+                            Color.black.opacity(0.78)
                         ],
                         startPoint: .top,
                         endPoint: .bottom
@@ -1283,30 +1285,87 @@ private struct CameraLaunchCurtainView: View {
 
                         Spacer()
 
-                        // Minimalist status cue anchored in the lower negative space
-                        VStack(spacing: 12) {
-                            HStack(spacing: 8) {
-                                Circle()
-                                    .fill(VeyoTheme.accent)
-                                    .frame(width: 6, height: 6)
-                                    .shadow(color: VeyoTheme.accent.opacity(0.85), radius: 6)
-                                    .scaleEffect(isBreathing ? 1.25 : 0.85)
-                                    .opacity(isBreathing ? 1.0 : 0.55)
+                        // Brand lockup (English + Chinese) & bespoke optical camera loading animation
+                        VStack(spacing: 22) {
+                            VStack(spacing: 8) {
+                                Text("VEYO")
+                                    .font(.system(size: 32, weight: .semibold, design: .default))
+                                    .tracking(8)
+                                    .foregroundStyle(.white)
+                                    .shadow(color: VeyoTheme.accent.opacity(0.32), radius: 14, y: 0)
 
-                                Text("VEYO OPTICS")
-                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                    .tracking(3.2)
-                                    .foregroundStyle(.white.opacity(0.9))
+                                HStack(spacing: 10) {
+                                    Rectangle()
+                                        .fill(VeyoTheme.accent.opacity(0.65))
+                                        .frame(width: 16, height: 1)
+
+                                    Text("微 影")
+                                        .font(.system(size: 16, weight: .medium))
+                                        .tracking(6)
+                                        .foregroundStyle(.white.opacity(0.86))
+
+                                    Rectangle()
+                                        .fill(VeyoTheme.accent.opacity(0.65))
+                                        .frame(width: 16, height: 1)
+                                }
                             }
 
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                    .progressViewStyle(.circular)
-                                    .tint(VeyoTheme.accent)
-                                    .scaleEffect(0.78)
-                                Text("正在唤醒相机传感器…")
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.68))
+                            // Custom optical aperture spin + cyan light-sweep loading animation
+                            VStack(spacing: 12) {
+                                ZStack {
+                                    Circle()
+                                        .stroke(Color.white.opacity(0.12), lineWidth: 1.5)
+                                        .frame(width: 34, height: 34)
+
+                                    Circle()
+                                        .trim(from: 0.0, to: 0.34)
+                                        .stroke(
+                                            AngularGradient(
+                                                colors: [VeyoTheme.accent.opacity(0.05), VeyoTheme.accent],
+                                                center: .center
+                                            ),
+                                            style: StrokeStyle(lineWidth: 2, lineCap: .round)
+                                        )
+                                        .frame(width: 34, height: 34)
+                                        .rotationEffect(.degrees(isSpinning ? 360 : 0))
+
+                                    Image(systemName: "camera.aperture")
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(VeyoTheme.accent.opacity(0.95))
+                                        .rotationEffect(.degrees(isSpinning ? -180 : 0))
+                                        .scaleEffect(isBreathing ? 1.06 : 0.94)
+                                }
+
+                                // Sleek optical light-sweep rail
+                                ZStack(alignment: .leading) {
+                                    Capsule()
+                                        .fill(Color.white.opacity(0.14))
+                                        .frame(width: 148, height: 2.5)
+
+                                    Capsule()
+                                        .fill(
+                                            LinearGradient(
+                                                colors: [
+                                                    VeyoTheme.accent.opacity(0.0),
+                                                    VeyoTheme.accent,
+                                                    Color.white.opacity(0.95),
+                                                    VeyoTheme.accent.opacity(0.0)
+                                                ],
+                                                startPoint: .leading,
+                                                endPoint: .trailing
+                                            )
+                                        )
+                                        .frame(width: 62, height: 2.5)
+                                        .shadow(color: VeyoTheme.accent.opacity(0.85), radius: 6)
+                                        .offset(x: isSweeping ? 86 : 0)
+                                }
+                                .frame(width: 148, height: 4)
+                                .clipped()
+
+                                Text("相机载入中…")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .tracking(1.6)
+                                    .foregroundStyle(.white.opacity(0.62))
                             }
                         }
                         .padding(.bottom, 56)
@@ -1317,6 +1376,12 @@ private struct CameraLaunchCurtainView: View {
                 .onAppear {
                     withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) {
                         isBreathing = true
+                    }
+                    withAnimation(.linear(duration: 1.35).repeatForever(autoreverses: false)) {
+                        isSpinning = true
+                    }
+                    withAnimation(.easeInOut(duration: 1.25).repeatForever(autoreverses: true)) {
+                        isSweeping = true
                     }
                 }
             }

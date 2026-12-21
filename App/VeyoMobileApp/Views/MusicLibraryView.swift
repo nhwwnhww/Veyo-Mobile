@@ -263,7 +263,7 @@ struct MusicLibraryView: View {
             Button {
                 isShowingLinkImportSheet = true
             } label: {
-                quickImportCard(
+                MusicQuickImportCard(
                     icon: "link",
                     title: "粘贴链接",
                     subtitle: "Flow / Drive"
@@ -274,7 +274,7 @@ struct MusicLibraryView: View {
             Button {
                 isShowingFileImporter = true
             } label: {
-                quickImportCard(
+                MusicQuickImportCard(
                     icon: "folder.badge.plus",
                     title: "本地文件",
                     subtitle: "MP3 / M4A / WAV"
@@ -287,7 +287,7 @@ struct MusicLibraryView: View {
                 matching: .videos,
                 photoLibrary: .shared()
             ) {
-                quickImportCard(
+                MusicQuickImportCard(
                     icon: "waveform.badge.plus",
                     title: "视频提取",
                     subtitle: "相册分离音轨"
@@ -295,28 +295,6 @@ struct MusicLibraryView: View {
             }
             .buttonStyle(.plain)
         }
-    }
-
-    private func quickImportCard(icon: String, title: String, subtitle: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Image(systemName: icon)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.teal)
-            Text(title)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(VeyoTheme.textPrimary)
-            Text(subtitle)
-                .font(.system(size: 10))
-                .foregroundStyle(VeyoTheme.textMuted)
-                .lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(11)
-        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(VeyoTheme.border, lineWidth: 1)
-        )
     }
 
     private var storageAndCacheCard: some View {
@@ -774,5 +752,33 @@ private struct MusicItemMetadataSheet: View {
             }
         }
         .preferredColorScheme(.dark)
+    }
+}
+
+private struct MusicQuickImportCard: View {
+    let icon: String
+    let title: String
+    let subtitle: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.teal)
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(VeyoTheme.textPrimary)
+            Text(subtitle)
+                .font(.system(size: 10))
+                .foregroundStyle(VeyoTheme.textMuted)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(11)
+        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(VeyoTheme.border, lineWidth: 1)
+        )
     }
 }

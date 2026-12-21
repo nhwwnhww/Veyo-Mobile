@@ -420,3 +420,127 @@ public struct LocalMusicLibraryIndex: Codable, Equatable, Sendable {
         self.customCategories = customCategories
     }
 }
+
+/// A 3D `.cube` LUT advertised in the unified Google Drive `manifest.json`.
+public struct VeyoCloudLUTEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public let id: String
+    public var title: String
+    public var category: String?
+    public var inputSpace: String?
+    public var driveFileID: String?
+    public var downloadURL: String?
+
+    public init(
+        id: String,
+        title: String,
+        category: String? = nil,
+        inputSpace: String? = nil,
+        driveFileID: String? = nil,
+        downloadURL: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.category = category
+        self.inputSpace = inputSpace
+        self.driveFileID = driveFileID
+        self.downloadURL = downloadURL
+    }
+
+    public var resolvedDownloadURL: URL? {
+        if let fileID = driveFileID?.trimmingCharacters(in: .whitespacesAndNewlines), !fileID.isEmpty {
+            return GoogleDriveURLResolver.directDownloadURL(from: fileID)
+        }
+        if let raw = downloadURL?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return GoogleDriveURLResolver.directDownloadURL(from: raw) ?? URL(string: raw)
+        }
+        return nil
+    }
+}
+
+/// A color-grading preset advertised in the unified Google Drive `manifest.json`.
+public struct VeyoCloudPresetEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public let id: String
+    public var title: String
+    public var category: String?
+    public var target: String?
+    public var summary: String?
+    public var driveFileID: String?
+    public var downloadURL: String?
+
+    public init(
+        id: String,
+        title: String,
+        category: String? = nil,
+        target: String? = nil,
+        summary: String? = nil,
+        driveFileID: String? = nil,
+        downloadURL: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.category = category
+        self.target = target
+        self.summary = summary
+        self.driveFileID = driveFileID
+        self.downloadURL = downloadURL
+    }
+}
+
+/// Unified Google Drive Master Manifest (`manifest.json`) governing Music, LUTs, and Presets from a single share link.
+/// Backward-compatible with legacy music-only `catalog.json` (`tracks` key).
+public struct VeyoCloudAssetManifest: Codable, Equatable, Sendable {
+    public var version: Int
+    public var name: String?
+    public var updatedAt: String?
+    public var music: [WorkspaceMusicCatalogEntry]
+    public var luts: [VeyoCloudLUTEntry]
+    public var presets: [VeyoCloudPresetEntry]
+
+    public init(
+        version: Int = 1,
+        name: String? = nil,
+        updatedAt: String? = nil,
+        music: [WorkspaceMusicCatalogEntry] = [],
+        luts: [VeyoCloudLUTEntry] = [],
+        presets: [VeyoCloudPresetEntry] = []
+    ) {
+        self.version = version
+        self.name = name
+        self.updatedAt = updatedAt
+        self.music = music
+        self.luts = luts
+        self.presets = presets
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case version
+        case name
+        case updatedAt
+        case music
+        case tracks
+        case luts
+        case presets
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        self.name = try container.decodeIfPresent(String.self, forKey: .name)
+        self.updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt)
+        let explicitMusic = try container.decodeIfPresent([WorkspaceMusicCatalogEntry].self, forKey: .music)
+        let legacyTracks = try container.decodeIfPresent([WorkspaceMusicCatalogEntry].self, forKey: .tracks)
+        self.music = explicitMusic ?? legacyTracks ?? []
+        self.luts = try container.decodeIfPresent([VeyoCloudLUTEntry].self, forKey: .luts) ?? []
+        self.presets = try container.decodeIfPresent([VeyoCloudPresetEntry].self, forKey: .presets) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(version, forKey: .version)
+        try container.encodeIfPresent(name, forKey: .name)
+        try container.encodeIfPresent(updatedAt, forKey: .updatedAt)
+        try container.encode(music, forKey: .music)
+        try container.encode(luts, forKey: .luts)
+        try container.encode(presets, forKey: .presets)
+    }
+}

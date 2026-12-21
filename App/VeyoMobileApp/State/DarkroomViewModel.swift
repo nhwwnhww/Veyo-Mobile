@@ -256,10 +256,13 @@ public final class DarkroomViewModel {
     public var isReplacingWorkspaceAudioClip: Bool = false
     public var workspaceMusicCatalogURL: String = UserDefaults.standard.string(forKey: WorkspaceMusicStorage.catalogURLDefaultsKey) ?? ""
     public var workspaceMusicCatalogTracks: [WorkspaceMusicCatalogEntry] = []
+    public var cloudLUTEntries: [VeyoCloudLUTEntry] = []
+    public var cloudPresetEntries: [VeyoCloudPresetEntry] = []
     public var workspaceMusicCatalogName: String? = nil
     public var isLoadingWorkspaceMusicCatalog: Bool = false
     public var workspaceMusicErrorMessage: String? = nil
     public var downloadingMusicTrackID: String? = nil
+    public var downloadingCloudLUTID: String? = nil
     public var isImportingWorkspaceAudio: Bool = false
     public let workspaceAudioPlayback = WorkspaceAudioPlaybackController()
     public let musicLibrary = LocalMusicLibraryStore()
@@ -6967,6 +6970,8 @@ public final class DarkroomViewModel {
         let source = workspaceMusicCatalogURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !source.isEmpty else {
             workspaceMusicCatalogTracks = []
+            cloudLUTEntries = []
+            cloudPresetEntries = []
             workspaceMusicCatalogName = nil
             workspaceMusicErrorMessage = nil
             return
@@ -6976,13 +6981,60 @@ public final class DarkroomViewModel {
         Task { [weak self] in
             guard let self else { return }
             do {
-                let provider = GoogleDrivePublicMusicCatalog(catalogSource: source)
-                let doc = try await provider.fetchCatalog()
-                self.workspaceMusicCatalogTracks = doc.tracks
-                self.workspaceMusicCatalogName = doc.name
+                let manifest = try await VeyoCloudAssetService.fetchManifest(from: source)
+                self.workspaceMusicCatalogTracks = manifest.music
+                self.cloudLUTEntries = manifest.luts
+                self.cloudPresetEntries = manifest.presets
+                self.workspaceMusicCatalogName = manifest.name
                 self.isLoadingWorkspaceMusicCatalog = false
             } catch {
                 self.isLoadingWorkspaceMusicCatalog = false
+                self.workspaceMusicErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func downloadCloudMusicToLibrary(_ entry: WorkspaceMusicCatalogEntry) {
+        downloadingMusicTrackID = entry.id
+        workspaceMusicErrorMessage = nil
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let clip = try await WorkspaceMusicStorage.importCatalogTrack(entry)
+                let saved = self.musicLibrary.register(clip: clip, category: entry.category)
+                self.downloadingMusicTrackID = nil
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                self.showToast("已下载到音乐库：\(saved.title)")
+            } catch {
+                self.downloadingMusicTrackID = nil
+                self.workspaceMusicErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func downloadAndInstallCloudLUT(_ entry: VeyoCloudLUTEntry) {
+        downloadingCloudLUTID = entry.id
+        workspaceMusicErrorMessage = nil
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let data = try await VeyoCloudAssetService.downloadCloudLUTData(entry)
+                let parsed = try CubeLUTParser.parse(data: data)
+                let displayName = entry.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? (parsed.title ?? "Cloud LUT")
+                    : entry.title
+                let saved = try VideoLUTStore.saveImportedLUTFile(
+                    data: data,
+                    name: displayName,
+                    gridSize: parsed.size
+                )
+                self.importedVideoLUTs = VideoLUTStore.loadImportedLUTs()
+                self.renderer?.preloadCustomLUT(id: saved.id)
+                self.downloadingCloudLUTID = nil
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                self.showToast("已下载 LUT：\(saved.name)")
+            } catch {
+                self.downloadingCloudLUTID = nil
                 self.workspaceMusicErrorMessage = error.localizedDescription
             }
         }

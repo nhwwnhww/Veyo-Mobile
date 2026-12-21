@@ -27,6 +27,7 @@ private struct LibraryPickedVideoFile: Transferable, Sendable {
 /// category organization, favorites, and storage/cache cleanup.
 struct MusicLibraryView: View {
     @Bindable var viewModel: DarkroomViewModel
+    var showsEmbeddedHeader: Bool = true
 
     @State private var searchText: String = ""
     @State private var selectedFilter: String = "全部"
@@ -66,10 +67,12 @@ struct MusicLibraryView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            headerSection
-                .padding(.horizontal, 18)
-                .padding(.top, 12)
-                .padding(.bottom, 10)
+            if showsEmbeddedHeader {
+                headerSection
+                    .padding(.horizontal, 18)
+                    .padding(.top, 12)
+                    .padding(.bottom, 10)
+            }
 
             ScrollView {
                 VStack(spacing: 14) {
@@ -78,6 +81,10 @@ struct MusicLibraryView: View {
 
                     storageAndCacheCard
                         .padding(.horizontal, 18)
+
+                    if !viewModel.workspaceMusicCatalogTracks.isEmpty {
+                        cloudMusicSection
+                    }
 
                     if let err = viewModel.workspaceMusicErrorMessage {
                         errorBanner(err)
@@ -345,6 +352,96 @@ struct MusicLibraryView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(VeyoTheme.border, lineWidth: 1)
         )
+    }
+
+    private var cloudMusicSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Google Drive 云端音乐（\(viewModel.workspaceMusicCatalogTracks.count)）", systemImage: "icloud")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.teal)
+                Spacer()
+            }
+            .padding(.horizontal, 18)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(viewModel.workspaceMusicCatalogTracks) { entry in
+                        let isPreviewing = viewModel.workspaceAudioPlayback.previewingTrackID == entry.id
+                        let isBusy = viewModel.downloadingMusicTrackID == entry.id
+                        let isInLibrary = viewModel.musicLibrary.items.contains { $0.remoteCatalogID == entry.id }
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Button {
+                                    viewModel.togglePreviewCatalogTrack(entry)
+                                } label: {
+                                    ZStack {
+                                        Circle()
+                                            .fill(isPreviewing ? Color.teal : Color.white.opacity(0.12))
+                                            .frame(width: 30, height: 30)
+                                        if isBusy {
+                                            ProgressView().scaleEffect(0.65).tint(.white)
+                                        } else {
+                                            Image(systemName: isPreviewing ? "pause.fill" : "play.fill")
+                                                .font(.system(size: 10, weight: .bold))
+                                                .foregroundStyle(isPreviewing ? .black : .white)
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.plain)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(entry.title)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(VeyoTheme.textPrimary)
+                                        .lineLimit(1)
+                                    Text(entry.category ?? entry.sourceTag ?? "云端")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(VeyoTheme.textSecondary)
+                                        .lineLimit(1)
+                                }
+                            }
+
+                            HStack {
+                                if let dur = entry.durationSeconds {
+                                    Text(formatDuration(dur))
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(VeyoTheme.textMuted)
+                                }
+                                Spacer()
+                                if isInLibrary {
+                                    Text("已入库")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(.teal)
+                                } else {
+                                    Button {
+                                        viewModel.downloadCloudMusicToLibrary(entry)
+                                    } label: {
+                                        Text("下载入库")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(.black)
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 4)
+                                            .background(Color.white, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(isBusy)
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .frame(width: 170)
+                        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(VeyoTheme.border, lineWidth: 1)
+                        )
+                    }
+                }
+                .padding(.horizontal, 18)
+            }
+        }
     }
 
     private var searchAndCategoryBar: some View {

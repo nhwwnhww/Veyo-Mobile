@@ -3,33 +3,33 @@ import SwiftUI
 import VeyoMobileCore
 
 private enum HomeRootTab: String, CaseIterable, Identifiable, Sendable {
-    case develop
-    case musicLibrary
     case inspiration
+    case develop
+    case assetHub
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .develop: "实际开发"
-        case .musicLibrary: "音乐库"
         case .inspiration: "灵感书签"
+        case .develop: "实际开发"
+        case .assetHub: "素材库"
         }
     }
 
     var systemImage: String {
         switch self {
-        case .develop: "slider.horizontal.3"
-        case .musicLibrary: "music.note.list"
         case .inspiration: "book.pages"
+        case .develop: "slider.horizontal.3"
+        case .assetHub: "square.stack.3d.up"
         }
     }
 
     var activeSystemImage: String {
         switch self {
-        case .develop: "slider.horizontal.3"
-        case .musicLibrary: "music.note.list"
         case .inspiration: "book.pages.fill"
+        case .develop: "slider.horizontal.3"
+        case .assetHub: "square.stack.3d.up.fill"
         }
     }
 }
@@ -118,12 +118,12 @@ struct ProjectsHomeView: View {
         VStack(spacing: 0) {
             Group {
                 switch activeRootTab {
-                case .develop:
-                    developHomeContent
-                case .musicLibrary:
-                    MusicLibraryView(viewModel: viewModel)
                 case .inspiration:
                     inspirationHomeContent
+                case .develop:
+                    developHomeContent
+                case .assetHub:
+                    AssetHubView(viewModel: viewModel)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -360,9 +360,12 @@ struct ProjectsHomeView: View {
     }
 
     private var homeBottomTabBar: some View {
-        HStack(spacing: 10) {
-            homeTabButton(.develop)
+        HStack(spacing: 8) {
+            // Left: Inspiration Bookmarks
+            homeTabButton(.inspiration)
+                .frame(maxWidth: .infinity)
 
+            // Center: Fixed Camera Shutter Pill
             Button {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 // Overlap AVFoundation hardware spin-up with the fullScreenCover slide-up animation.
@@ -377,16 +380,21 @@ struct ProjectsHomeView: View {
                 }
                 .foregroundStyle(VeyoTheme.onAccent)
                 .padding(.horizontal, 18)
-                .padding(.vertical, 10)
+                .padding(.vertical, 11)
                 .background(VeyoTheme.accent, in: Capsule())
                 .shadow(color: VeyoTheme.accent.opacity(0.28), radius: 8, y: 2)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("打开微影相机")
 
-            homeTabButton(.inspiration)
+            // Right: Actual Develop + Unified Asset Hub
+            HStack(spacing: 4) {
+                homeTabButton(.develop)
+                homeTabButton(.assetHub)
+            }
+            .frame(maxWidth: .infinity)
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .padding(.top, 8)
         .padding(.bottom, 6)
         .background {
@@ -407,15 +415,16 @@ struct ProjectsHomeView: View {
                 activeRootTab = tab
             }
         } label: {
-            HStack(spacing: 6) {
+            VStack(spacing: 3) {
                 Image(systemName: isSelected ? tab.activeSystemImage : tab.systemImage)
                     .font(.system(size: 14, weight: .semibold))
                 Text(tab.title)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.system(size: 10, weight: .semibold))
+                    .lineLimit(1)
             }
             .foregroundStyle(isSelected ? VeyoTheme.accent : VeyoTheme.textSecondary)
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 10)
+            .padding(.vertical, 7)
             .background {
                 if isSelected {
                     Capsule()

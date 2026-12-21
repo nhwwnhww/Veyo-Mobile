@@ -1,0 +1,973 @@
+import SwiftUI
+import UIKit
+import VeyoMobileCore
+
+struct CanonMonitorView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Bindable var viewModel: DarkroomViewModel
+    @State private var controller = CanonMonitorController()
+
+    @State private var isShowingConnectionSheet = false
+    @State private var isShowingStorageSheet = false
+    @State private var isLUTDrawerOpen = false
+    @State private var activeControlKey: String? = nil
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var lastZoomScale: CGFloat = 1.0
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                topStatusBar
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
+                    .padding(.bottom, 6)
+
+                monitorViewport
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+
+                bottomMonitorDock
+            }
+
+            if let toast = controller.statusToast {
+                VStack {
+                    Spacer()
+                    Text(toast)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.black.opacity(0.78), in: Capsule())
+                        .overlay(Capsule().stroke(VeyoTheme.accent.opacity(0.5), lineWidth: 0.8))
+                        .padding(.bottom, 180)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+        }
+        .preferredColorScheme(.dark)
+        .onAppear {
+            OrientationManager.shared.setAllowLandscape(true)
+        }
+        .onDisappear {
+            controller.disconnect()
+            OrientationManager.shared.setAllowLandscape(false)
+        }
+        .sheet(isPresented: $isShowingConnectionSheet) {
+            CanonConnectionSheet(controller: controller)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $isShowingStorageSheet) {
+            CanonMediaBrowserSheet(controller: controller, viewModel: viewModel)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+        }
+    }
+
+    // MARK: - Top Status Bar
+
+    private var topStatusBar: some View {
+        HStack(spacing: 8) {
+            Button {
+                controller.disconnect()
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .background(Color.white.opacity(0.12), in: Circle())
+            }
+            .buttonStyle(.plain)
+
+            // Connection Status Pill
+            Button {
+                isShowingConnectionSheet = true
+            } label: {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(statusDotColor)
+                        .frame(width: 7, height: 7)
+
+                    Text(statusTitle)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+
+                    if controller.connectionState.isConnected && controller.telemetry.liveFPS > 0.5 {
+                        Text("\(Int(controller.telemetry.liveFPS.rounded()))fps")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(VeyoTheme.accent)
+                    }
+
+                    if let dev = controller.connectionState.connectedDevice, !dev.batteryLevel.isEmpty {
+                        Text("· \(dev.batteryLevel)")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.7))
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.white.opacity(0.10), in: Capsule())
+                .overlay(
+                    Capsule().stroke(statusDotColor.opacity(0.45), lineWidth: 0.8)
+                )
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 4)
+
+            if controller.connectionState.isConnected {
+                Button {
+                    controller.refreshStorageContents()
+                    isShowingStorageSheet = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sdcard.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("卡槽")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.white.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                isShowingConnectionSheet = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "wifi.router")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("连接")
+                        .font(.caption2.weight(.semibold))
+                }
+                .foregroundStyle(VeyoTheme.onAccent)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(VeyoTheme.accent, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var statusDotColor: Color {
+        switch controller.connectionState {
+        case .disconnected: Color.gray
+        case .connecting: Color.orange
+        case .connected: controller.telemetry.isRecording ? Color.red : Color.green
+        case .error: Color.red
+        }
+    }
+
+    private var statusTitle: String {
+        switch controller.connectionState {
+        case .disconnected: "未连接相机"
+        case .connecting: "连接中…"
+        case .connected(let info): info.productName
+        case .error: "连接失败"
+        }
+    }
+
+    // MARK: - Main Monitor Canvas
+
+    private var monitorViewport: some View {
+        GeometryReader { proxy in
+            let size = proxy.size
+            ZStack {
+                Color(white: 0.05)
+
+                if let image = controller.liveFrameImage {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .scaleEffect(zoomScale)
+                        .frame(width: size.width, height: size.height)
+                        .clipped()
+                        .gesture(
+                            MagnificationGesture()
+                                .onChanged { value in
+                                    zoomScale = min(max(1.0, lastZoomScale * value), 4.0)
+                                }
+                                .onEnded { _ in
+                                    lastZoomScale = zoomScale
+                                }
+                        )
+                        .onTapGesture(count: 2) {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                zoomScale = zoomScale > 1.05 ? 1.0 : 2.0
+                                lastZoomScale = zoomScale
+                            }
+                        }
+
+                    // Frame Guide Overlay
+                    if let targetAspect = controller.overlayConfig.frameGuide.aspectWidthOverHeight {
+                        monitorFrameGuideMask(in: size, targetAspect: targetAspect)
+                            .allowsHitTesting(false)
+                    }
+
+                    // Rule-of-Thirds Grid
+                    if controller.overlayConfig.showGrid {
+                        monitorGridOverlay
+                            .allowsHitTesting(false)
+                    }
+
+                    // Top-Left Active LUT / Zoom Badge
+                    VStack {
+                        HStack(alignment: .top) {
+                            HStack(spacing: 6) {
+                                if controller.telemetry.isRecording {
+                                    HStack(spacing: 4) {
+                                        Circle().fill(Color.red).frame(width: 7, height: 7)
+                                        Text("REC")
+                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(.white)
+                                    }
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.red.opacity(0.82), in: Capsule())
+                                }
+
+                                if controller.overlayConfig.lutSelection.isActive {
+                                    Text(controller.overlayConfig.isHoldingOriginal
+                                         ? "原片对比 (Log)"
+                                         : "LUT · \(controller.overlayConfig.lutSelection.displayName)")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(Color.black.opacity(0.58), in: Capsule())
+                                        .overlay(Capsule().stroke(VeyoTheme.accent.opacity(0.7), lineWidth: 0.7))
+                                }
+
+                                if zoomScale > 1.05 {
+                                    Text(String(format: "%.1fx 对焦放大", zoomScale))
+                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(VeyoTheme.ratingStar)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(Color.black.opacity(0.58), in: Capsule())
+                                }
+                            }
+
+                            Spacer()
+
+                            if controller.overlayConfig.showHistogram && !controller.rgbHistogram.isEmpty {
+                                MonitorHistogramWidget(histogram: controller.rgbHistogram)
+                            }
+                        }
+                        .padding(10)
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+
+                    if controller.telemetry.isRecording {
+                        Rectangle()
+                            .stroke(Color.red.opacity(0.8), lineWidth: 2.5)
+                            .allowsHitTesting(false)
+                    }
+                } else {
+                    standbyNoSignalView
+                }
+            }
+        }
+    }
+
+    private var standbyNoSignalView: some View {
+        VStack(spacing: 16) {
+            ZStack {
+                Circle()
+                    .fill(VeyoTheme.accent.opacity(0.12))
+                    .frame(width: 68, height: 68)
+                Image(systemName: controller.connectionState.isConnecting ? "antenna.radiowaves.left.and.right" : "video.badge.waveform")
+                    .font(.system(size: 28, weight: .medium))
+                    .foregroundStyle(VeyoTheme.accent)
+            }
+
+            VStack(spacing: 6) {
+                Text(standbyHeadline)
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(.white)
+                Text(standbySubtitle)
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.68))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+            }
+
+            if controller.connectionState.isConnecting {
+                ProgressView()
+                    .tint(VeyoTheme.accent)
+            } else {
+                HStack(spacing: 10) {
+                    Button {
+                        isShowingConnectionSheet = true
+                    } label: {
+                        Label("连接佳能相机", systemImage: "wifi.router")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(VeyoTheme.onAccent)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(VeyoTheme.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        controller.applyPreset(CameraMonitorPresetProfile.defaults.last!)
+                        controller.connect()
+                    } label: {
+                        Label("模拟 C-Log3 信号", systemImage: "wand.and.rays")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(Color.white.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(24)
+    }
+
+    private var standbyHeadline: String {
+        switch controller.connectionState {
+        case .disconnected: "佳能外接监视器 · 等待信号"
+        case .connecting(let msg): msg
+        case .connected: "正在等待实时画面帧…"
+        case .error: "无法连接到相机"
+        }
+    }
+
+    private var standbySubtitle: String {
+        switch controller.connectionState {
+        case .error(let msg):
+            msg
+        default:
+            "路线 A：通过 Wi-Fi CCAPI / PTP-IP 接入 EOS R6 V 或 R6 Mark II，支持实时 LUT 还原、峰值对焦、斑马纹、直方图与机内直传。"
+        }
+    }
+
+    private var monitorGridOverlay: some View {
+        GeometryReader { proxy in
+            let w = proxy.size.width
+            let h = proxy.size.height
+            Path { p in
+                p.move(to: CGPoint(x: w / 3, y: 0))
+                p.addLine(to: CGPoint(x: w / 3, y: h))
+                p.move(to: CGPoint(x: w * 2 / 3, y: 0))
+                p.addLine(to: CGPoint(x: w * 2 / 3, y: h))
+                p.move(to: CGPoint(x: 0, y: h / 3))
+                p.addLine(to: CGPoint(x: w, y: h / 3))
+                p.move(to: CGPoint(x: 0, y: h * 2 / 3))
+                p.addLine(to: CGPoint(x: w, y: h * 2 / 3))
+            }
+            .stroke(Color.white.opacity(0.22), lineWidth: 0.6)
+        }
+    }
+
+    private func monitorFrameGuideMask(in size: CGSize, targetAspect: CGFloat) -> some View {
+        let currentAspect = size.width / max(1, size.height)
+        return ZStack {
+            if targetAspect > currentAspect {
+                let activeH = size.width / targetAspect
+                let barH = max(0, (size.height - activeH) * 0.5)
+                VStack(spacing: 0) {
+                    Color.black.opacity(0.55).frame(height: barH)
+                    Rectangle().fill(Color.white.opacity(0.45)).frame(height: 0.75)
+                    Spacer()
+                    Rectangle().fill(Color.white.opacity(0.45)).frame(height: 0.75)
+                    Color.black.opacity(0.55).frame(height: barH)
+                }
+            } else {
+                let activeW = size.height * targetAspect
+                let barW = max(0, (size.width - activeW) * 0.5)
+                HStack(spacing: 0) {
+                    Color.black.opacity(0.55).frame(width: barW)
+                    Rectangle().fill(Color.white.opacity(0.45)).frame(width: 0.75)
+                    Spacer()
+                    Rectangle().fill(Color.white.opacity(0.45)).frame(width: 0.75)
+                    Color.black.opacity(0.55).frame(width: barW)
+                }
+            }
+        }
+    }
+
+    // MARK: - Bottom Monitor Dock
+
+    private var bottomMonitorDock: some View {
+        VStack(spacing: 8) {
+            if isLUTDrawerOpen {
+                lutSelectorStrip
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+
+            if let key = activeControlKey {
+                parameterValueStrip(for: key)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+
+            // Row 1: Monitor Tools
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    monitorToolChip(
+                        icon: "cube.transparent",
+                        label: controller.overlayConfig.lutSelection.isActive ? controller.overlayConfig.lutSelection.displayName : "LUT",
+                        isActive: isLUTDrawerOpen || controller.overlayConfig.lutSelection.isActive
+                    ) {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            isLUTDrawerOpen.toggle()
+                            if isLUTDrawerOpen { activeControlKey = nil }
+                        }
+                    }
+
+                    monitorToolChip(
+                        icon: "viewfinder.circle",
+                        label: "峰值",
+                        isActive: controller.overlayConfig.showFocusPeaking
+                    ) {
+                        controller.overlayConfig.showFocusPeaking.toggle()
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
+
+                    monitorToolChip(
+                        icon: "lines.measurement.horizontal",
+                        label: "斑马纹",
+                        isActive: controller.overlayConfig.showZebra
+                    ) {
+                        controller.overlayConfig.showZebra.toggle()
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
+
+                    monitorToolChip(
+                        icon: "chart.bar.xaxis",
+                        label: "直方图",
+                        isActive: controller.overlayConfig.showHistogram
+                    ) {
+                        controller.overlayConfig.showHistogram.toggle()
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
+
+                    monitorToolChip(
+                        icon: "aspectratio",
+                        label: controller.overlayConfig.frameGuide.label,
+                        isActive: controller.overlayConfig.frameGuide != .off
+                    ) {
+                        let all = MonitorFrameGuide.allCases
+                        if let idx = all.firstIndex(of: controller.overlayConfig.frameGuide) {
+                            controller.overlayConfig.frameGuide = all[(idx + 1) % all.count]
+                        }
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
+
+                    monitorToolChip(
+                        icon: "grid",
+                        label: "网格",
+                        isActive: controller.overlayConfig.showGrid
+                    ) {
+                        controller.overlayConfig.showGrid.toggle()
+                    }
+
+                    if controller.overlayConfig.lutSelection.isActive {
+                        HStack(spacing: 4) {
+                            Image(systemName: controller.overlayConfig.isHoldingOriginal ? "eye.slash.fill" : "eye.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(controller.overlayConfig.isHoldingOriginal ? "原片" : "按住对比")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(controller.overlayConfig.isHoldingOriginal ? VeyoTheme.onAccent : .white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            controller.overlayConfig.isHoldingOriginal ? VeyoTheme.ratingStar : Color.white.opacity(0.12),
+                            in: Capsule()
+                        )
+                        .onLongPressGesture(minimumDuration: 0.05, pressing: { pressing in
+                            controller.overlayConfig.isHoldingOriginal = pressing
+                        }, perform: {})
+                    }
+                }
+                .padding(.horizontal, 14)
+            }
+
+            // Row 2: Camera Telemetry + Remote Shutter & REC
+            HStack(spacing: 8) {
+                telemetryPill(key: "av", title: "光圈", value: controller.telemetry.aperture)
+                telemetryPill(key: "tv", title: "快门", value: controller.telemetry.shutterSpeed)
+                telemetryPill(key: "iso", title: "ISO", value: controller.telemetry.iso)
+                telemetryPill(key: "wb", title: "WB", value: controller.telemetry.whiteBalance)
+
+                Spacer(minLength: 4)
+
+                // Photo Shutter
+                Button {
+                    controller.triggerShutter()
+                } label: {
+                    Image(systemName: "camera.circle.fill")
+                        .font(.system(size: 32))
+                        .foregroundStyle(controller.connectionState.isConnected ? .white : .white.opacity(0.3))
+                }
+                .buttonStyle(.plain)
+                .disabled(!controller.connectionState.isConnected || controller.isTriggeringAction)
+
+                // Video REC
+                Button {
+                    controller.toggleRecord()
+                } label: {
+                    ZStack {
+                        Circle()
+                            .stroke(Color.white.opacity(0.75), lineWidth: 2)
+                            .frame(width: 34, height: 34)
+                        if controller.telemetry.isRecording {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Color.red)
+                                .frame(width: 14, height: 14)
+                        } else {
+                            Circle()
+                                .fill(controller.connectionState.isConnected ? Color.red : Color.red.opacity(0.35))
+                                .frame(width: 24, height: 24)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(!controller.connectionState.isConnected)
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 8)
+        }
+        .padding(.top, 8)
+        .background(Color(white: 0.08).ignoresSafeArea(edges: .bottom))
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color.white.opacity(0.10)).frame(height: 0.75)
+        }
+    }
+
+    private func monitorToolChip(
+        icon: String,
+        label: String,
+        isActive: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .semibold))
+                Text(label)
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(isActive ? VeyoTheme.onAccent : .white.opacity(0.88))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(isActive ? VeyoTheme.accent : Color.white.opacity(0.11), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func telemetryPill(key: String, title: String, value: String) -> some View {
+        let isSelected = activeControlKey == key
+        return Button {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                activeControlKey = (activeControlKey == key) ? nil : key
+                if activeControlKey != nil { isLUTDrawerOpen = false }
+            }
+        } label: {
+            VStack(spacing: 1) {
+                Text(title)
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(isSelected ? VeyoTheme.onAccent.opacity(0.85) : .white.opacity(0.55))
+                Text(value)
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(isSelected ? VeyoTheme.onAccent : .white)
+                    .lineLimit(1)
+            }
+            .frame(minWidth: 50)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 5)
+            .background(
+                isSelected ? VeyoTheme.accent : Color.white.opacity(0.10),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var lutSelectorStrip: some View {
+        VStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    lutOptionButton(selection: .none)
+                    lutOptionButton(selection: .builtInCLog3ToRec709)
+                    ForEach(viewModel.importedVideoLUTs) { lut in
+                        lutOptionButton(selection: .importedCube(id: lut.id, name: lut.name))
+                    }
+                }
+                .padding(.horizontal, 14)
+            }
+
+            if controller.overlayConfig.lutSelection.isActive {
+                HStack(spacing: 10) {
+                    Text("LUT 强度 \(Int((controller.overlayConfig.lutIntensity * 100).rounded()))%")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.8))
+                        .frame(width: 88, alignment: .leading)
+                    Slider(value: $controller.overlayConfig.lutIntensity, in: 0...1)
+                        .tint(VeyoTheme.accent)
+                }
+                .padding(.horizontal, 14)
+            }
+        }
+        .padding(.vertical, 6)
+        .background(Color.white.opacity(0.05))
+    }
+
+    private func lutOptionButton(selection: MonitorLUTSelection) -> some View {
+        let isSelected = controller.overlayConfig.lutSelection == selection
+        return Button {
+            controller.overlayConfig.lutSelection = selection
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        } label: {
+            Text(selection.displayName)
+                .font(.system(size: 11, weight: isSelected ? .bold : .medium))
+                .foregroundStyle(isSelected ? VeyoTheme.onAccent : .white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(isSelected ? VeyoTheme.accent : Color.white.opacity(0.12), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func parameterValueStrip(for key: String) -> some View {
+        let values: [String] = {
+            switch key {
+            case "av": return controller.telemetry.availableApertures.isEmpty ? ["f/1.4", "f/2.0", "f/2.8", "f/4.0", "f/5.6", "f/8.0"] : controller.telemetry.availableApertures
+            case "tv": return controller.telemetry.availableShutters.isEmpty ? ["1/50", "1/100", "1/125", "1/250", "1/500", "1/1000"] : controller.telemetry.availableShutters
+            case "iso": return controller.telemetry.availableISOs.isEmpty ? ["AUTO", "100", "200", "400", "800", "1600", "3200"] : controller.telemetry.availableISOs
+            case "wb": return controller.telemetry.availableWBs.isEmpty ? ["AWB", "3200K", "4500K", "5600K", "6500K"] : controller.telemetry.availableWBs
+            default: return []
+            }
+        }()
+        let currentVal: String = {
+            switch key {
+            case "av": controller.telemetry.aperture
+            case "tv": controller.telemetry.shutterSpeed
+            case "iso": controller.telemetry.iso
+            case "wb": controller.telemetry.whiteBalance
+            default: ""
+            }
+        }()
+
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(values, id: \.self) { val in
+                    let isCurrent = val.caseInsensitiveCompare(currentVal) == .orderedSame
+                    Button {
+                        controller.updateParameter(key: key, value: val)
+                    } label: {
+                        Text(val)
+                            .font(.system(size: 11, weight: isCurrent ? .bold : .medium, design: .monospaced))
+                            .foregroundStyle(isCurrent ? VeyoTheme.onAccent : .white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(isCurrent ? VeyoTheme.accent : Color.white.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14)
+        }
+        .padding(.vertical, 6)
+        .background(Color.white.opacity(0.05))
+    }
+}
+
+// MARK: - Live RGB Histogram Overlay Widget
+
+private struct MonitorHistogramWidget: View {
+    let histogram: MonitorRGBHistogram
+
+    var body: some View {
+        Canvas { ctx, size in
+            drawChannel(histogram.red, color: Color.red.opacity(0.55), in: ctx, size: size)
+            drawChannel(histogram.green, color: Color.green.opacity(0.55), in: ctx, size: size)
+            drawChannel(histogram.blue, color: Color.blue.opacity(0.55), in: ctx, size: size)
+        }
+        .frame(width: 112, height: 48)
+        .padding(5)
+        .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(Color.white.opacity(0.18), lineWidth: 0.7)
+        )
+    }
+
+    private func drawChannel(_ bins: [Float], color: Color, in ctx: GraphicsContext, size: CGSize) {
+        guard bins.count > 1 else { return }
+        var path = Path()
+        path.move(to: CGPoint(x: 0, y: size.height))
+        let stepX = size.width / CGFloat(bins.count - 1)
+        for (i, val) in bins.enumerated() {
+            let x = CGFloat(i) * stepX
+            let y = size.height * (1.0 - CGFloat(min(max(val, 0), 1)))
+            path.addLine(to: CGPoint(x: x, y: y))
+        }
+        path.addLine(to: CGPoint(x: size.width, y: size.height))
+        path.closeSubpath()
+        ctx.fill(path, with: .color(color))
+    }
+}
+
+// MARK: - Canon Connection Setup Sheet
+
+private struct CanonConnectionSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Bindable var controller: CanonMonitorController
+    @State private var portText: String = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("快速预设（Phase 1 · 路线 A）") {
+                    ForEach(CameraMonitorPresetProfile.defaults) { preset in
+                        Button {
+                            controller.applyPreset(preset)
+                            portText = preset.port > 0 ? "\(preset.port)" : ""
+                            controller.connect()
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: preset.mode.systemImage)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(VeyoTheme.accent)
+                                    .frame(width: 24)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(preset.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(VeyoTheme.textPrimary)
+                                    Text(preset.subtitle)
+                                        .font(.caption2)
+                                        .foregroundStyle(VeyoTheme.textSecondary)
+                                }
+                                Spacer()
+                                Image(systemName: "bolt.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(VeyoTheme.accent)
+                            }
+                        }
+                    }
+                }
+
+                Section("手动配置连接") {
+                    Picker("通信协议", selection: $controller.transportMode) {
+                        ForEach(CameraMonitorTransportMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .onChange(of: controller.transportMode) { _, newMode in
+                        if newMode.defaultPort > 0 {
+                            controller.portNumber = newMode.defaultPort
+                            portText = "\(newMode.defaultPort)"
+                        }
+                    }
+
+                    if controller.transportMode == .ccapi || controller.transportMode == .ptpip {
+                        HStack {
+                            Text("相机 IP")
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                            Spacer()
+                            TextField("192.168.1.2", text: $controller.hostAddress)
+                                .multilineTextAlignment(.trailing)
+                                .keyboardType(.decimalPad)
+                                .font(.body.monospaced())
+                        }
+
+                        HStack {
+                            Text("端口")
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                            Spacer()
+                            TextField("\(controller.transportMode.defaultPort)", text: $portText)
+                                .multilineTextAlignment(.trailing)
+                                .keyboardType(.numberPad)
+                                .font(.body.monospaced())
+                                .onChange(of: portText) { _, newVal in
+                                    if let p = Int(newVal), p > 0 {
+                                        controller.portNumber = p
+                                    }
+                                }
+                        }
+                    }
+
+                    Text(controller.transportMode.subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(VeyoTheme.textMuted)
+                }
+
+                Section("佳能机身配对步骤") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("1. 打开相机「通信设置 → Wi-Fi/蓝牙连接」，开启相机 Wi-Fi 热点（或连入 iPhone 个人热点）。")
+                        Text("2. R6 Mark II (固件 1.7.0+) 激活 CCAPI 后，在机身查看 IP 与端口（通常为 192.168.1.2:8080）。")
+                        Text("3. R6 V 若未开启 CCAPI，可选择「Canon PTP/IP」协议（默认端口 15740）进行无线直连。")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(VeyoTheme.textSecondary)
+                }
+
+                Section {
+                    Button {
+                        controller.connect()
+                        dismiss()
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Text("立即连接")
+                                .font(.headline)
+                                .foregroundStyle(VeyoTheme.onAccent)
+                            Spacer()
+                        }
+                        .padding(.vertical, 6)
+                    }
+                    .listRowBackground(VeyoTheme.accent)
+
+                    if controller.connectionState.isConnected {
+                        Button(role: .destructive) {
+                            controller.disconnect()
+                            dismiss()
+                        } label: {
+                            HStack {
+                                Spacer()
+                                Text("断开当前连接")
+                                Spacer()
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("外接相机连接")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+            .onAppear {
+                portText = controller.portNumber > 0 ? "\(controller.portNumber)" : ""
+            }
+        }
+    }
+}
+
+// MARK: - In-Camera SD Card Media Browser Sheet
+
+private struct CanonMediaBrowserSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Bindable var controller: CanonMonitorController
+    @Bindable var viewModel: DarkroomViewModel
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if controller.isLoadingStorage {
+                    VStack(spacing: 12) {
+                        ProgressView().tint(VeyoTheme.accent)
+                        Text("正在读取相机 SD 卡目录…")
+                            .font(.caption)
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if controller.storageItems.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "sdcard")
+                            .font(.system(size: 32))
+                            .foregroundStyle(VeyoTheme.textMuted)
+                        Text("未读取到机内素材")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                        Text("请确认相机已通过 CCAPI 连接且已插入存储卡（路线 C 后续将支持 Type-C 有线高速导图）。")
+                            .font(.caption)
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 28)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List(controller.storageItems) { item in
+                        HStack(spacing: 12) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(VeyoTheme.controlSurface)
+                                if let thumb = controller.storageThumbnails[item.id] {
+                                    Image(uiImage: thumb)
+                                        .resizable()
+                                        .scaledToFill()
+                                } else {
+                                    Image(systemName: item.assetType == .video ? "film" : "photo")
+                                        .foregroundStyle(VeyoTheme.textMuted)
+                                }
+                            }
+                            .frame(width: 64, height: 44)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.filename)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(VeyoTheme.textPrimary)
+                                    .lineLimit(1)
+                                HStack(spacing: 6) {
+                                    Text(item.formatBadge)
+                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(item.isRAW ? VeyoTheme.ratingStar : VeyoTheme.accent)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 2)
+                                        .background(VeyoTheme.controlSurface, in: Capsule())
+                                    Text(item.directory)
+                                        .font(.caption2)
+                                        .foregroundStyle(VeyoTheme.textMuted)
+                                }
+                            }
+
+                            Spacer()
+
+                            if controller.downloadingItemID == item.id {
+                                ProgressView()
+                                    .tint(VeyoTheme.accent)
+                            } else {
+                                Button("导入") {
+                                    Task {
+                                        _ = await controller.downloadAndImport(item: item, into: viewModel)
+                                    }
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(VeyoTheme.onAccent)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(VeyoTheme.accent, in: Capsule())
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("机内卡槽素材")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        controller.refreshStorageContents()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+            }
+        }
+    }
+}

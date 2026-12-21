@@ -9,6 +9,7 @@ struct VeyoCameraView: View {
     @Bindable var controller: VeyoCameraController
     @State private var isShowingSettingsSheet = false
     @State private var isShowingApertureBar = false
+    @State private var isShowingCanonMonitor = false
     @State private var isRightRailExpanded = true
     @Namespace private var modePillNamespace
 
@@ -53,6 +54,13 @@ struct VeyoCameraView: View {
             cameraSettingsSheet
                 .presentationDetents([.height(360)])
                 .presentationDragIndicator(.visible)
+        }
+        .fullScreenCover(isPresented: $isShowingCanonMonitor, onDismiss: {
+            Task {
+                await controller.start(viewModel: viewModel)
+            }
+        }) {
+            CanonMonitorView(viewModel: viewModel)
         }
     }
 
@@ -200,6 +208,28 @@ struct VeyoCameraView: View {
                 .padding(.vertical, 6)
                 .background(Color.black.opacity(0.36), in: Capsule())
             }
+
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                controller.stop()
+                isShowingCanonMonitor = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "video.badge.waveform")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(VeyoTheme.accent)
+                    Text("监看")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.black.opacity(0.42), in: Capsule())
+                .overlay(
+                    Capsule().stroke(VeyoTheme.accent.opacity(0.55), lineWidth: 0.75)
+                )
+            }
+            .buttonStyle(.plain)
         }
     }
 

@@ -100,6 +100,7 @@ struct ProjectsHomeView: View {
     @State private var isShowingLANSyncSheet = false
     @State private var activeSafariBookmark: InspirationBookmark?
     @State private var isShowingCamera = false
+    @State private var isShowingCanonMonitor = false
     @ObservedObject private var lanSync: MobileLANSyncManager
     @Namespace private var filterPillNamespace
     @Namespace private var bottomTabNamespace
@@ -177,6 +178,9 @@ struct ProjectsHomeView: View {
         }
         .fullScreenCover(isPresented: $isShowingCamera) {
             VeyoCameraView(viewModel: viewModel, controller: viewModel.cameraController)
+        }
+        .fullScreenCover(isPresented: $isShowingCanonMonitor) {
+            CanonMonitorView(viewModel: viewModel)
         }
         .onAppear {
             lanSync.start()
@@ -502,6 +506,27 @@ struct ProjectsHomeView: View {
             }
 
             Spacer()
+
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                isShowingCanonMonitor = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "video.badge.waveform")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.accent)
+                    Text("监看")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(VeyoTheme.surface, in: Capsule())
+                .overlay(
+                    Capsule().stroke(VeyoTheme.accent.opacity(0.35), lineWidth: 0.8)
+                )
+            }
+            .buttonStyle(.plain)
 
             Button {
                 isShowingLANSyncSheet = true

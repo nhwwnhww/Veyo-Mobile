@@ -240,6 +240,7 @@ public final class DarkroomViewModel {
     // MARK: - Workspace Multi-Clip Timeline State
     public var workspaceTimeline: WorkspaceTimelineSequence = .empty
     public var selectedWorkspaceClipID: UUID?
+    public var selectedWorkspaceAudioClipID: UUID?
     public var workspacePlayheadSeconds: Double = 0
     public var isWorkspacePlaying: Bool = false
     public var workspaceFilmstrips: [UUID: [UIImage]] = [:]
@@ -251,6 +252,16 @@ public final class DarkroomViewModel {
     public var cloudTransitionEntries: [WorkspaceTransitionCatalogEntry] = []
     public var isShowingWorkspaceAddSheet: Bool = false
     public var isReplacingWorkspaceClip: Bool = false
+    public var isShowingWorkspaceMusicSheet: Bool = false
+    public var isReplacingWorkspaceAudioClip: Bool = false
+    public var workspaceMusicCatalogURL: String = UserDefaults.standard.string(forKey: WorkspaceMusicStorage.catalogURLDefaultsKey) ?? ""
+    public var workspaceMusicCatalogTracks: [WorkspaceMusicCatalogEntry] = []
+    public var workspaceMusicCatalogName: String? = nil
+    public var isLoadingWorkspaceMusicCatalog: Bool = false
+    public var workspaceMusicErrorMessage: String? = nil
+    public var downloadingMusicTrackID: String? = nil
+    public var isImportingWorkspaceAudio: Bool = false
+    public let workspaceAudioPlayback = WorkspaceAudioPlaybackController()
     public var isShowingWorkspaceExportSheet: Bool = false
     public var isExportingWorkspace: Bool = false
     public var workspaceExportProgress: ExportProgress?
@@ -6057,6 +6068,9 @@ public final class DarkroomViewModel {
         if let sel = selectedWorkspaceClipID, !workspaceTimeline.clips.contains(where: { $0.id == sel }) {
             selectedWorkspaceClipID = workspaceTimeline.clips.first?.id
         }
+        if let audioSel = selectedWorkspaceAudioClipID, !workspaceTimeline.audioClips.contains(where: { $0.id == audioSel }) {
+            selectedWorkspaceAudioClipID = nil
+        }
         workspacePlayheadSeconds = min(max(0, workspacePlayheadSeconds), workspaceTotalDuration)
         schedulePersistActiveProject()
         generateWorkspaceFilmstripsIfNeeded()
@@ -6072,6 +6086,9 @@ public final class DarkroomViewModel {
         if let sel = selectedWorkspaceClipID, !workspaceTimeline.clips.contains(where: { $0.id == sel }) {
             selectedWorkspaceClipID = workspaceTimeline.clips.first?.id
         }
+        if let audioSel = selectedWorkspaceAudioClipID, !workspaceTimeline.audioClips.contains(where: { $0.id == audioSel }) {
+            selectedWorkspaceAudioClipID = nil
+        }
         workspacePlayheadSeconds = min(max(0, workspacePlayheadSeconds), workspaceTotalDuration)
         schedulePersistActiveProject()
         generateWorkspaceFilmstripsIfNeeded()
@@ -6081,6 +6098,22 @@ public final class DarkroomViewModel {
 
     public func selectWorkspaceClip(_ id: UUID?) {
         selectedWorkspaceClipID = id
+        if id != nil {
+            selectedWorkspaceAudioClipID = nil
+        }
+    }
+
+    public var selectedWorkspaceAudioClip: WorkspaceAudioClip? {
+        guard let id = selectedWorkspaceAudioClipID else { return nil }
+        return workspaceTimeline.audioClips.first(where: { $0.id == id })
+    }
+
+    public func selectWorkspaceAudioClip(_ id: UUID?) {
+        selectedWorkspaceAudioClipID = id
+        if id != nil {
+            selectedWorkspaceClipID = nil
+            activeTransitionEditClipID = nil
+        }
     }
 
     public func appendMediaItemsToWorkspace(_ ids: [UUID], showConfirmationToast: Bool = false) {
@@ -6615,9 +6648,12 @@ public final class DarkroomViewModel {
         let clamped = min(max(0, seconds), workspaceTotalDuration)
         workspacePlayheadSeconds = clamped
         if let hit = workspaceTimeline.hitTest(timelineSeconds: clamped) {
-            if selectedWorkspaceClipID == nil {
+            if selectedWorkspaceClipID == nil && selectedWorkspaceAudioClipID == nil {
                 selectedWorkspaceClipID = hit.clip.id
             }
+        }
+        if isWorkspacePlaying {
+            workspaceAudioPlayback.sync(timeline: workspaceTimeline, playheadSeconds: clamped, isPlaying: true)
         }
         renderWorkspaceFrameAtPlayhead(accurate: accurate)
     }
@@ -6634,6 +6670,7 @@ public final class DarkroomViewModel {
         isWorkspacePlaying = false
         workspacePlaybackTask?.cancel()
         workspacePlaybackTask = nil
+        workspaceAudioPlayback.pauseTimelineAudio()
     }
 
     private func startWorkspacePlayback() {
@@ -6642,6 +6679,7 @@ public final class DarkroomViewModel {
             workspacePlayheadSeconds = 0
         }
         isWorkspacePlaying = true
+        workspaceAudioPlayback.sync(timeline: workspaceTimeline, playheadSeconds: workspacePlayheadSeconds, isPlaying: true)
         workspacePlaybackTask?.cancel()
         workspacePlaybackTask = Task { [weak self] in
             guard let self else { return }
@@ -6658,6 +6696,7 @@ public final class DarkroomViewModel {
                     break
                 } else {
                     self.workspacePlayheadSeconds = nextTime
+                    self.workspaceAudioPlayback.sync(timeline: self.workspaceTimeline, playheadSeconds: nextTime, isPlaying: true)
                     await self.renderWorkspaceFrameNow(at: nextTime, accurate: false)
                 }
                 try? await Task.sleep(nanoseconds: 33_000_000)
@@ -6895,6 +6934,226 @@ public final class DarkroomViewModel {
         }
     }
 
+    // MARK: - Workspace Music Track & Google Drive Catalog
+
+    public func toggleWorkspaceOriginalAudioMuted() {
+        pushWorkspaceUndoSnapshot()
+        workspaceTimeline.isOriginalAudioMuted.toggle()
+        schedulePersistActiveProject()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        showToast(workspaceTimeline.isOriginalAudioMuted ? "已关闭视频原声" : "已开启视频原声")
+    }
+
+    public func openWorkspaceMusicPicker(replacing: Bool = false) {
+        pauseWorkspacePlayback()
+        workspaceMusicErrorMessage = nil
+        isReplacingWorkspaceAudioClip = replacing
+        isShowingWorkspaceMusicSheet = true
+        if !workspaceMusicCatalogURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           workspaceMusicCatalogTracks.isEmpty {
+            refreshWorkspaceMusicCatalog()
+        }
+    }
+
+    public func saveAndFetchWorkspaceMusicCatalog(urlString: String) {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        workspaceMusicCatalogURL = trimmed
+        UserDefaults.standard.set(trimmed, forKey: WorkspaceMusicStorage.catalogURLDefaultsKey)
+        refreshWorkspaceMusicCatalog()
+    }
+
+    public func refreshWorkspaceMusicCatalog() {
+        let source = workspaceMusicCatalogURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !source.isEmpty else {
+            workspaceMusicCatalogTracks = []
+            workspaceMusicCatalogName = nil
+            workspaceMusicErrorMessage = nil
+            return
+        }
+        isLoadingWorkspaceMusicCatalog = true
+        workspaceMusicErrorMessage = nil
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let provider = GoogleDrivePublicMusicCatalog(catalogSource: source)
+                let doc = try await provider.fetchCatalog()
+                self.workspaceMusicCatalogTracks = doc.tracks
+                self.workspaceMusicCatalogName = doc.name
+                self.isLoadingWorkspaceMusicCatalog = false
+            } catch {
+                self.isLoadingWorkspaceMusicCatalog = false
+                self.workspaceMusicErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func togglePreviewCatalogTrack(_ entry: WorkspaceMusicCatalogEntry) {
+        if workspaceAudioPlayback.previewingTrackID == entry.id {
+            workspaceAudioPlayback.stopPreview()
+            return
+        }
+        workspaceMusicErrorMessage = nil
+        if let cached = WorkspaceMusicStorage.cachedURLIfPresent(for: entry) {
+            workspaceAudioPlayback.togglePreview(url: cached, trackID: entry.id)
+            return
+        }
+        downloadingMusicTrackID = entry.id
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let localURL = try await WorkspaceMusicStorage.downloadCatalogTrack(entry)
+                self.downloadingMusicTrackID = nil
+                self.workspaceAudioPlayback.togglePreview(url: localURL, trackID: entry.id)
+            } catch {
+                self.downloadingMusicTrackID = nil
+                self.workspaceMusicErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func addCatalogMusicTrack(_ entry: WorkspaceMusicCatalogEntry) {
+        workspaceAudioPlayback.stopPreview()
+        downloadingMusicTrackID = entry.id
+        workspaceMusicErrorMessage = nil
+        let preferredDur = workspaceTotalDuration > 0.5 ? workspaceTotalDuration : nil
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let clip = try await WorkspaceMusicStorage.importCatalogTrack(
+                    entry,
+                    preferredTimelineDuration: preferredDur
+                )
+                self.downloadingMusicTrackID = nil
+                self.commitAddedWorkspaceAudioClip(clip)
+            } catch {
+                self.downloadingMusicTrackID = nil
+                self.workspaceMusicErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func importLocalAudioFileToWorkspace(url: URL) {
+        workspaceAudioPlayback.stopPreview()
+        isImportingWorkspaceAudio = true
+        workspaceMusicErrorMessage = nil
+        let preferredDur = workspaceTotalDuration > 0.5 ? workspaceTotalDuration : nil
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let clip = try await WorkspaceMusicStorage.importLocalAudioFile(
+                    from: url,
+                    sourceKind: .localFile,
+                    preferredTimelineDuration: preferredDur
+                )
+                self.isImportingWorkspaceAudio = false
+                self.commitAddedWorkspaceAudioClip(clip)
+            } catch {
+                self.isImportingWorkspaceAudio = false
+                self.workspaceMusicErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func extractVideoAudioToWorkspace(videoURL: URL, title: String? = nil) {
+        workspaceAudioPlayback.stopPreview()
+        isImportingWorkspaceAudio = true
+        workspaceMusicErrorMessage = nil
+        let preferredDur = workspaceTotalDuration > 0.5 ? workspaceTotalDuration : nil
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let clip = try await WorkspaceMusicStorage.extractAudioFromVideo(
+                    videoURL: videoURL,
+                    title: title,
+                    preferredTimelineDuration: preferredDur
+                )
+                self.isImportingWorkspaceAudio = false
+                self.commitAddedWorkspaceAudioClip(clip)
+            } catch {
+                self.isImportingWorkspaceAudio = false
+                self.workspaceMusicErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func commitAddedWorkspaceAudioClip(_ newClip: WorkspaceAudioClip) {
+        pushWorkspaceUndoSnapshot()
+        var clip = newClip
+        if isReplacingWorkspaceAudioClip,
+           let selectedID = selectedWorkspaceAudioClipID,
+           let idx = workspaceTimeline.audioClips.firstIndex(where: { $0.id == selectedID }) {
+            let existing = workspaceTimeline.audioClips[idx]
+            clip.timelineStartSeconds = existing.timelineStartSeconds
+            clip.volume = existing.volume
+            clip.fadeInSeconds = existing.fadeInSeconds
+            clip.fadeOutSeconds = existing.fadeOutSeconds
+            workspaceTimeline.audioClips[idx] = clip
+        } else {
+            // Phase 1 single-BGM track: place cleanly at 00:00
+            clip.timelineStartSeconds = 0
+            workspaceTimeline.audioClips = [clip]
+        }
+        selectedWorkspaceAudioClipID = clip.id
+        selectedWorkspaceClipID = nil
+        isReplacingWorkspaceAudioClip = false
+        isShowingWorkspaceMusicSheet = false
+        workspaceAudioPlayback.stopTimelineAudio()
+        schedulePersistActiveProject()
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        showToast("已添加音乐：\(clip.title)")
+    }
+
+    public func setSelectedWorkspaceAudioVolume(_ volume: Double, commitUndo: Bool = false) {
+        guard let id = selectedWorkspaceAudioClipID,
+              let idx = workspaceTimeline.audioClips.firstIndex(where: { $0.id == id }) else { return }
+        if commitUndo { pushWorkspaceUndoSnapshot() }
+        workspaceTimeline.audioClips[idx].volume = min(max(volume, 0.0), 1.0)
+        schedulePersistActiveProject()
+    }
+
+    public func setSelectedWorkspaceAudioFade(fadeIn: Double, fadeOut: Double, commitUndo: Bool = false) {
+        guard let id = selectedWorkspaceAudioClipID,
+              let idx = workspaceTimeline.audioClips.firstIndex(where: { $0.id == id }) else { return }
+        if commitUndo { pushWorkspaceUndoSnapshot() }
+        workspaceTimeline.audioClips[idx].fadeInSeconds = min(max(fadeIn, 0.0), 5.0)
+        workspaceTimeline.audioClips[idx].fadeOutSeconds = min(max(fadeOut, 0.0), 5.0)
+        schedulePersistActiveProject()
+    }
+
+    public func trimWorkspaceAudioClip(
+        id: UUID,
+        newSourceStart: Double,
+        newSourceEnd: Double,
+        newTimelineStart: Double? = nil,
+        commitUndo: Bool = false
+    ) {
+        guard let idx = workspaceTimeline.audioClips.firstIndex(where: { $0.id == id }) else { return }
+        if commitUndo { pushWorkspaceUndoSnapshot() }
+        var clip = workspaceTimeline.audioClips[idx]
+        let safeStart = min(max(0, newSourceStart), max(0, clip.sourceTotalDurationSeconds - 0.3))
+        let safeEnd = min(max(safeStart + 0.3, newSourceEnd), clip.sourceTotalDurationSeconds)
+        clip.sourceStartSeconds = safeStart
+        clip.sourceEndSeconds = safeEnd
+        if let newTimelineStart {
+            clip.timelineStartSeconds = max(0, newTimelineStart)
+        }
+        workspaceTimeline.audioClips[idx] = clip
+        schedulePersistActiveProject()
+    }
+
+    public func deleteSelectedWorkspaceAudioClip() {
+        guard let id = selectedWorkspaceAudioClipID,
+              let idx = workspaceTimeline.audioClips.firstIndex(where: { $0.id == id }) else { return }
+        pushWorkspaceUndoSnapshot()
+        workspaceTimeline.audioClips.remove(at: idx)
+        selectedWorkspaceAudioClipID = nil
+        selectedWorkspaceClipID = workspaceTimeline.clips.first?.id
+        workspaceAudioPlayback.stopTimelineAudio()
+        schedulePersistActiveProject()
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        showToast("已移除背景音乐")
+    }
+
     public func startWorkspaceExport() {
         guard !isExportingWorkspace, !workspaceTimeline.clips.isEmpty else { return }
         pauseWorkspacePlayback()
@@ -6908,6 +7167,8 @@ public final class DarkroomViewModel {
         }
 
         let clipsSnapshot = workspaceTimeline.clips
+        let audioClipsSnapshot = workspaceTimeline.audioClips
+        let muteOriginalSnapshot = workspaceTimeline.isOriginalAudioMuted
         let preset = exportConfig.videoExportPreset
         let projectName = activeProject?.name ?? "VeyoWorkspace"
         let trimmedCustom = workspaceExportFilename.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6949,6 +7210,22 @@ public final class DarkroomViewModel {
                     return
                 }
 
+                var audioSegments: [MobileVideoExporter.WorkspaceExportAudioSegment] = []
+                for audioClip in audioClipsSnapshot {
+                    let audioURL = WorkspaceMusicStorage.resolveLocalURL(forRelativePath: audioClip.localRelativePath)
+                    guard FileManager.default.fileExists(atPath: audioURL.path) else { continue }
+                    let audioAsset = AVURLAsset(url: audioURL)
+                    audioSegments.append(MobileVideoExporter.WorkspaceExportAudioSegment(
+                        asset: audioAsset,
+                        timelineStartSeconds: audioClip.timelineStartSeconds,
+                        sourceStartSeconds: audioClip.sourceStartSeconds,
+                        sourceEndSeconds: audioClip.sourceEndSeconds,
+                        volume: audioClip.volume,
+                        fadeInSeconds: audioClip.fadeInSeconds,
+                        fadeOutSeconds: audioClip.fadeOutSeconds
+                    ))
+                }
+
                 guard let activeRenderer = self.renderer else {
                     self.isExportingWorkspace = false
                     self.workspaceExportErrorMessage = "渲染引擎未就绪，无法导出。"
@@ -6964,6 +7241,8 @@ public final class DarkroomViewModel {
                 let exporter = MobileVideoExporter(renderer: activeRenderer)
                 let finalURL = try await exporter.exportTimeline(
                     segments: segments,
+                    audioSegments: audioSegments,
+                    muteOriginalAudio: muteOriginalSnapshot,
                     outputURL: outURL,
                     preset: preset
                 ) { [weak self] progress in

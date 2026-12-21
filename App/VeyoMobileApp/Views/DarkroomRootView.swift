@@ -167,6 +167,11 @@ struct DarkroomRootView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
+        .sheet(isPresented: $viewModel.isShowingWorkspaceMusicSheet) {
+            WorkspaceMusicSheetView(viewModel: viewModel)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
         .sheet(
             isPresented: $viewModel.isVideoSmartGradeSheetPresented,
             onDismiss: { viewModel.handleVideoSmartGradeSheetDismissed() }

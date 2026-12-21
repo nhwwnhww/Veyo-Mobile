@@ -494,6 +494,9 @@ struct WorkspaceTimelineView: View {
     @State private var activeInlineTool: WorkspaceInlineTool? = nil
     @State private var trimAnchorStart: Double? = nil
     @State private var trimAnchorEnd: Double? = nil
+    @State private var audioTrimAnchorStart: Double? = nil
+    @State private var audioTrimAnchorEnd: Double? = nil
+    @State private var audioTrimAnchorTimelineStart: Double? = nil
     @State private var hasCommittedTrimUndo: Bool = false
     @State private var scrollPosition = ScrollPosition(x: 0)
     @State private var isUserScrollingTimeline: Bool = false
@@ -504,9 +507,12 @@ struct WorkspaceTimelineView: View {
         case speed
         case volume
         case duration
+        case audioVolume
+        case audioFade
     }
 
     private let trackHeight: CGFloat = 56
+    private let audioTrackHeight: CGFloat = 38
     private let rulerHeight: CGFloat = 24
 
     var body: some View {
@@ -525,11 +531,18 @@ struct WorkspaceTimelineView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             } else {
                 timelineCanvas
-                    .frame(height: 118)
+                    .frame(height: 164)
 
-                if let tool = activeInlineTool, let clip = viewModel.selectedWorkspaceClip {
-                    inlineToolBar(tool: tool, clip: clip)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                if let tool = activeInlineTool {
+                    if let audioClip = viewModel.selectedWorkspaceAudioClip,
+                       (tool == .audioVolume || tool == .audioFade) {
+                        audioInlineToolBar(tool: tool, clip: audioClip)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    } else if let clip = viewModel.selectedWorkspaceClip,
+                              (tool == .speed || tool == .volume || tool == .duration) {
+                        inlineToolBar(tool: tool, clip: clip)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
 
                 bottomActionToolbar
@@ -713,6 +726,13 @@ struct WorkspaceTimelineView: View {
 
                         clipTrackRow
                             .frame(height: trackHeight)
+                            .overlay(alignment: .leading) {
+                                originalAudioMuteButton
+                                    .offset(x: -58)
+                            }
+
+                        musicTrackRow
+                            .frame(height: audioTrackHeight)
                     }
                     .padding(.horizontal, halfWidth)
                 }
@@ -771,14 +791,14 @@ struct WorkspaceTimelineView: View {
                         }
                 )
 
-                // Fixed-center white vertical playhead line + floating time label
+                // Fixed-center white vertical playhead line spanning video + music tracks
                 VStack(spacing: 0) {
                     Rectangle()
                         .fill(Color.white)
-                        .frame(width: 2, height: 92)
+                        .frame(width: 2, height: 126)
                         .shadow(color: .black.opacity(0.6), radius: 2)
                 }
-                .position(x: halfWidth, y: 64)
+                .position(x: halfWidth, y: 84)
                 .allowsHitTesting(false)
 
                 Text(formatMMSS(viewModel.workspacePlayheadSeconds))
@@ -788,10 +808,10 @@ struct WorkspaceTimelineView: View {
                     .padding(.horizontal, 5)
                     .padding(.vertical, 2)
                     .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                    .position(x: halfWidth, y: 92)
+                    .position(x: halfWidth, y: 150)
                     .allowsHitTesting(false)
 
-                // Floating right '+' button to add clips
+                // Floating right '+' button aligned with the video clip track
                 HStack {
                     Spacer()
                     Button {
@@ -807,7 +827,7 @@ struct WorkspaceTimelineView: View {
                     }
                     .padding(.trailing, 14)
                 }
-                .offset(y: 16)
+                .offset(y: -2)
             }
             .frame(width: viewportWidth, height: geo.size.height)
             .clipped()
@@ -1080,6 +1100,10 @@ struct WorkspaceTimelineView: View {
                     .frame(width: 34, alignment: .trailing)
             }
 
+            default:
+                EmptyView()
+            }
+
             Button {
                 withAnimation(.easeInOut(duration: 0.18)) {
                     activeInlineTool = nil
@@ -1095,59 +1119,387 @@ struct WorkspaceTimelineView: View {
         .background(VeyoTheme.surface)
     }
 
+    // MARK: - Original Audio Mute Toggle & Music Track Row
+
+    private var originalAudioMuteButton: some View {
+        let isMuted = viewModel.workspaceTimeline.isOriginalAudioMuted
+        return Button {
+            viewModel.toggleWorkspaceOriginalAudioMuted()
+        } label: {
+            VStack(spacing: 4) {
+                Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(isMuted ? Color.red.opacity(0.9) : VeyoTheme.textPrimary.opacity(0.85))
+                Text(isMuted ? "原声关" : "原声开")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(isMuted ? Color.red.opacity(0.85) : VeyoTheme.textSecondary)
+            }
+            .frame(width: 48, height: trackHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var musicTrackRow: some View {
+        let audioClips = viewModel.workspaceTimeline.audioClips
+        let placeholderWidth = max(200, CGFloat(max(viewModel.workspaceTotalDuration, 4.0)) * pixelsPerSecond)
+
+        return ZStack(alignment: .leading) {
+            if audioClips.isEmpty {
+                Button {
+                    viewModel.openWorkspaceMusicPicker(replacing: false)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "music.note")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("添加音乐")
+                            .font(.system(size: 12, weight: .medium))
+                        Spacer()
+                    }
+                    .foregroundStyle(VeyoTheme.textSecondary)
+                    .padding(.horizontal, 12)
+                    .frame(width: placeholderWidth, height: audioTrackHeight)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.white.opacity(0.08))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke(Color.white.opacity(0.06), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+            } else {
+                ForEach(audioClips) { audioClip in
+                    let clipWidth = max(54, CGFloat(audioClip.timelineDurationSeconds) * pixelsPerSecond)
+                    let isSelected = viewModel.selectedWorkspaceAudioClipID == audioClip.id
+                    audioClipBlockView(clip: audioClip, width: clipWidth, isSelected: isSelected)
+                        .offset(x: CGFloat(audioClip.timelineStartSeconds) * pixelsPerSecond)
+                }
+            }
+        }
+        .frame(height: audioTrackHeight, alignment: .leading)
+    }
+
+    private func audioClipBlockView(clip: WorkspaceAudioClip, width: CGFloat, isSelected: Bool) -> some View {
+        ZStack(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Color.teal.opacity(isSelected ? 0.34 : 0.22))
+
+            // Lightweight waveform bars
+            audioWaveformBars(peaks: clip.waveformPeaks, width: max(12, width - 8))
+                .padding(.horizontal, 4)
+                .allowsHitTesting(false)
+
+            // Title & quick metadata pill
+            HStack(spacing: 5) {
+                Image(systemName: "music.note")
+                    .font(.system(size: 10, weight: .bold))
+                Text(clip.title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if clip.fadeInSeconds > 0.05 || clip.fadeOutSeconds > 0.05 {
+                    Image(systemName: "chart.line.uptrend.xyaxis")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.8))
+                }
+                Text("\(Int(round(clip.volume * 100)))%")
+                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.8))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, isSelected ? 16 : 9)
+            .allowsHitTesting(false)
+
+            if isSelected {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(Color.teal, lineWidth: 2)
+
+                HStack {
+                    audioTrimHandleView(isLeading: true, clip: clip)
+                    Spacer()
+                    audioTrimHandleView(isLeading: false, clip: clip)
+                }
+            } else {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(Color.teal.opacity(0.45), lineWidth: 1)
+            }
+        }
+        .frame(width: width, height: audioTrackHeight)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            activeInlineTool = nil
+            viewModel.selectWorkspaceAudioClip(clip.id)
+        }
+    }
+
+    private func audioWaveformBars(peaks: [Float], width: CGFloat) -> some View {
+        let barCount = max(8, min(96, Int(width / 4.5)))
+        let sourcePeaks = peaks.isEmpty ? [Float](repeating: 0.4, count: barCount) : peaks
+        return HStack(alignment: .center, spacing: 2) {
+            ForEach(0..<barCount, id: \.self) { idx in
+                let mappedIdx = min(sourcePeaks.count - 1, (idx * sourcePeaks.count) / barCount)
+                let level = CGFloat(max(0.15, min(1.0, sourcePeaks[mappedIdx])))
+                Capsule(style: .continuous)
+                    .fill(Color.teal.opacity(0.55))
+                    .frame(width: 2, height: max(4, level * (audioTrackHeight - 12)))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+    }
+
+    private func audioTrimHandleView(isLeading: Bool, clip: WorkspaceAudioClip) -> some View {
+        RoundedRectangle(cornerRadius: 3, style: .continuous)
+            .fill(Color.teal)
+            .frame(width: 11, height: audioTrackHeight)
+            .overlay(
+                Capsule()
+                    .fill(Color.black.opacity(0.85))
+                    .frame(width: 2, height: 14)
+            )
+            .contentShape(Rectangle().inset(by: -6))
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { value in
+                        if viewModel.isWorkspacePlaying {
+                            viewModel.pauseWorkspacePlayback()
+                        }
+                        if audioTrimAnchorStart == nil {
+                            audioTrimAnchorStart = clip.sourceStartSeconds
+                            audioTrimAnchorEnd = clip.sourceEndSeconds
+                            audioTrimAnchorTimelineStart = clip.timelineStartSeconds
+                            hasCommittedTrimUndo = false
+                        }
+                        let deltaSec = Double(value.translation.width / pixelsPerSecond)
+                        let shouldCommitUndo = !hasCommittedTrimUndo
+                        hasCommittedTrimUndo = true
+                        if isLeading {
+                            let baseStart = audioTrimAnchorStart ?? clip.sourceStartSeconds
+                            let baseEnd = audioTrimAnchorEnd ?? clip.sourceEndSeconds
+                            let baseTimeline = audioTrimAnchorTimelineStart ?? clip.timelineStartSeconds
+                            let newStart = min(max(0, baseStart + deltaSec), max(0, baseEnd - 0.3))
+                            let appliedDelta = newStart - baseStart
+                            viewModel.trimWorkspaceAudioClip(
+                                id: clip.id,
+                                newSourceStart: newStart,
+                                newSourceEnd: baseEnd,
+                                newTimelineStart: max(0, baseTimeline + appliedDelta),
+                                commitUndo: shouldCommitUndo
+                            )
+                        } else {
+                            let baseStart = audioTrimAnchorStart ?? clip.sourceStartSeconds
+                            let baseEnd = audioTrimAnchorEnd ?? clip.sourceEndSeconds
+                            let newEnd = min(max(baseStart + 0.3, baseEnd + deltaSec), clip.sourceTotalDurationSeconds)
+                            viewModel.trimWorkspaceAudioClip(
+                                id: clip.id,
+                                newSourceStart: baseStart,
+                                newSourceEnd: newEnd,
+                                newTimelineStart: nil,
+                                commitUndo: shouldCommitUndo
+                            )
+                        }
+                    }
+                    .onEnded { _ in
+                        audioTrimAnchorStart = nil
+                        audioTrimAnchorEnd = nil
+                        audioTrimAnchorTimelineStart = nil
+                        hasCommittedTrimUndo = false
+                    }
+            )
+    }
+
+    private func audioInlineToolBar(tool: WorkspaceInlineTool, clip: WorkspaceAudioClip) -> some View {
+        HStack(spacing: 10) {
+            switch tool {
+            case .audioVolume:
+                Button {
+                    viewModel.setSelectedWorkspaceAudioVolume(clip.volume > 0.01 ? 0.0 : 0.85, commitUndo: true)
+                } label: {
+                    Image(systemName: clip.volume > 0.01 ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.teal)
+                }
+                Slider(
+                    value: Binding(
+                        get: { clip.volume },
+                        set: { viewModel.setSelectedWorkspaceAudioVolume($0, commitUndo: false) }
+                    ),
+                    in: 0...1
+                )
+                .tint(.teal)
+                Text("\(Int(round(clip.volume * 100)))%")
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(VeyoTheme.textPrimary)
+                    .frame(width: 40, alignment: .trailing)
+            case .audioFade:
+                VStack(spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text("淡入")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                            .frame(width: 28, alignment: .leading)
+                        Slider(
+                            value: Binding(
+                                get: { clip.fadeInSeconds },
+                                set: { viewModel.setSelectedWorkspaceAudioFade(fadeIn: $0, fadeOut: clip.fadeOutSeconds) }
+                            ),
+                            in: 0...5.0,
+                            step: 0.1
+                        )
+                        .tint(.teal)
+                        Text(String(format: "%.1fs", clip.fadeInSeconds))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                    HStack(spacing: 8) {
+                        Text("淡出")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                            .frame(width: 28, alignment: .leading)
+                        Slider(
+                            value: Binding(
+                                get: { clip.fadeOutSeconds },
+                                set: { viewModel.setSelectedWorkspaceAudioFade(fadeIn: clip.fadeInSeconds, fadeOut: $0) }
+                            ),
+                            in: 0...5.0,
+                            step: 0.1
+                        )
+                        .tint(.teal)
+                        Text(String(format: "%.1fs", clip.fadeOutSeconds))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+            default:
+                EmptyView()
+            }
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    activeInlineTool = nil
+                }
+            } label: {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 18))
+                    .foregroundStyle(.teal)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(VeyoTheme.surface)
+    }
+
     // MARK: - Bottom Contextual Action Toolbar
 
     private var bottomActionToolbar: some View {
+        if viewModel.selectedWorkspaceAudioClip != nil {
+            return AnyView(
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 24) {
+                        workspaceToolButton(icon: "chevron.left", title: "返回", enabled: true) {
+                            activeInlineTool = nil
+                            viewModel.selectWorkspaceAudioClip(nil)
+                            if viewModel.selectedWorkspaceClipID == nil {
+                                viewModel.selectWorkspaceClip(viewModel.workspaceTimeline.clips.first?.id)
+                            }
+                        }
+                        workspaceToolButton(
+                            icon: "speaker.wave.2",
+                            title: "音量",
+                            enabled: true,
+                            isActive: activeInlineTool == .audioVolume
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                activeInlineTool = activeInlineTool == .audioVolume ? nil : .audioVolume
+                            }
+                        }
+                        workspaceToolButton(
+                            icon: "chart.line.uptrend.xyaxis",
+                            title: "淡入淡出",
+                            enabled: true,
+                            isActive: activeInlineTool == .audioFade
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                activeInlineTool = activeInlineTool == .audioFade ? nil : .audioFade
+                            }
+                        }
+                        workspaceToolButton(icon: "arrow.left.arrow.right", title: "替换", enabled: true) {
+                            activeInlineTool = nil
+                            viewModel.openWorkspaceMusicPicker(replacing: true)
+                        }
+                        workspaceToolButton(icon: "trash", title: "删除", enabled: true, isDestructive: true) {
+                            activeInlineTool = nil
+                            viewModel.deleteSelectedWorkspaceAudioClip()
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                }
+            )
+        }
+
         let hasSelection = viewModel.selectedWorkspaceClip != nil
         let hasClips = !viewModel.workspaceTimeline.clips.isEmpty
         let isPhotoSelected = viewModel.selectedWorkspaceClip.map { viewModel.isWorkspaceClipPhoto($0) } ?? false
 
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 22) {
-                workspaceToolButton(icon: "scissors", title: "分割", enabled: hasClips) {
-                    viewModel.splitSelectedWorkspaceClipAtPlayhead()
-                }
-                workspaceToolButton(icon: "plus.square.on.square", title: "复制", enabled: hasSelection) {
-                    viewModel.duplicateSelectedWorkspaceClip()
-                }
-                workspaceToolButton(icon: "trash", title: "删除", enabled: hasSelection, isDestructive: true) {
-                    activeInlineTool = nil
-                    viewModel.deleteSelectedWorkspaceClip()
-                }
-                if isPhotoSelected {
-                    workspaceToolButton(icon: "clock", title: "时长", enabled: hasSelection, isActive: activeInlineTool == .duration) {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            activeInlineTool = activeInlineTool == .duration ? nil : .duration
+        return AnyView(
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 22) {
+                    workspaceToolButton(icon: "scissors", title: "分割", enabled: hasClips) {
+                        viewModel.splitSelectedWorkspaceClipAtPlayhead()
+                    }
+                    workspaceToolButton(icon: "music.note", title: "音乐", enabled: true) {
+                        activeInlineTool = nil
+                        viewModel.openWorkspaceMusicPicker(replacing: false)
+                    }
+                    workspaceToolButton(icon: "plus.square.on.square", title: "复制", enabled: hasSelection) {
+                        viewModel.duplicateSelectedWorkspaceClip()
+                    }
+                    workspaceToolButton(icon: "trash", title: "删除", enabled: hasSelection, isDestructive: true) {
+                        activeInlineTool = nil
+                        viewModel.deleteSelectedWorkspaceClip()
+                    }
+                    if isPhotoSelected {
+                        workspaceToolButton(icon: "clock", title: "时长", enabled: hasSelection, isActive: activeInlineTool == .duration) {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                activeInlineTool = activeInlineTool == .duration ? nil : .duration
+                            }
+                        }
+                    } else {
+                        workspaceToolButton(icon: "speedometer", title: "变速", enabled: hasSelection, isActive: activeInlineTool == .speed) {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                activeInlineTool = activeInlineTool == .speed ? nil : .speed
+                            }
+                        }
+                        workspaceToolButton(icon: "speaker.wave.2", title: "音量", enabled: hasSelection, isActive: activeInlineTool == .volume) {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                activeInlineTool = activeInlineTool == .volume ? nil : .volume
+                            }
                         }
                     }
-                } else {
-                    workspaceToolButton(icon: "speedometer", title: "变速", enabled: hasSelection, isActive: activeInlineTool == .speed) {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            activeInlineTool = activeInlineTool == .speed ? nil : .speed
-                        }
+                    workspaceToolButton(icon: "slider.horizontal.3", title: "去调色", enabled: hasClips) {
+                        viewModel.openSelectedWorkspaceClipInDevelop()
                     }
-                    workspaceToolButton(icon: "speaker.wave.2", title: "音量", enabled: hasSelection, isActive: activeInlineTool == .volume) {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            activeInlineTool = activeInlineTool == .volume ? nil : .volume
-                        }
+                    workspaceToolButton(icon: "arrow.left.to.line", title: "左移", enabled: hasSelection) {
+                        viewModel.moveSelectedWorkspaceClip(offset: -1)
+                    }
+                    workspaceToolButton(icon: "arrow.right.to.line", title: "右移", enabled: hasSelection) {
+                        viewModel.moveSelectedWorkspaceClip(offset: 1)
+                    }
+                    workspaceToolButton(icon: "arrow.left.arrow.right", title: "替换", enabled: hasSelection) {
+                        viewModel.isReplacingWorkspaceClip = true
+                        viewModel.isShowingWorkspaceAddSheet = true
                     }
                 }
-                workspaceToolButton(icon: "slider.horizontal.3", title: "去调色", enabled: hasClips) {
-                    viewModel.openSelectedWorkspaceClipInDevelop()
-                }
-                workspaceToolButton(icon: "arrow.left.to.line", title: "左移", enabled: hasSelection) {
-                    viewModel.moveSelectedWorkspaceClip(offset: -1)
-                }
-                workspaceToolButton(icon: "arrow.right.to.line", title: "右移", enabled: hasSelection) {
-                    viewModel.moveSelectedWorkspaceClip(offset: 1)
-                }
-                workspaceToolButton(icon: "arrow.left.arrow.right", title: "替换", enabled: hasSelection) {
-                    viewModel.isReplacingWorkspaceClip = true
-                    viewModel.isShowingWorkspaceAddSheet = true
-                }
+                .padding(.horizontal, 18)
             }
-            .padding(.horizontal, 18)
-        }
+        )
     }
 
     private func workspaceToolButton(

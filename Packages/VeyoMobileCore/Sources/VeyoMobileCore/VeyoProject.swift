@@ -266,15 +266,60 @@ public struct WorkspaceTimelineClip: Identifiable, Codable, Equatable, Sendable 
 /// Non-destructive multi-clip timeline sequence persisted inside `.veyoproj.json`.
 public struct WorkspaceTimelineSequence: Codable, Equatable, Sendable {
     public var clips: [WorkspaceTimelineClip]
+    public var isOriginalAudioMuted: Bool
+    public var audioClips: [WorkspaceAudioClip]
 
-    public static let empty = WorkspaceTimelineSequence(clips: [])
+    public static let empty = WorkspaceTimelineSequence(clips: [], isOriginalAudioMuted: false, audioClips: [])
 
-    public init(clips: [WorkspaceTimelineClip] = []) {
+    public init(
+        clips: [WorkspaceTimelineClip] = [],
+        isOriginalAudioMuted: Bool = false,
+        audioClips: [WorkspaceAudioClip] = []
+    ) {
         self.clips = clips
+        self.isOriginalAudioMuted = isOriginalAudioMuted
+        self.audioClips = audioClips
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case clips
+        case isOriginalAudioMuted
+        case audioClips
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.clips = try container.decodeIfPresent([WorkspaceTimelineClip].self, forKey: .clips) ?? []
+        self.isOriginalAudioMuted = try container.decodeIfPresent(Bool.self, forKey: .isOriginalAudioMuted) ?? false
+        self.audioClips = try container.decodeIfPresent([WorkspaceAudioClip].self, forKey: .audioClips) ?? []
     }
 
     public var totalDurationSeconds: Double {
         clips.reduce(0) { $0 + $1.timelineDurationSeconds }
+    }
+
+    public struct ActiveAudioHit: Equatable, Sendable {
+        public let clip: WorkspaceAudioClip
+        public let sourceTimeSeconds: Double
+        public let effectiveVolume: Double
+    }
+
+    /// Returns the active BGM clip (if any) at the specified timeline timestamp.
+    public func activeAudio(at timelineSeconds: Double) -> ActiveAudioHit? {
+        guard timelineSeconds.isFinite else { return nil }
+        for clip in audioClips {
+            if timelineSeconds >= clip.timelineStartSeconds && timelineSeconds <= clip.timelineEndSeconds {
+                let offset = timelineSeconds - clip.timelineStartSeconds
+                let srcTime = min(clip.sourceEndSeconds, clip.sourceStartSeconds + offset)
+                let gain = clip.effectiveVolume(at: timelineSeconds)
+                return ActiveAudioHit(
+                    clip: clip,
+                    sourceTimeSeconds: srcTime,
+                    effectiveVolume: gain
+                )
+            }
+        }
+        return nil
     }
 
     public func startTime(for clipID: UUID) -> Double? {

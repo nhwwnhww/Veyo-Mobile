@@ -615,9 +615,44 @@ public final class MobileVideoExporter: @unchecked Sendable {
         }
     }
 
-    /// Exports an ordered sequence of graded video and static photo segments into a single Rec.709 MP4.
+    public struct WorkspaceExportAudioSegment: @unchecked Sendable {
+        public let asset: AVAsset
+        public let timelineStartSeconds: Double
+        public let sourceStartSeconds: Double
+        public let sourceEndSeconds: Double
+        public let volume: Double
+        public let fadeInSeconds: Double
+        public let fadeOutSeconds: Double
+
+        public init(
+            asset: AVAsset,
+            timelineStartSeconds: Double = 0,
+            sourceStartSeconds: Double = 0,
+            sourceEndSeconds: Double,
+            volume: Double = 0.85,
+            fadeInSeconds: Double = 0,
+            fadeOutSeconds: Double = 0
+        ) {
+            self.asset = asset
+            self.timelineStartSeconds = max(0, timelineStartSeconds)
+            self.sourceStartSeconds = max(0, sourceStartSeconds)
+            self.sourceEndSeconds = max(self.sourceStartSeconds + 0.1, sourceEndSeconds)
+            self.volume = min(max(volume, 0.0), 1.0)
+            self.fadeInSeconds = min(max(fadeInSeconds, 0.0), 5.0)
+            self.fadeOutSeconds = min(max(fadeOutSeconds, 0.0), 5.0)
+        }
+
+        public var sourceDurationSeconds: Double {
+            max(0.1, sourceEndSeconds - sourceStartSeconds)
+        }
+    }
+
+    /// Exports an ordered sequence of graded video and static photo segments into a single Rec.709 MP4,
+    /// optionally mixing one or more background music segments and respecting master original-audio mute.
     public func exportTimeline(
         segments: [WorkspaceExportSegment],
+        audioSegments: [WorkspaceExportAudioSegment] = [],
+        muteOriginalAudio: Bool = false,
         outputURL: URL,
         preset: ExportPreset,
         onProgress: @escaping @Sendable (ExportProgress) -> Void
@@ -663,17 +698,21 @@ public final class MobileVideoExporter: @unchecked Sendable {
         let totalDurationSec = max(0.1, segments.reduce(0) { $0 + $1.timelineDurationSeconds })
         let estimatedFrames = max(1, Int((totalDurationSec * targetFPS).rounded()))
 
-        // Build stitched audio composition if audio is enabled
+        // Build stitched & mixed audio composition if audio is enabled
         var audioReader: AVAssetReader?
         var audioOutput: AVAssetReaderAudioMixOutput?
         var audioInput: AVAssetWriterInput?
         if preset.includeAudio {
             let audioComp = AVMutableComposition()
-            if let compAudioTrack = audioComp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+            var activeAudioTracks: [AVMutableCompositionTrack] = []
+            var mixParams: [AVMutableAudioMixInputParameters] = []
+
+            // Track 1: Original video clips' audio (skipped when master original audio is muted)
+            if !muteOriginalAudio,
+               let compAudioTrack = audioComp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
                 var cursor = CMTime.zero
-                var mixParams: [AVMutableAudioMixInputParameters] = []
                 let trackParams = AVMutableAudioMixInputParameters(track: compAudioTrack)
-                var hasAnyAudio = false
+                var hasOriginalAudio = false
 
                 for seg in segments {
                     let segTimelineDur = CMTime(seconds: seg.timelineDurationSeconds, preferredTimescale: 600)
@@ -693,7 +732,7 @@ public final class MobileVideoExporter: @unchecked Sendable {
                                 )
                             }
                             trackParams.setVolume(Float(seg.volume), at: cursor)
-                            hasAnyAudio = true
+                            hasOriginalAudio = true
                         } catch {
                             compAudioTrack.insertEmptyTimeRange(CMTimeRange(start: cursor, duration: segTimelineDur))
                         }
@@ -704,37 +743,107 @@ public final class MobileVideoExporter: @unchecked Sendable {
                     cursor = CMTimeAdd(cursor, segTimelineDur)
                 }
 
-                if hasAnyAudio {
+                if hasOriginalAudio {
+                    activeAudioTracks.append(compAudioTrack)
                     mixParams.append(trackParams)
-                    let audioMix = AVMutableAudioMix()
-                    audioMix.inputParameters = mixParams
-                    let pcmSettings: [String: Any] = [
-                        AVFormatIDKey: kAudioFormatLinearPCM,
+                } else {
+                    audioComp.removeTrack(compAudioTrack)
+                }
+            }
+
+            // Track 2: Background music track(s) mixed with volume + fade-in/fade-out ramps
+            if !audioSegments.isEmpty,
+               let bgmTrack = audioComp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+                let bgmParams = AVMutableAudioMixInputParameters(track: bgmTrack)
+                var hasBGMAudio = false
+
+                for audioSeg in audioSegments {
+                    guard audioSeg.volume > 0.01 else { continue }
+                    guard audioSeg.timelineStartSeconds < totalDurationSec else { continue }
+                    guard let srcTrack = (try? await audioSeg.asset.loadTracks(withMediaType: .audio))?.first else {
+                        continue
+                    }
+
+                    let availableTimelineSec = max(0, totalDurationSec - audioSeg.timelineStartSeconds)
+                    let clampedDurationSec = min(audioSeg.sourceDurationSeconds, availableTimelineSec)
+                    guard clampedDurationSec >= 0.05 else { continue }
+
+                    let srcRange = CMTimeRange(
+                        start: CMTime(seconds: audioSeg.sourceStartSeconds, preferredTimescale: 600),
+                        duration: CMTime(seconds: clampedDurationSec, preferredTimescale: 600)
+                    )
+                    let insertAt = CMTime(seconds: audioSeg.timelineStartSeconds, preferredTimescale: 600)
+
+                    do {
+                        try bgmTrack.insertTimeRange(srcRange, of: srcTrack, at: insertAt)
+                        let vol = Float(audioSeg.volume)
+                        let effFadeIn = min(audioSeg.fadeInSeconds, clampedDurationSec * 0.5)
+                        let effFadeOut = min(audioSeg.fadeOutSeconds, clampedDurationSec * 0.5)
+
+                        if effFadeIn > 0.02 {
+                            let fadeInRange = CMTimeRange(
+                                start: insertAt,
+                                duration: CMTime(seconds: effFadeIn, preferredTimescale: 600)
+                            )
+                            bgmParams.setVolumeRamp(fromStartVolume: 0, toEndVolume: vol, timeRange: fadeInRange)
+                        } else {
+                            bgmParams.setVolume(vol, at: insertAt)
+                        }
+
+                        if effFadeOut > 0.02 {
+                            let fadeOutStart = CMTime(
+                                seconds: audioSeg.timelineStartSeconds + clampedDurationSec - effFadeOut,
+                                preferredTimescale: 600
+                            )
+                            let fadeOutRange = CMTimeRange(
+                                start: fadeOutStart,
+                                duration: CMTime(seconds: effFadeOut, preferredTimescale: 600)
+                            )
+                            bgmParams.setVolumeRamp(fromStartVolume: vol, toEndVolume: 0, timeRange: fadeOutRange)
+                        }
+                        hasBGMAudio = true
+                    } catch {
+                        continue
+                    }
+                }
+
+                if hasBGMAudio {
+                    activeAudioTracks.append(bgmTrack)
+                    mixParams.append(bgmParams)
+                } else {
+                    audioComp.removeTrack(bgmTrack)
+                }
+            }
+
+            if !activeAudioTracks.isEmpty {
+                let audioMix = AVMutableAudioMix()
+                audioMix.inputParameters = mixParams
+                let pcmSettings: [String: Any] = [
+                    AVFormatIDKey: kAudioFormatLinearPCM,
+                    AVSampleRateKey: Self.audioSampleRate,
+                    AVNumberOfChannelsKey: Self.audioChannelCount,
+                    AVLinearPCMBitDepthKey: 16,
+                    AVLinearPCMIsBigEndianKey: false,
+                    AVLinearPCMIsFloatKey: false,
+                    AVLinearPCMIsNonInterleaved: false,
+                ]
+                if let aReader = try? AVAssetReader(asset: audioComp) {
+                    let aOut = AVAssetReaderAudioMixOutput(audioTracks: activeAudioTracks, audioSettings: pcmSettings)
+                    aOut.audioMix = audioMix
+                    aOut.alwaysCopiesSampleData = false
+                    let aacSettings: [String: Any] = [
+                        AVFormatIDKey: kAudioFormatMPEG4AAC,
                         AVSampleRateKey: Self.audioSampleRate,
                         AVNumberOfChannelsKey: Self.audioChannelCount,
-                        AVLinearPCMBitDepthKey: 16,
-                        AVLinearPCMIsBigEndianKey: false,
-                        AVLinearPCMIsFloatKey: false,
-                        AVLinearPCMIsNonInterleaved: false,
+                        AVEncoderBitRateKey: Self.audioBitRate,
                     ]
-                    if let aReader = try? AVAssetReader(asset: audioComp) {
-                        let aOut = AVAssetReaderAudioMixOutput(audioTracks: [compAudioTrack], audioSettings: pcmSettings)
-                        aOut.audioMix = audioMix
-                        aOut.alwaysCopiesSampleData = false
-                        let aacSettings: [String: Any] = [
-                            AVFormatIDKey: kAudioFormatMPEG4AAC,
-                            AVSampleRateKey: Self.audioSampleRate,
-                            AVNumberOfChannelsKey: Self.audioChannelCount,
-                            AVEncoderBitRateKey: Self.audioBitRate,
-                        ]
-                        let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: aacSettings)
-                        aIn.expectsMediaDataInRealTime = false
-                        if aReader.canAdd(aOut) {
-                            aReader.add(aOut)
-                            audioReader = aReader
-                            audioOutput = aOut
-                            audioInput = aIn
-                        }
+                    let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: aacSettings)
+                    aIn.expectsMediaDataInRealTime = false
+                    if aReader.canAdd(aOut) {
+                        aReader.add(aOut)
+                        audioReader = aReader
+                        audioOutput = aOut
+                        audioInput = aIn
                     }
                 }
             }

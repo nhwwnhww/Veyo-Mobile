@@ -1261,6 +1261,32 @@ public final class VeyoCameraController {
         selectedPresetID != nil && !isHoldingOriginalPreview
     }
 
+    // One-Tap Beauty & Face Slimming state
+    public var isBeautyDrawerOpen: Bool = false
+    public var isBeautyEnabled: Bool = false
+    public var beautyIntensity: Double = 0.62
+    public var isFaceSlimEnabled: Bool = false
+    public var faceSlimIntensity: Double = 0.55
+    public var isFaceDetectedForBeauty: Bool = false
+
+    public var currentBeautySettings: CameraBeautySettings {
+        CameraBeautySettings(
+            isBeautyEnabled: isBeautyEnabled,
+            beautyIntensity: beautyIntensity,
+            isFaceSlimEnabled: isFaceSlimEnabled,
+            faceSlimIntensity: faceSlimIntensity
+        )
+    }
+
+    public var hasActiveBeautyEffects: Bool {
+        currentBeautySettings.isActive
+    }
+
+    /// True whenever real-time GPU Metal rendering should overlay the hardware ISP preview.
+    public var hasLiveGPUEffects: Bool {
+        !isHoldingOriginalPreview && (selectedPresetID != nil || currentBeautySettings.isActive)
+    }
+
     // Target Album & Capture Feedback
     public var targetProjectID: UUID?
     public var targetProjectName: String = "微影相机"
@@ -1358,6 +1384,11 @@ public final class VeyoCameraController {
                 self?.showStatus(msg)
             }
         }
+        previewState.onFaceDetectedChange = { [weak self] detected in
+            Task { @MainActor [weak self] in
+                self?.isFaceDetectedForBeauty = detected
+            }
+        }
     }
 
     // MARK: - Lifecycle (Pre-Warm + Two-Phase Fast Launch)
@@ -1380,7 +1411,7 @@ public final class VeyoCameraController {
         hasLivePreviewFrame = false
         didRunDeferredSetupForSession = false
         let token = startupMetrics.beginLaunch(isPrewarmed: engine.isSessionConfigured, reason: "tap")
-        previewState.setActive(true, presetRenderingEnabled: hasActivePreset)
+        previewState.setActive(true, presetRenderingEnabled: hasLiveGPUEffects)
         syncMetalRenderConfig()
         engine.startFastPreview(position: isFrontCamera ? .front : .back, launchToken: token)
     }
@@ -1413,7 +1444,7 @@ public final class VeyoCameraController {
             didRunDeferredSetupForSession = false
             isSessionStartInFlight = true
             let token = startupMetrics.beginLaunch(isPrewarmed: engine.isSessionConfigured, reason: "viewTask")
-            previewState.setActive(true, presetRenderingEnabled: hasActivePreset)
+            previewState.setActive(true, presetRenderingEnabled: hasLiveGPUEffects)
             syncMetalRenderConfig()
             engine.setTelemetryEnabled(shootingMode == .pro)
             engine.startFastPreview(position: isFrontCamera ? .front : .back, launchToken: token)
@@ -1491,7 +1522,7 @@ public final class VeyoCameraController {
             isSessionStartInFlight = true
             hasLivePreviewFrame = false
             let token = startupMetrics.beginLaunch(isPrewarmed: engine.isSessionConfigured, reason: "foreground")
-            previewState.setActive(true, presetRenderingEnabled: hasActivePreset)
+            previewState.setActive(true, presetRenderingEnabled: hasLiveGPUEffects)
             engine.startFastPreview(position: isFrontCamera ? .front : .back, launchToken: token)
             updateMotionTracking()
         default:
@@ -1755,6 +1786,51 @@ public final class VeyoCameraController {
         return grade
     }
 
+    // MARK: - One-Tap Beauty & Face Slimming Controls
+
+    public func toggleOneTapBeauty() {
+        isBeautyEnabled.toggle()
+        if isBeautyEnabled && beautyIntensity < 0.05 {
+            beautyIntensity = 0.62
+        }
+        syncMetalRenderConfig()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        showStatus(isBeautyEnabled ? "一键美颜已开启" : "一键美颜已关闭")
+    }
+
+    public func toggleOneTapFaceSlim() {
+        isFaceSlimEnabled.toggle()
+        if isFaceSlimEnabled && faceSlimIntensity < 0.05 {
+            faceSlimIntensity = 0.55
+        }
+        syncMetalRenderConfig()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        showStatus(isFaceSlimEnabled ? "一键瘦脸已开启（实时人脸追踪）" : "一键瘦脸已关闭")
+    }
+
+    public func updateBeautyIntensity(_ value: Double) {
+        beautyIntensity = min(max(value, 0.0), 1.0)
+        isBeautyEnabled = beautyIntensity > 0.01
+        syncMetalRenderConfig()
+    }
+
+    public func updateFaceSlimIntensity(_ value: Double) {
+        faceSlimIntensity = min(max(value, 0.0), 1.0)
+        isFaceSlimEnabled = faceSlimIntensity > 0.01
+        syncMetalRenderConfig()
+    }
+
+    public func resetBeautyEffects() {
+        isBeautyEnabled = false
+        isFaceSlimEnabled = false
+        beautyIntensity = 0.62
+        faceSlimIntensity = 0.55
+        isFaceDetectedForBeauty = false
+        syncMetalRenderConfig()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        showStatus("已重置美颜与瘦脸")
+    }
+
     private func syncMetalRenderConfig() {
         var previewGrade = PhotoGradeSettings.default
         if let presetID = selectedPresetID, let recipe = activeRecipe {
@@ -1762,6 +1838,7 @@ public final class VeyoCameraController {
         }
         previewState.updateRenderConfig(
             grade: previewGrade,
+            beauty: currentBeautySettings,
             isHDREnabled: isHDREnabled,
             isBypassingGrade: isHoldingOriginalPreview
         )
@@ -1824,6 +1901,7 @@ public final class VeyoCameraController {
         }
 
         let gradeSnapshot = currentPhotoGradeSettings()
+        let beautySnapshot = currentBeautySettings
         let presetActive = (selectedPresetID != nil && activeRecipe != nil)
         let shouldBakeCopy = alsoSaveBakedPresetCopy && presetActive
         let chosenFormat = captureFormat
@@ -1846,6 +1924,7 @@ public final class VeyoCameraController {
                 await self.handleCapturedPayload(
                     payload,
                     grade: gradeSnapshot,
+                    beauty: beautySnapshot,
                     targetProjectID: targetProject,
                     shouldBakeCopy: shouldBakeCopy,
                     exportConfig: exportCfg,
@@ -1859,6 +1938,7 @@ public final class VeyoCameraController {
     private func handleCapturedPayload(
         _ payload: CapturedPhotoPayload,
         grade: PhotoGradeSettings,
+        beauty: CameraBeautySettings,
         targetProjectID: UUID,
         shouldBakeCopy: Bool,
         exportConfig: ExportConfiguration,
@@ -1888,11 +1968,40 @@ public final class VeyoCameraController {
         let stamp = Self.filenameFormatter.string(from: Date())
         let ext = payload.format.fileExtension
         let filename = "VEYO_\(stamp).\(ext)"
+        let engine = photoEngine
+
+        // When one-tap beauty or face slimming is active on non-RAW captures, bake it onto the saved still.
+        let effectiveStillData: Data
+        let didBakeBeauty: Bool
+        if beauty.isActive && payload.format != .raw {
+            let renderedBeautyData: Data? = await Task.detached(priority: .userInitiated) {
+                guard let baseCI = CIImage(data: stillData, options: [.applyOrientationProperty: true]) else {
+                    return nil
+                }
+                let face = CameraFaceLandmarkTracker.detectPrimaryFace(in: baseCI)
+                let processed = CameraBeautyProcessor.apply(to: baseCI, settings: beauty, face: face)
+                let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+                if let heif = engine.ciContext.heifRepresentation(of: processed, format: .RGBA8, colorSpace: colorSpace, options: [:]) {
+                    return heif
+                }
+                return engine.ciContext.jpegRepresentation(of: processed, colorSpace: colorSpace, options: [:])
+            }.value
+            if let renderedBeautyData {
+                effectiveStillData = renderedBeautyData
+                didBakeBeauty = true
+            } else {
+                effectiveStillData = stillData
+                didBakeBeauty = false
+            }
+        } else {
+            effectiveStillData = stillData
+            didBakeBeauty = false
+        }
 
         let savedLocalID: String?
         do {
             savedLocalID = try await saveOriginalToPhotos(
-                stillData: stillData,
+                stillData: effectiveStillData,
                 liveMovieURL: payload.livePhotoMovieURL,
                 filename: filename,
                 format: payload.format
@@ -1907,9 +2016,8 @@ public final class VeyoCameraController {
             return
         }
 
-        let engine = photoEngine
         let thumbUIImage: UIImage? = await Task.detached(priority: .userInitiated) {
-            guard let ci = CIImage(data: stillData, options: [.applyOrientationProperty: true]) else {
+            guard let ci = CIImage(data: effectiveStillData, options: [.applyOrientationProperty: true]) else {
                 return nil
             }
             let extent = ci.extent
@@ -1928,6 +2036,12 @@ public final class VeyoCameraController {
         var badgeParts: [String] = [payload.format == .raw ? "ProRAW" : payload.format.shortLabel]
         if payload.isHDR { badgeParts.append("HDR") }
         if let f = payload.apertureStop { badgeParts.append(String(format: "f/%.1f", f)) }
+        if didBakeBeauty {
+            if beauty.isBeautyEnabled { badgeParts.append("美颜") }
+            if beauty.isFaceSlimEnabled { badgeParts.append("瘦脸") }
+        } else if beauty.isActive && payload.format == .raw {
+            showStatus("ProRAW 已保留无损原片（美颜仅用于实时预览）")
+        }
         let specBadge = badgeParts.joined(separator: " · ")
 
         if let entryID = viewModel.recordCameraCapture(

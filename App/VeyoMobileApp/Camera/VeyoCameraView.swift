@@ -242,6 +242,34 @@ struct VeyoCameraView: View {
                     .shadow(color: .black.opacity(0.5), radius: 3, y: 1)
                 }
 
+                // One-Tap Beauty & Face Slimming drawer toggle
+                Button {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                        controller.isBeautyDrawerOpen.toggle()
+                        if controller.isBeautyDrawerOpen {
+                            controller.isPresetDrawerOpen = false
+                        }
+                    }
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                } label: {
+                    let beautyLit = controller.isBeautyDrawerOpen || controller.hasActiveBeautyEffects
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(beautyLit ? VeyoTheme.accent : .white)
+                        .frame(width: 30, height: 30)
+                        .background(
+                            Color.black.opacity(beautyLit ? 0.52 : 0.34),
+                            in: Circle()
+                        )
+                        .overlay(
+                            Circle().stroke(
+                                beautyLit ? VeyoTheme.accent.opacity(0.9) : .white.opacity(0.22),
+                                lineWidth: beautyLit ? 1.2 : 0.75
+                            )
+                        )
+                }
+                .buttonStyle(.plain)
+
                 // HDR floating toggle
                 Button {
                     controller.isHDREnabled.toggle()
@@ -292,14 +320,17 @@ struct VeyoCameraView: View {
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
-            // Floating Pro manual panel (only in Pro mode, hides if preset drawer is open to preserve preview space)
-            if controller.shootingMode == .pro && !controller.isPresetDrawerOpen {
+            // Floating Pro manual panel (only in Pro mode, hides if beauty/preset drawer is open to preserve preview space)
+            if controller.shootingMode == .pro && !controller.isPresetDrawerOpen && !controller.isBeautyDrawerOpen {
                 CameraProControlPanelView(controller: controller)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
-            // Floating Live Preset Drawer
-            if controller.isPresetDrawerOpen {
+            // Floating One-Tap Beauty / Live Preset Drawer
+            if controller.isBeautyDrawerOpen {
+                CameraBeautyDrawerView(controller: controller)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            } else if controller.isPresetDrawerOpen {
                 CameraLivePresetDrawerView(viewModel: viewModel, controller: controller)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             } else {
@@ -384,6 +415,9 @@ struct VeyoCameraView: View {
             Button {
                 withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
                     controller.isPresetDrawerOpen.toggle()
+                    if controller.isPresetDrawerOpen {
+                        controller.isBeautyDrawerOpen = false
+                    }
                 }
                 if controller.isPresetDrawerOpen {
                     controller.refreshLivePresetThumbnails(
@@ -685,7 +719,7 @@ private struct CameraViewfinderStageView: View {
                 photoEngine: viewModel.photoEngine,
                 previewState: controller.previewState,
                 isHDREnabled: controller.isHDREnabled,
-                showsPresetOverlay: controller.hasActivePreset,
+                showsPresetOverlay: controller.hasLiveGPUEffects,
                 onViewfinderMounted: {
                     controller.startupMetrics.recordViewfinderMounted()
                 }
@@ -810,10 +844,13 @@ private struct CameraSubStatusRowView: View {
     let controller: VeyoCameraController
 
     var body: some View {
-        if controller.selectedPresetID != nil || controller.shootingMode == .pro || controller.isPortraitDepthEnabled {
+        if controller.selectedPresetID != nil || controller.hasActiveBeautyEffects || controller.shootingMode == .pro || controller.isPortraitDepthEnabled {
             HStack(spacing: 8) {
                 if controller.selectedPresetID != nil {
                     CameraActivePresetBadgeView(controller: controller)
+                }
+                if controller.hasActiveBeautyEffects {
+                    CameraActiveBeautyBadgeView(controller: controller)
                 }
                 if controller.isPortraitDepthEnabled {
                     HStack(spacing: 4) {
@@ -1392,5 +1429,173 @@ private struct CameraLaunchCurtainView: View {
                 hasCompletedInitialWarmup = true
             }
         }
+    }
+}
+
+// MARK: - One-Tap Beauty & Face Slimming Floating Controls
+
+private struct CameraActiveBeautyBadgeView: View {
+    let controller: VeyoCameraController
+
+    private var summaryText: String {
+        if controller.isHoldingOriginalPreview {
+            return "原片对比"
+        }
+        var parts: [String] = []
+        if controller.isBeautyEnabled {
+            parts.append("美颜 \(Int((controller.beautyIntensity * 100).rounded()))%")
+        }
+        if controller.isFaceSlimEnabled {
+            parts.append("瘦脸 \(Int((controller.faceSlimIntensity * 100).rounded()))%")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(VeyoTheme.accent)
+            Text(summaryText)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color.black.opacity(0.48), in: Capsule())
+        .overlay(
+            Capsule().stroke(VeyoTheme.accent.opacity(0.65), lineWidth: 0.75)
+        )
+        .onLongPressGesture(minimumDuration: 0.08, pressing: { pressing in
+            controller.setHoldingOriginalPreview(pressing)
+        }, perform: {})
+    }
+}
+
+private struct CameraBeautyDrawerView: View {
+    let controller: VeyoCameraController
+
+    var body: some View {
+        VStack(spacing: 10) {
+            // Top row: One-Tap Beauty + One-Tap Face Slim pills + face lock cue + Reset
+            HStack(spacing: 8) {
+                Button {
+                    controller.toggleOneTapBeauty()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("一键美颜")
+                            .font(.system(size: 12, weight: .bold))
+                    }
+                    .foregroundStyle(controller.isBeautyEnabled ? VeyoTheme.onAccent : .white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(
+                        controller.isBeautyEnabled ? VeyoTheme.accent : Color.white.opacity(0.14),
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    controller.toggleOneTapFaceSlim()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "face.smiling")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("一键瘦脸")
+                            .font(.system(size: 12, weight: .bold))
+                    }
+                    .foregroundStyle(controller.isFaceSlimEnabled ? VeyoTheme.onAccent : .white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(
+                        controller.isFaceSlimEnabled ? VeyoTheme.accent : Color.white.opacity(0.14),
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 4)
+
+                if controller.isFaceSlimEnabled {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(controller.isFaceDetectedForBeauty ? VeyoTheme.accent : Color.white.opacity(0.35))
+                            .frame(width: 6, height: 6)
+                        Text(controller.isFaceDetectedForBeauty ? "已锁定人脸" : "寻找人脸")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                }
+
+                if controller.hasActiveBeautyEffects {
+                    Button {
+                        controller.resetBeautyEffects()
+                    } label: {
+                        Text("重置")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.8))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if controller.isBeautyEnabled {
+                VStack(spacing: 3) {
+                    HStack {
+                        Text("美颜强度")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.78))
+                        Spacer()
+                        Text("\(Int((controller.beautyIntensity * 100).rounded()))%")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(VeyoTheme.accent)
+                    }
+                    VeyoPrecisionSlider(
+                        value: Binding(
+                            get: { controller.beautyIntensity },
+                            set: { controller.updateBeautyIntensity($0) }
+                        ),
+                        range: 0.0...1.0,
+                        showsTicks: false
+                    )
+                }
+            }
+
+            if controller.isFaceSlimEnabled {
+                VStack(spacing: 3) {
+                    HStack {
+                        Text("瘦脸幅度")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.78))
+                        Spacer()
+                        Text("\(Int((controller.faceSlimIntensity * 100).rounded()))%")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(VeyoTheme.accent)
+                    }
+                    VeyoPrecisionSlider(
+                        value: Binding(
+                            get: { controller.faceSlimIntensity },
+                            set: { controller.updateFaceSlimIntensity($0) }
+                        ),
+                        range: 0.0...1.0,
+                        showsTicks: false
+                    )
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color.black.opacity(0.64), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(.white.opacity(0.15), lineWidth: 0.75)
+        )
+        .padding(.horizontal, 14)
     }
 }

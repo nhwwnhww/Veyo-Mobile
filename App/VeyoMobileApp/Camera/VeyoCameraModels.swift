@@ -237,3 +237,59 @@ public struct CameraLastCapture: Identifiable, Sendable {
         self.formatLabel = formatLabel
     }
 }
+
+/// Real-time one-tap beauty and face-slimming configuration.
+public struct CameraBeautySettings: Equatable, Sendable {
+    public var isBeautyEnabled: Bool = false
+    public var beautyIntensity: Double = 0.62
+    public var isFaceSlimEnabled: Bool = false
+    public var faceSlimIntensity: Double = 0.55
+
+    public init(
+        isBeautyEnabled: Bool = false,
+        beautyIntensity: Double = 0.62,
+        isFaceSlimEnabled: Bool = false,
+        faceSlimIntensity: Double = 0.55
+    ) {
+        self.isBeautyEnabled = isBeautyEnabled
+        self.beautyIntensity = beautyIntensity
+        self.isFaceSlimEnabled = isFaceSlimEnabled
+        self.faceSlimIntensity = faceSlimIntensity
+    }
+
+    public var isActive: Bool {
+        (isBeautyEnabled && beautyIntensity > 0.01) || (isFaceSlimEnabled && faceSlimIntensity > 0.01)
+    }
+}
+
+/// Temporally smoothed primary face landmarks in normalized bottom-left CIImage space (0...1).
+public struct CameraTrackedFaceGeometry: Equatable, Sendable {
+    public var faceRect: CGRect
+    public var faceCenter: CGPoint
+    public var leftCheekAnchor: CGPoint
+    public var rightCheekAnchor: CGPoint
+    public var leftJawAnchor: CGPoint
+    public var rightJawAnchor: CGPoint
+    public var chinPoint: CGPoint
+    public var timestamp: TimeInterval
+
+    public init(
+        faceRect: CGRect,
+        faceCenter: CGPoint,
+        leftCheekAnchor: CGPoint,
+        rightCheekAnchor: CGPoint,
+        leftJawAnchor: CGPoint,
+        rightJawAnchor: CGPoint,
+        chinPoint: CGPoint,
+        timestamp: TimeInterval
+    ) {
+        self.faceRect = faceRect
+        self.faceCenter = faceCenter
+        self.leftCheekAnchor = leftCheekAnchor
+        self.rightCheekAnchor = rightCheekAnchor
+        self.leftJawAnchor = leftJawAnchor
+        self.rightJawAnchor = rightJawAnchor
+        self.chinPoint = chinPoint
+        self.timestamp = timestamp
+    }
+}

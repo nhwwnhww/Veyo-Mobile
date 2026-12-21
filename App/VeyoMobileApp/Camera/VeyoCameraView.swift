@@ -30,6 +30,12 @@ struct VeyoCameraView: View {
                 bottomModeBar
                     .zIndex(20)
             }
+
+            // Branded optical aperture launch curtain while sensor warms up (isolated from root redraws)
+            CameraLaunchCurtainView(controller: controller) {
+                dismiss()
+            }
+            .zIndex(30)
         }
         .preferredColorScheme(.dark)
         .statusBarHidden(true)
@@ -1206,5 +1212,120 @@ private struct CameraLivePresetDrawerView: View {
             }
         }
         .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Branded Optical Launch Curtain
+
+private struct CameraLaunchCurtainView: View {
+    let controller: VeyoCameraController
+    let onDismiss: () -> Void
+
+    @State private var hasCompletedInitialWarmup = false
+    @State private var isBreathing = false
+
+    private var isVisible: Bool {
+        !hasCompletedInitialWarmup
+            && controller.permissionDeniedMessage == nil
+            && !controller.hasLivePreviewFrame
+    }
+
+    var body: some View {
+        Group {
+            if isVisible {
+                ZStack {
+                    Color(red: 11.0 / 255.0, green: 13.0 / 255.0, blue: 15.0 / 255.0)
+                        .ignoresSafeArea()
+
+                    GeometryReader { proxy in
+                        Image("VeyoCameraLaunchArt")
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: proxy.size.width, height: proxy.size.height)
+                            .clipped()
+                            .scaleEffect(isBreathing ? 1.03 : 1.0)
+                            .opacity(isBreathing ? 1.0 : 0.92)
+                    }
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+
+                    // Subtle vignette for crisp typography contrast in the lower negative space
+                    LinearGradient(
+                        colors: [
+                            Color.black.opacity(0.28),
+                            Color.clear,
+                            Color.black.opacity(0.72)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+
+                    VStack(spacing: 0) {
+                        // Always-tappable top-left dismiss button so users can back out instantly
+                        HStack {
+                            Button(action: onDismiss) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .frame(width: 34, height: 34)
+                                    .background(Color.black.opacity(0.45), in: Circle())
+                                    .overlay(
+                                        Circle().stroke(Color.white.opacity(0.16), lineWidth: 0.75)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 12)
+
+                        Spacer()
+
+                        // Minimalist status cue anchored in the lower negative space
+                        VStack(spacing: 12) {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(VeyoTheme.accent)
+                                    .frame(width: 6, height: 6)
+                                    .shadow(color: VeyoTheme.accent.opacity(0.85), radius: 6)
+                                    .scaleEffect(isBreathing ? 1.25 : 0.85)
+                                    .opacity(isBreathing ? 1.0 : 0.55)
+
+                                Text("VEYO OPTICS")
+                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                    .tracking(3.2)
+                                    .foregroundStyle(.white.opacity(0.9))
+                            }
+
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .progressViewStyle(.circular)
+                                    .tint(VeyoTheme.accent)
+                                    .scaleEffect(0.78)
+                                Text("正在唤醒相机传感器…")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.68))
+                            }
+                        }
+                        .padding(.bottom, 56)
+                        .allowsHitTesting(false)
+                    }
+                }
+                .transition(.opacity)
+                .onAppear {
+                    withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) {
+                        isBreathing = true
+                    }
+                }
+            }
+        }
+        .animation(.easeOut(duration: 0.28), value: isVisible)
+        .onChange(of: controller.hasLivePreviewFrame) { _, hasFrame in
+            if hasFrame && !hasCompletedInitialWarmup {
+                hasCompletedInitialWarmup = true
+            }
+        }
     }
 }

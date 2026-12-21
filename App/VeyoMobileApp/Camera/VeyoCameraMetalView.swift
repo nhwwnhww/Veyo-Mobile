@@ -926,6 +926,54 @@ public final class CameraFaceLandmarkTracker: @unchecked Sendable {
         let rightGeo = min(max((dRight / avgHalf - 0.25) / 0.47, 0.15), 1.0)
         let globalPoseWeight = CGFloat(yawFactor * pitchFactor)
 
+        func toImageNormalized(_ pt: CGPoint) -> CGPoint {
+            CGPoint(x: box.origin.x + pt.x * box.size.width, y: box.origin.y + pt.y * box.size.height)
+        }
+        func centroid(of region: VNFaceLandmarkRegion2D?) -> CGPoint? {
+            guard let region, region.pointCount > 0 else { return nil }
+            let pts = region.normalizedPoints
+            let sum = pts.reduce(CGPoint.zero) { CGPoint(x: $0.x + $1.x, y: $0.y + $1.y) }
+            let count = CGFloat(pts.count)
+            return toImageNormalized(CGPoint(x: sum.x / count, y: sum.y / count))
+        }
+
+        let leftEyeCenter = centroid(of: primary.landmarks?.leftPupil)
+            ?? centroid(of: primary.landmarks?.leftEye)
+            ?? CGPoint(x: box.minX + box.width * 0.32, y: box.minY + box.height * 0.62)
+        let rightEyeCenter = centroid(of: primary.landmarks?.rightPupil)
+            ?? centroid(of: primary.landmarks?.rightEye)
+            ?? CGPoint(x: box.maxX - box.width * 0.32, y: box.minY + box.height * 0.62)
+        let interEyeDist = hypot(rightEyeCenter.x - leftEyeCenter.x, rightEyeCenter.y - leftEyeCenter.y)
+        let eyeRadius = interEyeDist > 0.02 ? interEyeDist * 0.28 : box.width * 0.11
+
+        var mouthCenter = CGPoint(x: box.midX, y: box.minY + box.height * 0.26)
+        var mouthWidth = box.width * 0.34
+        var mouthHeight = box.height * 0.10
+        var outerLipPoints: [CGPoint] = []
+        var innerLipPoints: [CGPoint] = []
+        if let outer = primary.landmarks?.outerLips, outer.pointCount >= 4 {
+            outerLipPoints = outer.normalizedPoints.map(toImageNormalized)
+            let xs = outerLipPoints.map(\.x)
+            let ys = outerLipPoints.map(\.y)
+            if let minX = xs.min(), let maxX = xs.max(), let minY = ys.min(), let maxY = ys.max() {
+                mouthCenter = CGPoint(x: (minX + maxX) * 0.5, y: (minY + maxY) * 0.5)
+                mouthWidth = max(0.02, maxX - minX)
+                mouthHeight = max(0.012, maxY - minY)
+            }
+        }
+        if let inner = primary.landmarks?.innerLips, inner.pointCount >= 3 {
+            innerLipPoints = inner.normalizedPoints.map(toImageNormalized)
+        }
+
+        let leftBlushCenter = CGPoint(
+            x: leftEyeCenter.x * 0.62 + leftCheek.x * 0.38,
+            y: leftEyeCenter.y * 0.52 + mouthCenter.y * 0.48
+        )
+        let rightBlushCenter = CGPoint(
+            x: rightEyeCenter.x * 0.62 + rightCheek.x * 0.38,
+            y: rightEyeCenter.y * 0.52 + mouthCenter.y * 0.48
+        )
+
         return CameraTrackedFaceGeometry(
             faceRect: box,
             faceCenter: faceCenter,
@@ -939,6 +987,16 @@ public final class CameraFaceLandmarkTracker: @unchecked Sendable {
             rollRadians: roll,
             leftSideWeight: globalPoseWeight * leftGeo,
             rightSideWeight: globalPoseWeight * rightGeo,
+            leftEyeCenter: leftEyeCenter,
+            rightEyeCenter: rightEyeCenter,
+            eyeRadius: eyeRadius,
+            leftBlushCenter: leftBlushCenter,
+            rightBlushCenter: rightBlushCenter,
+            mouthCenter: mouthCenter,
+            mouthWidth: mouthWidth,
+            mouthHeight: mouthHeight,
+            outerLipPoints: outerLipPoints,
+            innerLipPoints: innerLipPoints,
             timestamp: timestamp
         )
     }
@@ -972,6 +1030,16 @@ public final class CameraFaceLandmarkTracker: @unchecked Sendable {
             rollRadians: lerpD(previous.rollRadians, next.rollRadians),
             leftSideWeight: lerp(previous.leftSideWeight, next.leftSideWeight),
             rightSideWeight: lerp(previous.rightSideWeight, next.rightSideWeight),
+            leftEyeCenter: lerpPt(previous.leftEyeCenter, next.leftEyeCenter),
+            rightEyeCenter: lerpPt(previous.rightEyeCenter, next.rightEyeCenter),
+            eyeRadius: lerp(previous.eyeRadius, next.eyeRadius),
+            leftBlushCenter: lerpPt(previous.leftBlushCenter, next.leftBlushCenter),
+            rightBlushCenter: lerpPt(previous.rightBlushCenter, next.rightBlushCenter),
+            mouthCenter: lerpPt(previous.mouthCenter, next.mouthCenter),
+            mouthWidth: lerp(previous.mouthWidth, next.mouthWidth),
+            mouthHeight: lerp(previous.mouthHeight, next.mouthHeight),
+            outerLipPoints: next.outerLipPoints,
+            innerLipPoints: next.innerLipPoints,
             timestamp: next.timestamp
         )
     }
@@ -1085,16 +1153,44 @@ public enum CameraBeautyProcessor {
         let extent = input.extent
         guard extent.width > 1, extent.height > 1 else { return input }
 
+        let masterScale = settings.selectedLook != nil ? min(max(settings.masterIntensity, 0.0), 1.0) : 1.0
+        guard masterScale > 0.01 else { return input }
+        let recipe = settings.effectiveRecipe
+
         var output = input
 
-        // 1. One-Tap Face Slimming (single-pass directional Metal CIWarpKernel with pose-adaptive attenuation)
+        // 1. One-Tap Face Slimming (Antigravity single-pass directional Metal CIWarpKernel with pose-adaptive attenuation)
         if settings.isFaceSlimEnabled, settings.faceSlimIntensity > 0.01, let face {
-            output = applyFaceSlimming(to: output, extent: extent, face: face, intensity: settings.faceSlimIntensity)
+            let effectiveSlim = min(1.0, settings.faceSlimIntensity * masterScale * (0.55 + 0.65 * recipe.faceSlimStrength))
+            output = applyFaceSlimming(to: output, extent: extent, face: face, intensity: effectiveSlim)
         }
 
-        // 2. One-Tap Portrait Beauty (0.5x downsampled skin smoothing in preview + luminous complexion lift)
+        // 2. Beauty v2 Skin Quality: 0.5x fast smoothing + De-Yellow Cool-Fair tone (no indoor yellowing, preserves eyes/hair)
+        // [Antigravity Upgrade Hook #1]: Replace smoothing pass with inline YCbCr skin-masked bilateral Metal CIColorKernel.
         if settings.isBeautyEnabled, settings.beautyIntensity > 0.01 {
-            output = applyPortraitBeauty(to: output, extent: extent, face: face, intensity: settings.beautyIntensity, isPreview: isPreview)
+            let beautyScale = min(1.0, settings.beautyIntensity * masterScale)
+            output = applyPortraitBeauty(
+                to: output,
+                extent: extent,
+                face: face,
+                recipe: recipe,
+                scale: beautyScale,
+                isPreview: isPreview
+            )
+        }
+
+        // 3. Beauty v2 Micro-Makeup Layer: Under-eye lift, apple-cheek blush, water-gloss lip tint, eye brighten
+        // [Antigravity Upgrade Hook #2]: Upgrade lip mask to exact outer/inner lip polygon Metal shader.
+        if settings.isMakeupEnabled, settings.makeupIntensity > 0.01, let face {
+            let makeupScale = min(1.0, settings.makeupIntensity * masterScale)
+            output = applyLandmarkMicroMakeup(
+                to: output,
+                extent: extent,
+                face: face,
+                recipe: recipe,
+                scale: makeupScale,
+                isPreview: isPreview
+            )
         }
 
         return output.cropped(to: extent)
@@ -1205,30 +1301,33 @@ public enum CameraBeautyProcessor {
         to image: CIImage,
         extent: CGRect,
         face: CameraTrackedFaceGeometry?,
-        intensity: Double,
+        recipe: CameraBeautyRecipe,
+        scale: Double,
         isPreview: Bool
     ) -> CIImage {
-        let t = min(max(intensity, 0.0), 1.0)
+        let smoothT = min(1.0, scale * recipe.smoothStrength)
+        let deYellowT = min(1.0, scale * recipe.deYellowCoolShift)
+        let fairT = min(1.0, scale * recipe.fairnessLift)
         let clamped = image.clampedToExtent()
 
-        // Step A: Downsampled edge-preserving skin smoothing (0.5x in live preview = 4x fewer pixels for smooth 60fps).
+        // Step A: 0.5x downsampled smoothing in preview (= 4x fewer pixels for smooth 60fps).
         let smoothingScale: CGFloat = isPreview ? 0.5 : 0.75
         let invScale = 1.0 / smoothingScale
         let downsampled = clamped.transformed(by: CGAffineTransform(scaleX: smoothingScale, y: smoothingScale))
 
         let nr = CIFilter.noiseReduction()
         nr.inputImage = downsampled
-        nr.noiseLevel = Float(0.014 + 0.028 * t)
-        nr.sharpness = Float(0.50 - 0.12 * t)
+        nr.noiseLevel = Float(0.014 + 0.032 * smoothT)
+        nr.sharpness = Float(0.58 - 0.14 * smoothT)
         let denoised = nr.outputImage ?? downsampled
 
-        let blurSigma = max(0.8, Double(min(extent.width, extent.height)) * 0.0040 * t * Double(smoothingScale))
+        let blurSigma = max(0.8, Double(min(extent.width, extent.height)) * 0.0034 * smoothT * Double(smoothingScale))
         let softBlur = denoised.applyingGaussianBlur(sigma: blurSigma)
             .transformed(by: CGAffineTransform(scaleX: invScale, y: invScale))
             .cropped(to: extent)
 
-        // Blend softened skin subtly over the crisp original so lashes, eyes, brows, and hair stay sharp without extra sharpen pass in preview.
-        let smoothMixAlpha = CGFloat(0.28 + 0.28 * t)
+        // Mix softened skin over crisp original so lashes, brows, and hair stay sharp.
+        let smoothMixAlpha = CGFloat(0.22 + 0.28 * smoothT)
         let alphaFilter = CIFilter.colorMatrix()
         alphaFilter.inputImage = softBlur
         alphaFilter.aVector = CIVector(x: 0, y: 0, z: 0, w: smoothMixAlpha)
@@ -1236,49 +1335,52 @@ public enum CameraBeautyProcessor {
             .composited(over: image)
             .cropped(to: extent)
 
-        let refinedSkin: CIImage
-        if isPreview {
-            refinedSkin = softenedSkin
-        } else {
+        // Step B: Shadow & midtone lift (clears indoor overhead muddiness without clipping highlights)
+        let shadowLift = CIFilter.highlightShadowAdjust()
+        shadowLift.inputImage = softenedSkin
+        shadowLift.shadowAmount = Float(0.16 + 0.34 * fairT)
+        shadowLift.highlightAmount = Float(1.0 - 0.06 * fairT)
+        var toned = (shadowLift.outputImage ?? softenedSkin).cropped(to: extent)
+
+        // Step C: De-yellow cool-pink porcelain shift (moves AWAY from indoor yellow-olive cast)
+        let deYellow = CIFilter.temperatureAndTint()
+        deYellow.inputImage = toned
+        deYellow.neutral = CIVector(x: 6500, y: 0)
+        deYellow.targetNeutral = CIVector(
+            x: CGFloat(6500.0 + 420.0 * deYellowT),
+            y: CGFloat(-9.5 * deYellowT)
+        )
+        toned = (deYellow.outputImage ?? toned).cropped(to: extent)
+
+        // Step D: Clean fair luminance & restrained micro-contrast
+        let colorControls = CIFilter.colorControls()
+        colorControls.inputImage = toned
+        colorControls.brightness = Float(0.032 * fairT)
+        colorControls.contrast = Float(1.0 + 0.04 * recipe.microContrast * scale - 0.02 * fairT)
+        colorControls.saturation = Float(1.0 - 0.06 * deYellowT + 0.04 * recipe.microContrast * scale)
+        var beautified = (colorControls.outputImage ?? toned).cropped(to: extent)
+
+        if !isPreview {
             let sharpen = CIFilter.sharpenLuminance()
-            sharpen.inputImage = softenedSkin
-            sharpen.sharpness = Float(0.16 * t)
-            sharpen.radius = 1.4
-            refinedSkin = (sharpen.outputImage ?? softenedSkin).cropped(to: extent)
+            sharpen.inputImage = beautified
+            sharpen.sharpness = Float(0.22 + 0.18 * recipe.microContrast * scale)
+            sharpen.radius = 1.3
+            beautified = (sharpen.outputImage ?? beautified).cropped(to: extent)
         }
 
-        // Step B: Natural complexion brightening + subtle warm-rosy radiance
-        let colorControls = CIFilter.colorControls()
-        colorControls.inputImage = refinedSkin
-        colorControls.brightness = Float(0.028 * t)
-        colorControls.contrast = Float(1.0 - 0.025 * t)
-        colorControls.saturation = Float(1.0 + 0.045 * t)
-        var beautified = colorControls.outputImage ?? refinedSkin
-
-        let vibrance = CIFilter.vibrance()
-        vibrance.inputImage = beautified
-        vibrance.amount = Float(0.09 * t)
-        beautified = vibrance.outputImage ?? beautified
-
-        let warmRosy = CIFilter.temperatureAndTint()
-        warmRosy.inputImage = beautified
-        warmRosy.neutral = CIVector(x: 6500, y: 0)
-        warmRosy.targetNeutral = CIVector(x: CGFloat(6500.0 - 160.0 * t), y: CGFloat(-4.5 * t))
-        beautified = (warmRosy.outputImage ?? beautified).cropped(to: extent)
-
-        // If Vision tracked a face, blend full beauty inside a soft feathered portrait oval so background stays 100% crisp.
+        // If Vision tracked a face, blend full beauty inside a soft feathered portrait oval so background stays natural & crisp.
         if let face {
             let center = CGPoint(
                 x: extent.origin.x + face.faceRect.midX * extent.width,
                 y: extent.origin.y + face.faceRect.midY * extent.height
             )
-            let faceRadius = max(face.faceRect.width * extent.width, face.faceRect.height * extent.height) * 0.72
+            let faceRadius = max(face.faceRect.width * extent.width, face.faceRect.height * extent.height) * 0.78
             let radialMask = CIFilter.radialGradient()
             radialMask.center = center
-            radialMask.radius0 = Float(faceRadius * 0.55)
-            radialMask.radius1 = Float(faceRadius * 1.45)
+            radialMask.radius0 = Float(faceRadius * 0.62)
+            radialMask.radius1 = Float(faceRadius * 1.55)
             radialMask.color0 = CIColor(red: 1, green: 1, blue: 1, alpha: 1)
-            radialMask.color1 = CIColor(red: 0.25, green: 0.25, blue: 0.25, alpha: 1)
+            radialMask.color1 = CIColor(red: 0.16, green: 0.16, blue: 0.16, alpha: 1)
             if let maskImage = radialMask.outputImage?.cropped(to: extent) {
                 let blend = CIFilter.blendWithMask()
                 blend.inputImage = beautified
@@ -1291,5 +1393,152 @@ public enum CameraBeautyProcessor {
         }
 
         return beautified
+    }
+
+    // MARK: - Stage 3: Landmark-Guided Micro-Makeup (Lip Tint, Apple Blush, Under-Eye Lift & Eye Brighten)
+
+    private static func applyLandmarkMicroMakeup(
+        to image: CIImage,
+        extent: CGRect,
+        face: CameraTrackedFaceGeometry,
+        recipe: CameraBeautyRecipe,
+        scale: Double,
+        isPreview: Bool
+    ) -> CIImage {
+        let faceWidthPx = face.faceRect.width * extent.width
+        guard faceWidthPx > 28 else { return image }
+
+        func toPixel(_ norm: CGPoint) -> CGPoint {
+            CGPoint(
+                x: extent.origin.x + norm.x * extent.width,
+                y: extent.origin.y + norm.y * extent.height
+            )
+        }
+
+        var working = image
+
+        // 3A. Under-eye dark-circle softening
+        let underEyeT = min(1.0, scale * recipe.underEyeLiftStrength)
+        if underEyeT > 0.02 {
+            let offsetY = faceWidthPx * 0.11
+            let leftUnder = CGPoint(x: toPixel(face.leftEyeCenter).x, y: toPixel(face.leftEyeCenter).y - offsetY)
+            let rightUnder = CGPoint(x: toPixel(face.rightEyeCenter).x, y: toPixel(face.rightEyeCenter).y - offsetY)
+            let underRad = Float(max(12, faceWidthPx * 0.18))
+            let liftColor = CIColor(red: 1.0, green: 0.96, blue: 0.96, alpha: CGFloat(0.14 * underEyeT))
+            working = compositeRadialSoftLight(over: working, extent: extent, center: leftUnder, innerRadius: underRad * 0.25, outerRadius: underRad, color: liftColor)
+            working = compositeRadialSoftLight(over: working, extent: extent, center: rightUnder, innerRadius: underRad * 0.25, outerRadius: underRad, color: liftColor)
+        }
+
+        // 3B. Apple-of-cheek diffused rosy blush
+        let blushT = min(1.0, scale * recipe.blushStrength)
+        if blushT > 0.02 {
+            let blushRad = Float(max(18, faceWidthPx * 0.26))
+            let blushColor = CIColor(
+                red: CGFloat(recipe.blushRGB.0),
+                green: CGFloat(recipe.blushRGB.1),
+                blue: CGFloat(recipe.blushRGB.2),
+                alpha: CGFloat(0.28 * blushT)
+            )
+            working = compositeRadialSoftLight(over: working, extent: extent, center: toPixel(face.leftBlushCenter), innerRadius: blushRad * 0.18, outerRadius: blushRad, color: blushColor)
+            working = compositeRadialSoftLight(over: working, extent: extent, center: toPixel(face.rightBlushCenter), innerRadius: blushRad * 0.18, outerRadius: blushRad, color: blushColor)
+        }
+
+        // 3C. Water-gloss natural lip tint anchored to Vision outerLips bounds
+        let lipT = min(1.0, scale * recipe.lipStrength)
+        if lipT > 0.02 {
+            let mouthPx = toPixel(face.mouthCenter)
+            let mouthW = max(16.0, face.mouthWidth * extent.width)
+            let mouthH = max(8.0, face.mouthHeight * extent.height)
+            let lipColor = CIColor(
+                red: CGFloat(recipe.lipRGB.0),
+                green: CGFloat(recipe.lipRGB.1),
+                blue: CGFloat(recipe.lipRGB.2),
+                alpha: CGFloat(0.46 * lipT)
+            )
+            working = compositeEllipticalSoftLight(over: working, extent: extent, center: mouthPx, radiusX: mouthW * 0.56, radiusY: mouthH * 0.62, color: lipColor)
+        }
+
+        // 3D. Eye crispness & catchlight lift (kept ultra-light in preview; full unsharp mask on still capture)
+        let eyeT = min(1.0, scale * recipe.eyeBrightenStrength)
+        if eyeT > 0.02 && !isPreview {
+            let crisp = CIFilter.unsharpMask()
+            crisp.inputImage = working
+            crisp.intensity = Float(0.42 * eyeT)
+            crisp.radius = 1.6
+            if let crispedEyes = crisp.outputImage?.cropped(to: extent) {
+                let eyeRad = Float(max(12, face.eyeRadius * extent.width * 1.15))
+                working = blendLocalizedCircle(foreground: crispedEyes, background: working, extent: extent, center: toPixel(face.leftEyeCenter), radius: eyeRad)
+                working = blendLocalizedCircle(foreground: crispedEyes, background: working, extent: extent, center: toPixel(face.rightEyeCenter), radius: eyeRad)
+            }
+        }
+
+        return working.cropped(to: extent)
+    }
+
+    private static func compositeRadialSoftLight(
+        over background: CIImage,
+        extent: CGRect,
+        center: CGPoint,
+        innerRadius: Float,
+        outerRadius: Float,
+        color: CIColor
+    ) -> CIImage {
+        let grad = CIFilter.radialGradient()
+        grad.center = center
+        grad.radius0 = innerRadius
+        grad.radius1 = outerRadius
+        grad.color0 = color
+        grad.color1 = CIColor(red: color.red, green: color.green, blue: color.blue, alpha: 0)
+        guard let overlay = grad.outputImage?.cropped(to: extent) else { return background }
+        let blend = CIFilter.softLightBlendMode()
+        blend.inputImage = overlay
+        blend.backgroundImage = background
+        return (blend.outputImage ?? background).cropped(to: extent)
+    }
+
+    private static func compositeEllipticalSoftLight(
+        over background: CIImage,
+        extent: CGRect,
+        center: CGPoint,
+        radiusX: CGFloat,
+        radiusY: CGFloat,
+        color: CIColor
+    ) -> CIImage {
+        guard radiusX > 2, radiusY > 2 else { return background }
+        let unitGrad = CIFilter.radialGradient()
+        unitGrad.center = .zero
+        unitGrad.radius0 = 0.25
+        unitGrad.radius1 = 1.0
+        unitGrad.color0 = color
+        unitGrad.color1 = CIColor(red: color.red, green: color.green, blue: color.blue, alpha: 0)
+        guard let unit = unitGrad.outputImage else { return background }
+        let transform = CGAffineTransform(translationX: center.x, y: center.y)
+            .scaledBy(x: radiusX, y: radiusY)
+        let ellipseOverlay = unit.transformed(by: transform).cropped(to: extent)
+        let blend = CIFilter.softLightBlendMode()
+        blend.inputImage = ellipseOverlay
+        blend.backgroundImage = background
+        return (blend.outputImage ?? background).cropped(to: extent)
+    }
+
+    private static func blendLocalizedCircle(
+        foreground: CIImage,
+        background: CIImage,
+        extent: CGRect,
+        center: CGPoint,
+        radius: Float
+    ) -> CIImage {
+        let mask = CIFilter.radialGradient()
+        mask.center = center
+        mask.radius0 = radius * 0.45
+        mask.radius1 = radius
+        mask.color0 = CIColor(red: 1, green: 1, blue: 1, alpha: 1)
+        mask.color1 = CIColor(red: 0, green: 0, blue: 0, alpha: 1)
+        guard let maskImg = mask.outputImage?.cropped(to: extent) else { return background }
+        let blend = CIFilter.blendWithMask()
+        blend.inputImage = foreground
+        blend.backgroundImage = background
+        blend.maskImage = maskImg
+        return (blend.outputImage ?? background).cropped(to: extent)
     }
 }

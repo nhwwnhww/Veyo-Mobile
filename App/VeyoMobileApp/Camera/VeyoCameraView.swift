@@ -1441,9 +1441,15 @@ private struct CameraActiveBeautyBadgeView: View {
         if controller.isHoldingOriginalPreview {
             return "原片对比"
         }
+        if let look = controller.selectedBeautyLook {
+            return "\(look.title) · \(Int((controller.beautyMasterIntensity * 100).rounded()))%"
+        }
         var parts: [String] = []
         if controller.isBeautyEnabled {
             parts.append("美颜 \(Int((controller.beautyIntensity * 100).rounded()))%")
+        }
+        if controller.isBeautyMakeupEnabled {
+            parts.append("微妆 \(Int((controller.beautyMakeupIntensity * 100).rounded()))%")
         }
         if controller.isFaceSlimEnabled {
             parts.append("瘦脸 \(Int((controller.faceSlimIntensity * 100).rounded()))%")
@@ -1477,49 +1483,25 @@ private struct CameraBeautyDrawerView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            // Top row: One-Tap Beauty + One-Tap Face Slim pills + face lock cue + Reset
+            // 1. Header: Live face-lock indicator + master intensity readout + Reset
             HStack(spacing: 8) {
-                Button {
-                    controller.toggleOneTapBeauty()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text("一键美颜")
-                            .font(.system(size: 12, weight: .bold))
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(VeyoTheme.accent)
+                    Text(controller.selectedBeautyLook?.title ?? "人像美颜")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white)
+                    if let sub = controller.selectedBeautyLook?.subtitle {
+                        Text("· \(sub)")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.62))
                     }
-                    .foregroundStyle(controller.isBeautyEnabled ? VeyoTheme.onAccent : .white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(
-                        controller.isBeautyEnabled ? VeyoTheme.accent : Color.white.opacity(0.14),
-                        in: Capsule()
-                    )
                 }
-                .buttonStyle(.plain)
-
-                Button {
-                    controller.toggleOneTapFaceSlim()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "face.smiling")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text("一键瘦脸")
-                            .font(.system(size: 12, weight: .bold))
-                    }
-                    .foregroundStyle(controller.isFaceSlimEnabled ? VeyoTheme.onAccent : .white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(
-                        controller.isFaceSlimEnabled ? VeyoTheme.accent : Color.white.opacity(0.14),
-                        in: Capsule()
-                    )
-                }
-                .buttonStyle(.plain)
 
                 Spacer(minLength: 4)
 
-                if controller.isFaceSlimEnabled {
+                if controller.isFaceSlimEnabled || controller.isBeautyMakeupEnabled {
                     HStack(spacing: 4) {
                         Circle()
                             .fill(controller.isFaceDetectedForBeauty ? VeyoTheme.accent : Color.white.opacity(0.35))
@@ -1537,29 +1519,57 @@ private struct CameraBeautyDrawerView: View {
                         Text("重置")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.8))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
                             .background(Color.white.opacity(0.12), in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
             }
 
-            if controller.isBeautyEnabled {
+            // 2. Curated One-Tap Style Strip (原图 | 清透感 | 白皙 | 氧气冷白 | 电影HD)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    lookCard(
+                        title: "原图",
+                        subtitle: "关闭",
+                        swatch: Color.white.opacity(0.28),
+                        isSelected: controller.selectedBeautyLook == nil && !controller.hasActiveBeautyEffects
+                    ) {
+                        controller.selectBeautyLook(nil)
+                    }
+
+                    ForEach(CameraBeautyLook.allCases) { look in
+                        let rgb = look.swatchRGB
+                        lookCard(
+                            title: look.title,
+                            subtitle: look.subtitle,
+                            swatch: Color(red: rgb.0, green: rgb.1, blue: rgb.2),
+                            isSelected: controller.selectedBeautyLook == look
+                        ) {
+                            controller.selectBeautyLook(look)
+                        }
+                    }
+                }
+                .padding(.horizontal, 2)
+            }
+
+            // 3. Single Master Intensity Slider (Douyin-style effortless control when a look is active)
+            if controller.selectedBeautyLook != nil {
                 VStack(spacing: 3) {
                     HStack {
-                        Text("美颜强度")
+                        Text("风格强度")
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.white.opacity(0.78))
                         Spacer()
-                        Text("\(Int((controller.beautyIntensity * 100).rounded()))%")
+                        Text("\(Int((controller.beautyMasterIntensity * 100).rounded()))%")
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundStyle(VeyoTheme.accent)
                     }
                     VeyoPrecisionSlider(
                         value: Binding(
-                            get: { controller.beautyIntensity },
-                            set: { controller.updateBeautyIntensity($0) }
+                            get: { controller.beautyMasterIntensity },
+                            set: { controller.updateBeautyMasterIntensity($0) }
                         ),
                         range: 0.0...1.0,
                         showsTicks: false
@@ -1567,35 +1577,156 @@ private struct CameraBeautyDrawerView: View {
                 }
             }
 
-            if controller.isFaceSlimEnabled {
-                VStack(spacing: 3) {
-                    HStack {
-                        Text("瘦脸幅度")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.78))
-                        Spacer()
-                        Text("\(Int((controller.faceSlimIntensity * 100).rounded()))%")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(VeyoTheme.accent)
-                    }
-                    VeyoPrecisionSlider(
-                        value: Binding(
-                            get: { controller.faceSlimIntensity },
-                            set: { controller.updateFaceSlimIntensity($0) }
-                        ),
-                        range: 0.0...1.0,
-                        showsTicks: false
+            // 4. Modular Fine-Tune Toggles (磨皮冷白 | 自然微妆 | 瘦脸微调)
+            HStack(spacing: 8) {
+                featureTogglePill(
+                    title: "美颜磨皮",
+                    icon: "wand.and.stars",
+                    isOn: controller.isBeautyEnabled
+                ) {
+                    controller.toggleOneTapBeauty()
+                }
+
+                featureTogglePill(
+                    title: "自然微妆",
+                    icon: "drop.fill",
+                    isOn: controller.isBeautyMakeupEnabled
+                ) {
+                    controller.toggleOneTapMakeup()
+                }
+
+                featureTogglePill(
+                    title: "瘦脸微调",
+                    icon: "face.smiling",
+                    isOn: controller.isFaceSlimEnabled
+                ) {
+                    controller.toggleOneTapFaceSlim()
+                }
+            }
+
+            // Show individual sliders only in Custom mode (no curated look selected)
+            if controller.selectedBeautyLook == nil {
+                if controller.isBeautyEnabled {
+                    compactSliderRow(
+                        label: "磨皮提亮",
+                        value: controller.beautyIntensity,
+                        onChange: { controller.updateBeautyIntensity($0) }
+                    )
+                }
+                if controller.isBeautyMakeupEnabled {
+                    compactSliderRow(
+                        label: "唇颊微妆",
+                        value: controller.beautyMakeupIntensity,
+                        onChange: { controller.updateMakeupIntensity($0) }
+                    )
+                }
+                if controller.isFaceSlimEnabled {
+                    compactSliderRow(
+                        label: "瘦脸幅度",
+                        value: controller.faceSlimIntensity,
+                        onChange: { controller.updateFaceSlimIntensity($0) }
                     )
                 }
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(Color.black.opacity(0.64), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(Color.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(.white.opacity(0.15), lineWidth: 0.75)
+                .stroke(.white.opacity(0.16), lineWidth: 0.75)
         )
         .padding(.horizontal, 14)
+    }
+
+    private func lookCard(
+        title: String,
+        subtitle: String,
+        swatch: Color,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [swatch.opacity(0.55), Color.black.opacity(0.55)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                    Circle()
+                        .fill(swatch)
+                        .frame(width: 14, height: 14)
+                        .shadow(color: swatch.opacity(0.75), radius: 5)
+                }
+                .frame(width: 58, height: 40)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(isSelected ? VeyoTheme.accent : .white.opacity(0.22), lineWidth: isSelected ? 1.8 : 0.75)
+                )
+
+                Text(title)
+                    .font(.system(size: 11, weight: isSelected ? .bold : .semibold))
+                    .foregroundStyle(isSelected ? VeyoTheme.accent : .white.opacity(0.9))
+                    .lineLimit(1)
+
+                Text(subtitle)
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.52))
+                    .lineLimit(1)
+            }
+            .frame(width: 62)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func featureTogglePill(
+        title: String,
+        icon: String,
+        isOn: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .foregroundStyle(isOn ? VeyoTheme.onAccent : .white.opacity(0.85))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background(
+                isOn ? VeyoTheme.accent : Color.white.opacity(0.12),
+                in: Capsule()
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func compactSliderRow(
+        label: String,
+        value: Double,
+        onChange: @escaping (Double) -> Void
+    ) -> some View {
+        VStack(spacing: 2) {
+            HStack {
+                Text(label)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.78))
+                Spacer()
+                Text("\(Int((value * 100).rounded()))%")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(VeyoTheme.accent)
+            }
+            VeyoPrecisionSlider(
+                value: Binding(get: { value }, set: onChange),
+                range: 0.0...1.0,
+                showsTicks: false
+            )
+        }
     }
 }

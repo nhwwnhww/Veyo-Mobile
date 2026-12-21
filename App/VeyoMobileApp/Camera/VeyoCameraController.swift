@@ -1261,18 +1261,26 @@ public final class VeyoCameraController {
         selectedPresetID != nil && !isHoldingOriginalPreview
     }
 
-    // One-Tap Beauty & Face Slimming state
+    // Beauty v2: Curated Looks + One-Tap Beauty, Micro-Makeup & Face Slimming state
     public var isBeautyDrawerOpen: Bool = false
+    public var selectedBeautyLook: CameraBeautyLook? = nil
+    public var beautyMasterIntensity: Double = 0.78
     public var isBeautyEnabled: Bool = false
-    public var beautyIntensity: Double = 0.62
+    public var beautyIntensity: Double = 0.65
+    public var isBeautyMakeupEnabled: Bool = false
+    public var beautyMakeupIntensity: Double = 0.62
     public var isFaceSlimEnabled: Bool = false
     public var faceSlimIntensity: Double = 0.55
     public var isFaceDetectedForBeauty: Bool = false
 
     public var currentBeautySettings: CameraBeautySettings {
         CameraBeautySettings(
+            selectedLook: selectedBeautyLook,
+            masterIntensity: beautyMasterIntensity,
             isBeautyEnabled: isBeautyEnabled,
             beautyIntensity: beautyIntensity,
+            isMakeupEnabled: isBeautyMakeupEnabled,
+            makeupIntensity: beautyMakeupIntensity,
             isFaceSlimEnabled: isFaceSlimEnabled,
             faceSlimIntensity: faceSlimIntensity
         )
@@ -1789,16 +1797,49 @@ public final class VeyoCameraController {
         return grade
     }
 
-    // MARK: - One-Tap Beauty & Face Slimming Controls
+    // MARK: - Beauty v2 Controls (One-Tap Curated Looks + Fine-Tune Toggles)
+
+    public func selectBeautyLook(_ look: CameraBeautyLook?) {
+        selectedBeautyLook = look
+        if let look {
+            if beautyMasterIntensity < 0.1 { beautyMasterIntensity = 0.78 }
+            isBeautyEnabled = true
+            isBeautyMakeupEnabled = true
+            isFaceSlimEnabled = true
+            beautyIntensity = 0.72
+            beautyMakeupIntensity = 0.72
+            faceSlimIntensity = 0.62
+            syncMetalRenderConfig()
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            showStatus("已启用「\(look.title)」· \(look.subtitle)")
+        } else {
+            resetBeautyEffects()
+        }
+    }
+
+    public func updateBeautyMasterIntensity(_ value: Double) {
+        beautyMasterIntensity = min(max(value, 0.0), 1.0)
+        syncMetalRenderConfig()
+    }
 
     public func toggleOneTapBeauty() {
         isBeautyEnabled.toggle()
         if isBeautyEnabled && beautyIntensity < 0.05 {
-            beautyIntensity = 0.62
+            beautyIntensity = 0.65
         }
         syncMetalRenderConfig()
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        showStatus(isBeautyEnabled ? "一键美颜已开启" : "一键美颜已关闭")
+        showStatus(isBeautyEnabled ? "美颜磨皮已开启" : "美颜磨皮已关闭")
+    }
+
+    public func toggleOneTapMakeup() {
+        isBeautyMakeupEnabled.toggle()
+        if isBeautyMakeupEnabled && beautyMakeupIntensity < 0.05 {
+            beautyMakeupIntensity = 0.62
+        }
+        syncMetalRenderConfig()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        showStatus(isBeautyMakeupEnabled ? "自然微妆已开启" : "自然微妆已关闭")
     }
 
     public func toggleOneTapFaceSlim() {
@@ -1808,12 +1849,18 @@ public final class VeyoCameraController {
         }
         syncMetalRenderConfig()
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        showStatus(isFaceSlimEnabled ? "一键瘦脸已开启（实时人脸追踪）" : "一键瘦脸已关闭")
+        showStatus(isFaceSlimEnabled ? "瘦脸微调已开启" : "瘦脸微调已关闭")
     }
 
     public func updateBeautyIntensity(_ value: Double) {
         beautyIntensity = min(max(value, 0.0), 1.0)
         isBeautyEnabled = beautyIntensity > 0.01
+        syncMetalRenderConfig()
+    }
+
+    public func updateMakeupIntensity(_ value: Double) {
+        beautyMakeupIntensity = min(max(value, 0.0), 1.0)
+        isBeautyMakeupEnabled = beautyMakeupIntensity > 0.01
         syncMetalRenderConfig()
     }
 
@@ -1824,14 +1871,18 @@ public final class VeyoCameraController {
     }
 
     public func resetBeautyEffects() {
+        selectedBeautyLook = nil
+        beautyMasterIntensity = 0.78
         isBeautyEnabled = false
+        isBeautyMakeupEnabled = false
         isFaceSlimEnabled = false
-        beautyIntensity = 0.62
+        beautyIntensity = 0.65
+        beautyMakeupIntensity = 0.62
         faceSlimIntensity = 0.55
         isFaceDetectedForBeauty = false
         syncMetalRenderConfig()
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        showStatus("已重置美颜与瘦脸")
+        showStatus("已恢复原图质感")
     }
 
     private func syncMetalRenderConfig() {
@@ -2041,8 +2092,13 @@ public final class VeyoCameraController {
         if payload.isHDR { badgeParts.append("HDR") }
         if let f = payload.apertureStop { badgeParts.append(String(format: "f/%.1f", f)) }
         if didBakeBeauty {
-            if beauty.isBeautyEnabled { badgeParts.append("美颜") }
-            if beauty.isFaceSlimEnabled { badgeParts.append("瘦脸") }
+            if let look = beauty.selectedLook {
+                badgeParts.append(look.title)
+            } else {
+                if beauty.isBeautyEnabled { badgeParts.append("美颜") }
+                if beauty.isMakeupEnabled { badgeParts.append("微妆") }
+                if beauty.isFaceSlimEnabled { badgeParts.append("瘦脸") }
+            }
         } else if beauty.isActive && payload.format == .raw {
             showStatus("ProRAW 已保留无损原片（美颜仅用于实时预览）")
         }

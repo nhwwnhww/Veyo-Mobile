@@ -238,31 +238,190 @@ public struct CameraLastCapture: Identifiable, Sendable {
     }
 }
 
-/// Real-time one-tap beauty and face-slimming configuration.
+/// Curated one-tap portrait beauty styles inspired by modern Chinese social portrait aesthetics.
+public enum CameraBeautyLook: String, CaseIterable, Identifiable, Sendable {
+    case clearGlow
+    case porcelainFair
+    case oxygenCool
+    case cinemaHD
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .clearGlow: "清透感"
+        case .porcelainFair: "白皙"
+        case .oxygenCool: "氧气冷白"
+        case .cinemaHD: "电影HD"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .clearGlow: "日常伪素颜"
+        case .porcelainFair: "冷白奶油肌"
+        case .oxygenCool: "韩系清冷感"
+        case .cinemaHD: "高级骨相光"
+        }
+    }
+
+    /// Accent swatch RGB (0...1) for the style card preview indicator.
+    public var swatchRGB: (Double, Double, Double) {
+        switch self {
+        case .clearGlow: (0.98, 0.78, 0.76)
+        case .porcelainFair: (0.99, 0.62, 0.68)
+        case .oxygenCool: (0.82, 0.90, 0.98)
+        case .cinemaHD: (0.86, 0.76, 0.66)
+        }
+    }
+
+    /// Calibrated per-look recipe multipliers (scaled by `masterIntensity` and individual toggles).
+    public var recipe: CameraBeautyRecipe {
+        switch self {
+        case .clearGlow:
+            return CameraBeautyRecipe(
+                smoothStrength: 0.62,
+                deYellowCoolShift: 0.58,
+                fairnessLift: 0.52,
+                blushStrength: 0.38,
+                blushRGB: (0.98, 0.54, 0.58),
+                lipStrength: 0.44,
+                lipRGB: (0.92, 0.36, 0.42),
+                eyeBrightenStrength: 0.58,
+                underEyeLiftStrength: 0.55,
+                faceSlimStrength: 0.54,
+                eyeEnlargeStrength: 0.14,
+                microContrast: 0.12
+            )
+        case .porcelainFair:
+            return CameraBeautyRecipe(
+                smoothStrength: 0.78,
+                deYellowCoolShift: 0.76,
+                fairnessLift: 0.74,
+                blushStrength: 0.52,
+                blushRGB: (0.99, 0.52, 0.62),
+                lipStrength: 0.68,
+                lipRGB: (0.93, 0.24, 0.34),
+                eyeBrightenStrength: 0.65,
+                underEyeLiftStrength: 0.68,
+                faceSlimStrength: 0.62,
+                eyeEnlargeStrength: 0.18,
+                microContrast: 0.08
+            )
+        case .oxygenCool:
+            return CameraBeautyRecipe(
+                smoothStrength: 0.68,
+                deYellowCoolShift: 0.88,
+                fairnessLift: 0.68,
+                blushStrength: 0.30,
+                blushRGB: (0.96, 0.58, 0.68),
+                lipStrength: 0.38,
+                lipRGB: (0.88, 0.40, 0.48),
+                eyeBrightenStrength: 0.60,
+                underEyeLiftStrength: 0.62,
+                faceSlimStrength: 0.56,
+                eyeEnlargeStrength: 0.12,
+                microContrast: 0.10
+            )
+        case .cinemaHD:
+            return CameraBeautyRecipe(
+                smoothStrength: 0.36,
+                deYellowCoolShift: 0.34,
+                fairnessLift: 0.28,
+                blushStrength: 0.20,
+                blushRGB: (0.92, 0.52, 0.52),
+                lipStrength: 0.32,
+                lipRGB: (0.84, 0.32, 0.36),
+                eyeBrightenStrength: 0.70,
+                underEyeLiftStrength: 0.48,
+                faceSlimStrength: 0.44,
+                eyeEnlargeStrength: 0.08,
+                microContrast: 0.26
+            )
+        }
+    }
+}
+
+/// Calibrated numeric recipe for a portrait beauty style (designed for on-device ablation & fine-tuning).
+public struct CameraBeautyRecipe: Equatable, Sendable {
+    public var smoothStrength: Double
+    public var deYellowCoolShift: Double
+    public var fairnessLift: Double
+    public var blushStrength: Double
+    public var blushRGB: (Double, Double, Double)
+    public var lipStrength: Double
+    public var lipRGB: (Double, Double, Double)
+    public var eyeBrightenStrength: Double
+    public var underEyeLiftStrength: Double
+    public var faceSlimStrength: Double
+    public var eyeEnlargeStrength: Double
+    public var microContrast: Double
+
+    public static func == (lhs: CameraBeautyRecipe, rhs: CameraBeautyRecipe) -> Bool {
+        lhs.smoothStrength == rhs.smoothStrength
+            && lhs.deYellowCoolShift == rhs.deYellowCoolShift
+            && lhs.fairnessLift == rhs.fairnessLift
+            && lhs.blushStrength == rhs.blushStrength
+            && lhs.blushRGB.0 == rhs.blushRGB.0
+            && lhs.blushRGB.1 == rhs.blushRGB.1
+            && lhs.blushRGB.2 == rhs.blushRGB.2
+            && lhs.lipStrength == rhs.lipStrength
+            && lhs.lipRGB.0 == rhs.lipRGB.0
+            && lhs.lipRGB.1 == rhs.lipRGB.1
+            && lhs.lipRGB.2 == rhs.lipRGB.2
+            && lhs.eyeBrightenStrength == rhs.eyeBrightenStrength
+            && lhs.underEyeLiftStrength == rhs.underEyeLiftStrength
+            && lhs.faceSlimStrength == rhs.faceSlimStrength
+            && lhs.eyeEnlargeStrength == rhs.eyeEnlargeStrength
+            && lhs.microContrast == rhs.microContrast
+    }
+}
+
+/// Real-time one-tap beauty, micro-makeup, and face-slimming configuration.
 public struct CameraBeautySettings: Equatable, Sendable {
+    public var selectedLook: CameraBeautyLook? = nil
+    public var masterIntensity: Double = 0.78
     public var isBeautyEnabled: Bool = false
-    public var beautyIntensity: Double = 0.62
+    public var beautyIntensity: Double = 0.65
+    public var isMakeupEnabled: Bool = false
+    public var makeupIntensity: Double = 0.62
     public var isFaceSlimEnabled: Bool = false
     public var faceSlimIntensity: Double = 0.55
 
     public init(
+        selectedLook: CameraBeautyLook? = nil,
+        masterIntensity: Double = 0.78,
         isBeautyEnabled: Bool = false,
-        beautyIntensity: Double = 0.62,
+        beautyIntensity: Double = 0.65,
+        isMakeupEnabled: Bool = false,
+        makeupIntensity: Double = 0.62,
         isFaceSlimEnabled: Bool = false,
         faceSlimIntensity: Double = 0.55
     ) {
+        self.selectedLook = selectedLook
+        self.masterIntensity = masterIntensity
         self.isBeautyEnabled = isBeautyEnabled
         self.beautyIntensity = beautyIntensity
+        self.isMakeupEnabled = isMakeupEnabled
+        self.makeupIntensity = makeupIntensity
         self.isFaceSlimEnabled = isFaceSlimEnabled
         self.faceSlimIntensity = faceSlimIntensity
     }
 
+    public var effectiveRecipe: CameraBeautyRecipe {
+        (selectedLook ?? .clearGlow).recipe
+    }
+
     public var isActive: Bool {
-        (isBeautyEnabled && beautyIntensity > 0.01) || (isFaceSlimEnabled && faceSlimIntensity > 0.01)
+        let scale = selectedLook != nil ? masterIntensity : 1.0
+        guard scale > 0.01 else { return false }
+        return (isBeautyEnabled && beautyIntensity > 0.01)
+            || (isMakeupEnabled && makeupIntensity > 0.01)
+            || (isFaceSlimEnabled && faceSlimIntensity > 0.01)
     }
 }
 
-/// Temporally smoothed primary face landmarks and pose-adaptive weights in normalized bottom-left CIImage space (0...1).
+/// Temporally smoothed primary face 76-point landmarks and pose-adaptive weights in normalized bottom-left CIImage space (0...1).
 public struct CameraTrackedFaceGeometry: Equatable, Sendable {
     public var faceRect: CGRect
     public var faceCenter: CGPoint
@@ -276,6 +435,18 @@ public struct CameraTrackedFaceGeometry: Equatable, Sendable {
     public var rollRadians: Double
     public var leftSideWeight: CGFloat
     public var rightSideWeight: CGFloat
+
+    // Micro-makeup & eye-brightening anchors
+    public var leftEyeCenter: CGPoint
+    public var rightEyeCenter: CGPoint
+    public var eyeRadius: CGFloat
+    public var leftBlushCenter: CGPoint
+    public var rightBlushCenter: CGPoint
+    public var mouthCenter: CGPoint
+    public var mouthWidth: CGFloat
+    public var mouthHeight: CGFloat
+    public var outerLipPoints: [CGPoint]
+    public var innerLipPoints: [CGPoint]
     public var timestamp: TimeInterval
 
     public init(
@@ -291,6 +462,16 @@ public struct CameraTrackedFaceGeometry: Equatable, Sendable {
         rollRadians: Double = 0,
         leftSideWeight: CGFloat = 1.0,
         rightSideWeight: CGFloat = 1.0,
+        leftEyeCenter: CGPoint = .zero,
+        rightEyeCenter: CGPoint = .zero,
+        eyeRadius: CGFloat = 0.04,
+        leftBlushCenter: CGPoint = .zero,
+        rightBlushCenter: CGPoint = .zero,
+        mouthCenter: CGPoint = .zero,
+        mouthWidth: CGFloat = 0.12,
+        mouthHeight: CGFloat = 0.04,
+        outerLipPoints: [CGPoint] = [],
+        innerLipPoints: [CGPoint] = [],
         timestamp: TimeInterval
     ) {
         self.faceRect = faceRect
@@ -305,6 +486,16 @@ public struct CameraTrackedFaceGeometry: Equatable, Sendable {
         self.rollRadians = rollRadians
         self.leftSideWeight = leftSideWeight
         self.rightSideWeight = rightSideWeight
+        self.leftEyeCenter = leftEyeCenter
+        self.rightEyeCenter = rightEyeCenter
+        self.eyeRadius = eyeRadius
+        self.leftBlushCenter = leftBlushCenter
+        self.rightBlushCenter = rightBlushCenter
+        self.mouthCenter = mouthCenter
+        self.mouthWidth = mouthWidth
+        self.mouthHeight = mouthHeight
+        self.outerLipPoints = outerLipPoints
+        self.innerLipPoints = innerLipPoints
         self.timestamp = timestamp
     }
 }

@@ -4,6 +4,7 @@ import Foundation
 /// Designed so Phase 1 (Route A: Wi-Fi CCAPI & PTP/IP) and future Route C (Type-C UVC / Hybrid)
 /// share the exact same monitoring HUD, LUT pipeline, and media import workflow.
 public enum CameraMonitorTransportMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case bluetooth = "bluetooth"
     case ccapi = "ccapi"
     case ptpip = "ptpip"
     case mock = "mock"
@@ -13,6 +14,7 @@ public enum CameraMonitorTransportMode: String, Codable, CaseIterable, Identifia
 
     public var title: String {
         switch self {
+        case .bluetooth: "佳能蓝牙遥控"
         case .ccapi: "Canon CCAPI"
         case .ptpip: "Canon PTP/IP"
         case .mock: "模拟监看源"
@@ -22,7 +24,8 @@ public enum CameraMonitorTransportMode: String, Codable, CaseIterable, Identifia
 
     public var subtitle: String {
         switch self {
-        case .ccapi: "Wi-Fi HTTP REST · R6 II (1.7.0+) 及支持 CCAPI 机身"
+        case .bluetooth: "BLE 极速免配网 · 支持快门、2秒延时、AF 对焦、录像与电动变焦（BR-E1 协议）"
+        case .ccapi: "Wi-Fi HTTPS/HTTP REST · 实时取景、调参、LUT 监看与 SD 卡导图"
         case .ptpip: "Wi-Fi TCP 15740 · 佳能 R6 V / R6 II 通用无线协议"
         case .mock: "内置 C-Log3 测试图，随时调试 LUT / 峰值 / 斑马纹"
         case .uvcExternal: "路线 C 预留 · iPad/Mac 免驱 4K60（iPhone 待系统开放）"
@@ -31,6 +34,7 @@ public enum CameraMonitorTransportMode: String, Codable, CaseIterable, Identifia
 
     public var systemImage: String {
         switch self {
+        case .bluetooth: "dot.radiowaves.left.and.right"
         case .ccapi: "wifi.router"
         case .ptpip: "antenna.radiowaves.left.and.right"
         case .mock: "wand.and.rays"
@@ -40,6 +44,7 @@ public enum CameraMonitorTransportMode: String, Codable, CaseIterable, Identifia
 
     public var defaultPort: Int {
         switch self {
+        case .bluetooth: 0
         case .ccapi: 443
         case .ptpip: 15740
         case .mock: 0
@@ -250,9 +255,17 @@ public struct CameraMonitorPresetProfile: Identifiable, Hashable, Sendable {
 
     public static let defaults: [CameraMonitorPresetProfile] = [
         CameraMonitorPresetProfile(
+            id: "canon-ble-remote",
+            name: "佳能蓝牙遥控 (BR-E1 协议)",
+            subtitle: "免输入 IP · 一键扫描配对 EOS R6 V / R6 Mark II 无线快门与录像",
+            mode: .bluetooth,
+            host: "Bluetooth",
+            port: 0
+        ),
+        CameraMonitorPresetProfile(
             id: "canon-r6v-ccapi",
             name: "EOS R6 V · CCAPI (HTTPS)",
-            subtitle: "新版 CCAPI 默认端口 443 · 支持直接粘贴机身屏幕 URL 或 IPv4",
+            subtitle: "Wi-Fi 实时监看与导图 · 默认端口 443（自动匹配机身版本）",
             mode: .ccapi,
             host: "192.168.1.2",
             port: 443

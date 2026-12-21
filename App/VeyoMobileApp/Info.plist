@@ -51,6 +51,8 @@
 	<string>微影需要访问您的系统相册以导入和关联照片与视频素材进行调色。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>微影需要访问局域网以连接佳能相机（Wi-Fi 实时监看与传图）或发现同一 Wi-Fi 下的 Mac 自动同步项目。</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>微影需要使用蓝牙与佳能相机配对，实现低功耗无线快门、2秒延时、自动对焦与录像遥控。</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>

@@ -251,6 +251,8 @@ public final class CanonMonitorController {
     public var statusToast: String?
     public var isTriggeringAction: Bool = false
 
+    public let bluetoothClient = CanonBluetoothRemoteClient()
+
     @ObservationIgnored private let ccapiClient = CanonCCAPIClient()
     @ObservationIgnored private let ptpipClient = CanonPTPIPClient()
     @ObservationIgnored private let processor = MonitorImageProcessor()
@@ -259,8 +261,8 @@ public final class CanonMonitorController {
     @ObservationIgnored private var toastTask: Task<Void, Never>?
 
     public init() {
-        let savedModeRaw = UserDefaults.standard.string(forKey: Self.savedModeKey) ?? CameraMonitorTransportMode.ccapi.rawValue
-        let mode = CameraMonitorTransportMode(rawValue: savedModeRaw) ?? .ccapi
+        let savedModeRaw = UserDefaults.standard.string(forKey: Self.savedModeKey) ?? CameraMonitorTransportMode.bluetooth.rawValue
+        let mode = CameraMonitorTransportMode(rawValue: savedModeRaw) ?? .bluetooth
         self.transportMode = mode
         self.hostAddress = UserDefaults.standard.string(forKey: Self.savedHostKey) ?? "192.168.1.2"
         let storedPort = UserDefaults.standard.integer(forKey: Self.savedPortKey)
@@ -271,6 +273,13 @@ public final class CanonMonitorController {
             self.preferHTTPS = UserDefaults.standard.bool(forKey: Self.savedPreferHTTPSKey)
         }
         self.authUsername = UserDefaults.standard.string(forKey: Self.savedAuthUserKey) ?? ""
+
+        self.bluetoothClient.onConnectionStateChange = { [weak self] state in
+            self?.connectionState = state
+        }
+        self.bluetoothClient.onStatusToast = { [weak self] message in
+            self?.showToast(message)
+        }
     }
 
     public func applyPreset(_ preset: CameraMonitorPresetProfile) {
@@ -294,6 +303,14 @@ public final class CanonMonitorController {
     public func connect() {
         disconnect(resetState: false)
         persistEndpointPreferences()
+
+        if transportMode == .bluetooth {
+            if !bluetoothClient.reconnectLastDeviceIfPossible() {
+                bluetoothClient.startScanning()
+                connectionState = .connecting("正在扫描附近的佳能蓝牙相机…")
+            }
+            return
+        }
 
         if transportMode == .uvcExternal {
             connectionState = .error(CanonMonitorServiceError.uvcUnavailableOnIPhone.localizedDescription)
@@ -360,7 +377,7 @@ public final class CanonMonitorController {
                     self.showToast("已通过 PTP/IP 连接 \(info.productName)")
                     await self.runPTPIPLiveViewLoop()
 
-                case .mock, .uvcExternal:
+                case .bluetooth, .mock, .uvcExternal:
                     break
                 }
             } catch is CancellationError {
@@ -371,11 +388,29 @@ public final class CanonMonitorController {
         }
     }
 
+    public func startBluetoothScan() {
+        transportMode = .bluetooth
+        persistEndpointPreferences()
+        bluetoothClient.startScanning()
+    }
+
+    public func stopBluetoothScan() {
+        bluetoothClient.stopScanning()
+    }
+
+    public func connectBluetoothDevice(_ device: DiscoveredCanonBLEDevice) {
+        disconnect(resetState: false)
+        transportMode = .bluetooth
+        persistEndpointPreferences()
+        bluetoothClient.connect(deviceID: device.id)
+    }
+
     public func disconnect(resetState: Bool = true) {
         streamTask?.cancel()
         streamTask = nil
         settingsPollTask?.cancel()
         settingsPollTask = nil
+        bluetoothClient.disconnect()
 
         let mode = transportMode
         let ccapi = ccapiClient
@@ -594,6 +629,10 @@ public final class CanonMonitorController {
     public func triggerShutter() {
         guard connectionState.isConnected, !isTriggeringAction else { return }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        if transportMode == .bluetooth {
+            bluetoothClient.sendShutter(delay2s: false)
+            return
+        }
         if transportMode == .mock {
             showToast("模拟快门已触发")
             return
@@ -616,10 +655,34 @@ public final class CanonMonitorController {
         }
     }
 
+    public func triggerBluetooth2sShutter() {
+        guard transportMode == .bluetooth, connectionState.isConnected else { return }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        bluetoothClient.sendShutter(delay2s: true)
+    }
+
+    public func triggerBluetoothAF() {
+        guard transportMode == .bluetooth, connectionState.isConnected else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        bluetoothClient.sendAutofocus()
+    }
+
+    public func triggerBluetoothZoom(tele: Bool) {
+        guard transportMode == .bluetooth, connectionState.isConnected else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        bluetoothClient.sendZoom(tele: tele)
+    }
+
     public func toggleRecord() {
         guard connectionState.isConnected else { return }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         let nextState = !telemetry.isRecording
+        if transportMode == .bluetooth {
+            bluetoothClient.sendMovieRecordToggle()
+            telemetry.isRecording = nextState
+            showToast(nextState ? "蓝牙已发送开始录像指令" : "蓝牙已发送停止录像指令")
+            return
+        }
         if transportMode == .mock {
             telemetry.isRecording = nextState
             showToast(nextState ? "模拟录像已开始" : "模拟录像已停止")

@@ -327,3 +327,96 @@ public enum GoogleDriveURLResolver {
         return components.url
     }
 }
+
+/// Persistent item stored in the user's local Veyo Music Library (`Application Support/VeyoMobile/Music/library.json`).
+public struct LocalMusicLibraryItem: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public let id: UUID
+    public var title: String
+    public var artist: String?
+    public var category: String
+    public var isFavorite: Bool
+    public var sourceKind: WorkspaceAudioSourceKind
+    public var localRelativePath: String
+    public var remoteCatalogID: String?
+    public var sourceURLString: String?
+    public var durationSeconds: Double
+    public var fileSizeBytes: Int64
+    public var waveformPeaks: [Float]
+    public var addedAt: Date
+
+    public static let defaultCategory = "未分类"
+    public static let suggestedCategories: [String] = ["Flow AI", "Vlog", "电影感", "旅拍", "人像", "未分类"]
+
+    public init(
+        id: UUID = UUID(),
+        title: String,
+        artist: String? = nil,
+        category: String = LocalMusicLibraryItem.defaultCategory,
+        isFavorite: Bool = false,
+        sourceKind: WorkspaceAudioSourceKind = .localFile,
+        localRelativePath: String,
+        remoteCatalogID: String? = nil,
+        sourceURLString: String? = nil,
+        durationSeconds: Double,
+        fileSizeBytes: Int64 = 0,
+        waveformPeaks: [Float] = [],
+        addedAt: Date = Date()
+    ) {
+        self.id = id
+        self.title = title
+        self.artist = artist
+        let trimmedCat = category.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.category = trimmedCat.isEmpty ? Self.defaultCategory : trimmedCat
+        self.isFavorite = isFavorite
+        self.sourceKind = sourceKind
+        self.localRelativePath = localRelativePath
+        self.remoteCatalogID = remoteCatalogID
+        self.sourceURLString = sourceURLString
+        self.durationSeconds = max(0.2, durationSeconds)
+        self.fileSizeBytes = max(0, fileSizeBytes)
+        self.waveformPeaks = waveformPeaks
+        self.addedAt = addedAt
+    }
+
+    /// Creates a zero-copy `WorkspaceAudioClip` referencing this local library audio file.
+    public func makeWorkspaceAudioClip(preferredTimelineDuration: Double? = nil) -> WorkspaceAudioClip {
+        let initialEnd: Double
+        if let preferred = preferredTimelineDuration, preferred >= 1.0 {
+            initialEnd = min(durationSeconds, preferred)
+        } else {
+            initialEnd = durationSeconds
+        }
+        return WorkspaceAudioClip(
+            title: title,
+            artist: artist,
+            sourceKind: sourceKind,
+            localRelativePath: localRelativePath,
+            remoteCatalogID: remoteCatalogID,
+            timelineStartSeconds: 0,
+            sourceStartSeconds: 0,
+            sourceEndSeconds: max(0.2, initialEnd),
+            sourceTotalDurationSeconds: durationSeconds,
+            volume: 0.85,
+            fadeInSeconds: 0,
+            fadeOutSeconds: 0,
+            waveformPeaks: waveformPeaks
+        )
+    }
+}
+
+/// Persisted JSON index for the user's local Music Library.
+public struct LocalMusicLibraryIndex: Codable, Equatable, Sendable {
+    public var version: Int
+    public var items: [LocalMusicLibraryItem]
+    public var customCategories: [String]
+
+    public init(
+        version: Int = 1,
+        items: [LocalMusicLibraryItem] = [],
+        customCategories: [String] = []
+    ) {
+        self.version = version
+        self.items = items
+        self.customCategories = customCategories
+    }
+}

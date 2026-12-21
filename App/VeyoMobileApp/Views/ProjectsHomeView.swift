@@ -4,6 +4,7 @@ import VeyoMobileCore
 
 private enum HomeRootTab: String, CaseIterable, Identifiable, Sendable {
     case develop
+    case musicLibrary
     case inspiration
 
     var id: String { rawValue }
@@ -11,6 +12,7 @@ private enum HomeRootTab: String, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .develop: "实际开发"
+        case .musicLibrary: "音乐库"
         case .inspiration: "灵感书签"
         }
     }
@@ -18,6 +20,7 @@ private enum HomeRootTab: String, CaseIterable, Identifiable, Sendable {
     var systemImage: String {
         switch self {
         case .develop: "slider.horizontal.3"
+        case .musicLibrary: "music.note.list"
         case .inspiration: "book.pages"
         }
     }
@@ -25,6 +28,7 @@ private enum HomeRootTab: String, CaseIterable, Identifiable, Sendable {
     var activeSystemImage: String {
         switch self {
         case .develop: "slider.horizontal.3"
+        case .musicLibrary: "music.note.list"
         case .inspiration: "book.pages.fill"
         }
     }
@@ -116,6 +120,8 @@ struct ProjectsHomeView: View {
                 switch activeRootTab {
                 case .develop:
                     developHomeContent
+                case .musicLibrary:
+                    MusicLibraryView(viewModel: viewModel)
                 case .inspiration:
                     inspirationHomeContent
                 }

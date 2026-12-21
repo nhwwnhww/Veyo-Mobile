@@ -172,6 +172,9 @@ struct DarkroomRootView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
+        .onOpenURL { url in
+            viewModel.handleIncomingExternalURL(url)
+        }
         .sheet(
             isPresented: $viewModel.isVideoSmartGradeSheetPresented,
             onDismiss: { viewModel.handleVideoSmartGradeSheetDismissed() }

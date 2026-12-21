@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 import VeyoMobileCore
 
 /// Transferable movie wrapper for extracting audio from a video picked via `PhotosPicker`.
-private struct PickedVideoFile: Transferable {
+private struct PickedVideoFile: Transferable, Sendable {
     let url: URL
 
     static var transferRepresentation: some TransferRepresentation {
@@ -23,13 +23,15 @@ private struct PickedVideoFile: Transferable {
     }
 }
 
-/// Music picker sheet supporting Public Google Drive Catalog (`catalog.json`),
-/// Photos video audio extraction, and local Files import.
+/// Music picker sheet supporting Unified Local Music Library, Single-Track Link Import,
+/// Public Google Drive Catalog (`catalog.json`), Photos video audio extraction, and local Files import.
 public struct WorkspaceMusicSheetView: View {
     @Bindable var viewModel: DarkroomViewModel
     @Environment(\.dismiss) private var dismiss
 
     private enum MusicTab: String, CaseIterable, Identifiable {
+        case library = "我的曲库"
+        case link = "链接导入"
         case cloud = "云端曲库"
         case extract = "视频提取"
         case files = "本地文件"
@@ -37,7 +39,11 @@ public struct WorkspaceMusicSheetView: View {
         var id: String { rawValue }
     }
 
-    @State private var activeTab: MusicTab = .cloud
+    @State private var activeTab: MusicTab = .library
+    @State private var libraryCategoryFilter: String = "全部"
+    @State private var singleLinkURL: String = ""
+    @State private var singleLinkTitle: String = ""
+    @State private var singleLinkCategory: String = "Flow AI"
     @State private var catalogInput: String = ""
     @State private var isEditingCatalogURL: Bool = false
     @State private var selectedCategory: String = "全部"
@@ -46,6 +52,20 @@ public struct WorkspaceMusicSheetView: View {
 
     public init(viewModel: DarkroomViewModel) {
         self.viewModel = viewModel
+    }
+
+    private var libraryFilterPills: [String] {
+        ["全部", "收藏"] + viewModel.musicLibrary.allCategories
+    }
+
+    private var filteredLibraryItems: [LocalMusicLibraryItem] {
+        viewModel.musicLibrary.items.filter { item in
+            switch libraryCategoryFilter {
+            case "全部": return true
+            case "收藏": return item.isFavorite
+            default: return item.category == libraryCategoryFilter
+            }
+        }
     }
 
     private var availableCategories: [String] {
@@ -74,13 +94,28 @@ public struct WorkspaceMusicSheetView: View {
     public var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Picker("音乐来源", selection: $activeTab) {
-                    ForEach(MusicTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(MusicTab.allCases) { tab in
+                            let isSelected = activeTab == tab
+                            Button {
+                                activeTab = tab
+                            } label: {
+                                Text(tab.rawValue)
+                                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                                    .foregroundStyle(isSelected ? Color.black : Color.white.opacity(0.78))
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        Capsule(style: .continuous)
+                                            .fill(isSelected ? Color.white : Color.white.opacity(0.1))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
+                    .padding(.horizontal, 16)
                 }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
                 .padding(.top, 10)
                 .padding(.bottom, 12)
 
@@ -108,6 +143,10 @@ public struct WorkspaceMusicSheetView: View {
 
                 Group {
                     switch activeTab {
+                    case .library:
+                        localLibraryTab
+                    case .link:
+                        singleLinkImportTab
                     case .cloud:
                         cloudCatalogTab
                     case .extract:
@@ -144,6 +183,9 @@ public struct WorkspaceMusicSheetView: View {
             .onAppear {
                 catalogInput = viewModel.workspaceMusicCatalogURL
                 isEditingCatalogURL = viewModel.workspaceMusicCatalogURL.isEmpty
+                if viewModel.musicLibrary.items.isEmpty && !viewModel.workspaceMusicCatalogURL.isEmpty {
+                    activeTab = .cloud
+                }
             }
             .onDisappear {
                 viewModel.workspaceAudioPlayback.stopPreview()
@@ -156,7 +198,7 @@ public struct WorkspaceMusicSheetView: View {
                 switch result {
                 case .success(let urls):
                     if let url = urls.first {
-                        viewModel.importLocalAudioFileToWorkspace(url: url)
+                        viewModel.importLocalAudioFileToWorkspace(url: url, addToWorkspace: true)
                     }
                 case .failure(let error):
                     viewModel.workspaceMusicErrorMessage = error.localizedDescription
@@ -169,7 +211,11 @@ public struct WorkspaceMusicSheetView: View {
                     viewModel.isImportingWorkspaceAudio = true
                     do {
                         if let picked = try await newItem.loadTransferable(type: PickedVideoFile.self) {
-                            viewModel.extractVideoAudioToWorkspace(videoURL: picked.url, title: "视频提取音频")
+                            viewModel.extractVideoAudioToWorkspace(
+                                videoURL: picked.url,
+                                title: "视频提取音频",
+                                addToWorkspace: true
+                            )
                         } else {
                             viewModel.isImportingWorkspaceAudio = false
                             viewModel.workspaceMusicErrorMessage = "无法读取所选视频文件。"
@@ -184,7 +230,222 @@ public struct WorkspaceMusicSheetView: View {
         .preferredColorScheme(.dark)
     }
 
-    // MARK: - Tab 1: Google Drive Public Catalog
+    // MARK: - Tab 1: Unified Local Music Library
+
+    private var localLibraryTab: some View {
+        VStack(spacing: 10) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(libraryFilterPills, id: \.self) { pill in
+                        let isSelected = libraryCategoryFilter == pill
+                        Button {
+                            libraryCategoryFilter = pill
+                        } label: {
+                            Text(pill)
+                                .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? Color.black : Color.white.opacity(0.78))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(isSelected ? Color.teal : Color.white.opacity(0.1))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+
+            if filteredLibraryItems.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "music.note.house")
+                        .font(.system(size: 32))
+                        .foregroundStyle(.white.opacity(0.28))
+                    Text(viewModel.musicLibrary.items.isEmpty ? "本地音乐库暂无曲目" : "当前分类下暂无曲目")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.85))
+                    Text("可在 App 主页「音乐库」提前整理收藏，或切换上方「链接导入 / 云端曲库 / 视频提取 / 本地文件」直接导入。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 28)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(filteredLibraryItems) { item in
+                            localLibraryRow(item)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 20)
+                }
+            }
+        }
+    }
+
+    private func localLibraryRow(_ item: LocalMusicLibraryItem) -> some View {
+        let isPreviewing = viewModel.workspaceAudioPlayback.previewingTrackID == item.id.uuidString
+
+        return HStack(spacing: 12) {
+            Button {
+                viewModel.togglePreviewLibraryItem(item)
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(isPreviewing ? Color.teal : Color.white.opacity(0.12))
+                        .frame(width: 38, height: 38)
+                    Image(systemName: isPreviewing ? "pause.fill" : "play.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(isPreviewing ? .black : .white)
+                }
+            }
+            .buttonStyle(.plain)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(item.title)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if item.isFavorite {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.yellow)
+                    }
+                }
+                HStack(spacing: 6) {
+                    Text(item.category)
+                        .foregroundStyle(.teal)
+                    Text("·")
+                    Text(item.sourceKind.displayBadge)
+                    Text("·")
+                    Text(formatDuration(item.durationSeconds))
+                        .monospacedDigit()
+                }
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            Button {
+                viewModel.useLibraryMusicTrackInWorkspace(item)
+            } label: {
+                Text("使用")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color.white, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    // MARK: - Tab 2: Single-Track Link Import (Flow Music / Drive / Direct URL)
+
+    private var singleLinkImportTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("粘贴音乐链接")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    TextField("Google Flow Music / Drive 分享链接或直链", text: $singleLinkURL)
+                        .font(.system(size: 13))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                        .padding(11)
+                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("曲名（可选）")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    TextField("留空自动识别", text: $singleLinkTitle)
+                        .font(.system(size: 13))
+                        .padding(11)
+                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("自动归类到")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(viewModel.musicLibrary.allCategories, id: \.self) { cat in
+                                let active = singleLinkCategory == cat
+                                Button {
+                                    singleLinkCategory = cat
+                                } label: {
+                                    Text(cat)
+                                        .font(.system(size: 12, weight: active ? .semibold : .medium))
+                                        .foregroundStyle(active ? .black : .white.opacity(0.8))
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(active ? Color.teal : Color.white.opacity(0.1), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+
+                Text("导入后会自动保存到「我的曲库」，下次在其他工程可直接复用。若 Flow Music 曲目为私密链接，可在 Flow Music 点击「… → Download (M4A/MP3)」后通过系统分享直接发送到微影。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+
+                if viewModel.isImportingWorkspaceAudio {
+                    HStack(spacing: 8) {
+                        ProgressView().tint(.white)
+                        Text("正在下载并生成波形…")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.white.opacity(0.85))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                } else {
+                    Button {
+                        let trimmed = singleLinkURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return }
+                        viewModel.importMusicFromLink(
+                            trimmed,
+                            customTitle: singleLinkTitle,
+                            category: singleLinkCategory,
+                            addToWorkspace: true
+                        )
+                    } label: {
+                        Text("下载入库并加入时间线")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.black)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(
+                                singleLinkURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? Color.white.opacity(0.25)
+                                : Color.teal,
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(singleLinkURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+        }
+    }
+
+    // MARK: - Tab 3: Google Drive Public Catalog
 
     private var cloudCatalogTab: some View {
         VStack(spacing: 10) {
@@ -395,7 +656,7 @@ public struct WorkspaceMusicSheetView: View {
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    // MARK: - Tab 2: Extract Audio from Photos Video
+    // MARK: - Tab 4: Extract Audio from Photos Video
 
     private var extractVideoTab: some View {
         VStack(spacing: 16) {
@@ -408,7 +669,7 @@ public struct WorkspaceMusicSheetView: View {
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(.white)
 
-            Text("选择一段包含配乐或现场声的视频，微影会自动无损分离出 M4A 音轨并加入下方音乐轨。")
+            Text("选择一段包含配乐或现场声的视频，微影会自动无损分离出 M4A 音轨并同时保存到本地音乐库。")
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -445,7 +706,7 @@ public struct WorkspaceMusicSheetView: View {
         }
     }
 
-    // MARK: - Tab 3: Local Files Import
+    // MARK: - Tab 5: Local Files Import
 
     private var localFilesTab: some View {
         VStack(spacing: 16) {
@@ -458,7 +719,7 @@ public struct WorkspaceMusicSheetView: View {
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(.white)
 
-            Text("支持 MP3、M4A、WAV、AIFF 格式；如果手机已安装 Google Drive App，也可直接在系统「文件」选择器中浏览你的云盘文件夹。")
+            Text("支持 MP3、M4A、WAV、AIFF 格式；导入后会自动存入「我的曲库」，方便跨工程随时复用。")
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

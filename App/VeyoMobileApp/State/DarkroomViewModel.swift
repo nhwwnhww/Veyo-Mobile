@@ -262,6 +262,7 @@ public final class DarkroomViewModel {
     public var downloadingMusicTrackID: String? = nil
     public var isImportingWorkspaceAudio: Bool = false
     public let workspaceAudioPlayback = WorkspaceAudioPlaybackController()
+    public let musicLibrary = LocalMusicLibraryStore()
     public var isShowingWorkspaceExportSheet: Bool = false
     public var isExportingWorkspace: Bool = false
     public var workspaceExportProgress: ExportProgress?
@@ -7023,6 +7024,7 @@ public final class DarkroomViewModel {
                     entry,
                     preferredTimelineDuration: preferredDur
                 )
+                self.musicLibrary.register(clip: clip, category: entry.category)
                 self.downloadingMusicTrackID = nil
                 self.commitAddedWorkspaceAudioClip(clip)
             } catch {
@@ -7032,11 +7034,65 @@ public final class DarkroomViewModel {
         }
     }
 
-    public func importLocalAudioFileToWorkspace(url: URL) {
+    public func useLibraryMusicTrackInWorkspace(_ item: LocalMusicLibraryItem) {
+        workspaceAudioPlayback.stopPreview()
+        let preferredDur = workspaceTotalDuration > 0.5 ? workspaceTotalDuration : nil
+        let clip = item.makeWorkspaceAudioClip(preferredTimelineDuration: preferredDur)
+        commitAddedWorkspaceAudioClip(clip)
+    }
+
+    public func togglePreviewLibraryItem(_ item: LocalMusicLibraryItem) {
+        let url = WorkspaceMusicStorage.resolveLocalURL(forRelativePath: item.localRelativePath)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            workspaceMusicErrorMessage = "本地音频文件不存在，可能已被移除。"
+            return
+        }
+        workspaceAudioPlayback.togglePreview(url: url, trackID: item.id.uuidString)
+    }
+
+    public func importMusicFromLink(
+        _ rawURL: String,
+        customTitle: String? = nil,
+        category: String? = nil,
+        addToWorkspace: Bool
+    ) {
         workspaceAudioPlayback.stopPreview()
         isImportingWorkspaceAudio = true
         workspaceMusicErrorMessage = nil
-        let preferredDur = workspaceTotalDuration > 0.5 ? workspaceTotalDuration : nil
+        let preferredDur = (addToWorkspace && workspaceTotalDuration > 0.5) ? workspaceTotalDuration : nil
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let imported = try await WorkspaceMusicLinkImporter.importFromLink(
+                    rawURL,
+                    customTitle: customTitle,
+                    preferredCategory: category,
+                    preferredTimelineDuration: preferredDur
+                )
+                let savedItem = self.musicLibrary.register(
+                    clip: imported.clip,
+                    category: imported.suggestedCategory,
+                    sourceURLString: imported.sourceURLString
+                )
+                self.isImportingWorkspaceAudio = false
+                if addToWorkspace {
+                    self.commitAddedWorkspaceAudioClip(imported.clip)
+                } else {
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    self.showToast("已导入音乐库：\(savedItem.title)")
+                }
+            } catch {
+                self.isImportingWorkspaceAudio = false
+                self.workspaceMusicErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func importLocalAudioFileToWorkspace(url: URL, addToWorkspace: Bool = true, category: String? = nil) {
+        workspaceAudioPlayback.stopPreview()
+        isImportingWorkspaceAudio = true
+        workspaceMusicErrorMessage = nil
+        let preferredDur = (addToWorkspace && workspaceTotalDuration > 0.5) ? workspaceTotalDuration : nil
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -7045,8 +7101,14 @@ public final class DarkroomViewModel {
                     sourceKind: .localFile,
                     preferredTimelineDuration: preferredDur
                 )
+                let savedItem = self.musicLibrary.register(clip: clip, category: category)
                 self.isImportingWorkspaceAudio = false
-                self.commitAddedWorkspaceAudioClip(clip)
+                if addToWorkspace {
+                    self.commitAddedWorkspaceAudioClip(clip)
+                } else {
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    self.showToast("已导入音乐库：\(savedItem.title)")
+                }
             } catch {
                 self.isImportingWorkspaceAudio = false
                 self.workspaceMusicErrorMessage = error.localizedDescription
@@ -7054,11 +7116,11 @@ public final class DarkroomViewModel {
         }
     }
 
-    public func extractVideoAudioToWorkspace(videoURL: URL, title: String? = nil) {
+    public func extractVideoAudioToWorkspace(videoURL: URL, title: String? = nil, addToWorkspace: Bool = true, category: String? = nil) {
         workspaceAudioPlayback.stopPreview()
         isImportingWorkspaceAudio = true
         workspaceMusicErrorMessage = nil
-        let preferredDur = workspaceTotalDuration > 0.5 ? workspaceTotalDuration : nil
+        let preferredDur = (addToWorkspace && workspaceTotalDuration > 0.5) ? workspaceTotalDuration : nil
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -7067,12 +7129,64 @@ public final class DarkroomViewModel {
                     title: title,
                     preferredTimelineDuration: preferredDur
                 )
+                let savedItem = self.musicLibrary.register(clip: clip, category: category)
                 self.isImportingWorkspaceAudio = false
-                self.commitAddedWorkspaceAudioClip(clip)
+                if addToWorkspace {
+                    self.commitAddedWorkspaceAudioClip(clip)
+                } else {
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    self.showToast("已提取到音乐库：\(savedItem.title)")
+                }
             } catch {
                 self.isImportingWorkspaceAudio = false
                 self.workspaceMusicErrorMessage = error.localizedDescription
             }
+        }
+    }
+
+    /// Handles audio files sent to Veyo Mobile via iOS Share Sheet / Open In (e.g., exported from Google Flow Music).
+    public func handleIncomingExternalURL(_ url: URL) {
+        guard url.isFileURL else { return }
+        let ext = url.pathExtension.lowercased()
+        let audioExts: Set<String> = ["mp3", "m4a", "wav", "aac", "aiff", "aif", "flac", "caf"]
+        guard audioExts.contains(ext) else { return }
+        let shouldAddToWorkspace = (activeProject != nil && activeTab == .workspace)
+        importLocalAudioFileToWorkspace(
+            url: url,
+            addToWorkspace: shouldAddToWorkspace,
+            category: "Flow AI"
+        )
+    }
+
+    /// Returns all audio `localRelativePath` values currently referenced by any project's Workspace timeline.
+    public func inUseMusicRelativePathsAcrossAllProjects() -> Set<String> {
+        var paths = Set<String>()
+        for clip in workspaceTimeline.audioClips {
+            paths.insert(clip.localRelativePath)
+        }
+        for project in ProjectStore.loadProjects() {
+            for clip in project.workspaceTimeline.audioClips {
+                paths.insert(clip.localRelativePath)
+            }
+        }
+        return paths
+    }
+
+    public func clearMusicCloudCache() {
+        let freed = musicLibrary.clearCloudCache()
+        let text = LocalMusicLibraryStore.formatByteSize(freed)
+        showToast(freed > 0 ? "已清理云端试听缓存 \(text)" : "云端试听缓存为空")
+    }
+
+    public func cleanupUnusedLocalMusic() {
+        workspaceAudioPlayback.stopPreview()
+        let inUse = inUseMusicRelativePathsAcrossAllProjects()
+        let result = musicLibrary.cleanupUnusedItems(inUseRelativePaths: inUse)
+        if result.removedCount > 0 {
+            let text = LocalMusicLibraryStore.formatByteSize(result.freedBytes)
+            showToast("已清理 \(result.removedCount) 首未使用音乐，释放 \(text)")
+        } else {
+            showToast("没有可清理的未使用音乐")
         }
     }
 

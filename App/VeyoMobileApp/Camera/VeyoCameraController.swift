@@ -1605,6 +1605,9 @@ public final class VeyoCameraController {
 
     public func toggleFrontBackCamera() {
         isFrontCamera.toggle()
+        previewState.resetFaceTracking()
+        isFaceDetectedForBeauty = false
+        syncMetalRenderConfig()
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         engine.switchCamera(
             to: isFrontCamera ? .front : .back,
@@ -1840,7 +1843,8 @@ public final class VeyoCameraController {
             grade: previewGrade,
             beauty: currentBeautySettings,
             isHDREnabled: isHDREnabled,
-            isBypassingGrade: isHoldingOriginalPreview
+            isBypassingGrade: isHoldingOriginalPreview,
+            isFrontCamera: isFrontCamera
         )
     }
 
@@ -1979,7 +1983,7 @@ public final class VeyoCameraController {
                     return nil
                 }
                 let face = CameraFaceLandmarkTracker.detectPrimaryFace(in: baseCI)
-                let processed = CameraBeautyProcessor.apply(to: baseCI, settings: beauty, face: face)
+                let processed = CameraBeautyProcessor.apply(to: baseCI, settings: beauty, face: face, isPreview: false)
                 let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
                 if let heif = engine.ciContext.heifRepresentation(of: processed, format: .RGBA8, colorSpace: colorSpace, options: [:]) {
                     return heif

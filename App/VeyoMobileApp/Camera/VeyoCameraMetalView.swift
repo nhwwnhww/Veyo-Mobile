@@ -32,12 +32,17 @@ public final class CameraMetalPreviewState: @unchecked Sendable {
     private var activeBeauty: CameraBeautySettings = .init()
     private var isHDREnabled: Bool = true
     private var isBypassingGrade: Bool = false
+    private var isFrontCamera: Bool = false
     private var isPresetRenderingEnabled: Bool = false
     private var isRendering: Bool = false
     private var isActive: Bool = false
     private var didEmitFirstPresetFrame: Bool = false
+    private var activePerfTag: String = "none"
+    private var windowStartTime: CFTimeInterval = 0
     private var presetFrameCount: Int = 0
     private var presetRenderSumMs: Double = 0
+    private var gpuFrameCount: Int = 0
+    private var gpuRenderSumMs: Double = 0
     private let faceTracker = CameraFaceLandmarkTracker()
 
     public var onFirstPresetFrameRendered: (@Sendable () -> Void)?
@@ -92,6 +97,19 @@ public final class CameraMetalPreviewState: @unchecked Sendable {
         return (queue, ctx)
     }
 
+    private static func makePerfTag(isFront: Bool, grade: PhotoGradeSettings, beauty: CameraBeautySettings) -> String {
+        let lens = isFront ? "front" : "back"
+        var parts: [String] = []
+        if beauty.isBeautyEnabled && beauty.beautyIntensity > 0.01 { parts.append("beauty") }
+        if beauty.isFaceSlimEnabled && beauty.faceSlimIntensity > 0.01 { parts.append("slim") }
+        if grade.isEdited { parts.append("preset") }
+        return "\(lens)|\(parts.isEmpty ? "none" : parts.joined(separator: "+"))"
+    }
+
+    public func resetFaceTracking() {
+        faceTracker.reset()
+    }
+
     public func setActive(_ active: Bool, presetRenderingEnabled: Bool = false) {
         lock.lock()
         isActive = active
@@ -101,10 +119,16 @@ public final class CameraMetalPreviewState: @unchecked Sendable {
             didEmitFirstPresetFrame = false
             presetFrameCount = 0
             presetRenderSumMs = 0
+            gpuFrameCount = 0
+            gpuRenderSumMs = 0
+            windowStartTime = 0
         } else if !presetRenderingEnabled {
             didEmitFirstPresetFrame = false
             presetFrameCount = 0
             presetRenderSumMs = 0
+            gpuFrameCount = 0
+            gpuRenderSumMs = 0
+            windowStartTime = 0
         }
         lock.unlock()
         if !active || !presetRenderingEnabled {
@@ -184,20 +208,30 @@ public final class CameraMetalPreviewState: @unchecked Sendable {
         grade: PhotoGradeSettings,
         beauty: CameraBeautySettings = .init(),
         isHDREnabled: Bool,
-        isBypassingGrade: Bool
+        isBypassingGrade: Bool,
+        isFrontCamera: Bool = false
     ) {
         let shouldRenderGPU = !isBypassingGrade && (grade.isEdited || beauty.isActive)
+        let perfTag = Self.makePerfTag(isFront: isFrontCamera, grade: grade, beauty: beauty)
         lock.lock()
         let wasEnabled = isPresetRenderingEnabled
+        let tagChanged = (perfTag != activePerfTag)
         self.activeGrade = grade
         self.activeBeauty = beauty
         self.isHDREnabled = isHDREnabled
         self.isBypassingGrade = isBypassingGrade
+        self.isFrontCamera = isFrontCamera
         self.isPresetRenderingEnabled = shouldRenderGPU
-        if !shouldRenderGPU || (shouldRenderGPU && !wasEnabled) {
-            didEmitFirstPresetFrame = false
+        if !shouldRenderGPU || (shouldRenderGPU && !wasEnabled) || tagChanged {
+            if !shouldRenderGPU || (shouldRenderGPU && !wasEnabled) {
+                didEmitFirstPresetFrame = false
+            }
+            activePerfTag = perfTag
             presetFrameCount = 0
             presetRenderSumMs = 0
+            gpuFrameCount = 0
+            gpuRenderSumMs = 0
+            windowStartTime = 0
         }
         let shouldRenderNow = isActive && shouldRenderGPU && !isRendering && latestPixelBuffer != nil
         if shouldRenderNow {
@@ -292,7 +326,7 @@ public final class CameraMetalPreviewState: @unchecked Sendable {
             var image = CIImage(cvPixelBuffer: pixelBuffer)
             if !isBypassed && beauty.isActive {
                 let face = faceTracker.currentGeometry()
-                image = CameraBeautyProcessor.apply(to: image, settings: beauty, face: face)
+                image = CameraBeautyProcessor.apply(to: image, settings: beauty, face: face, isPreview: true)
             }
             if !isBypassed && grade.isEdited {
                 image = photoEngine.applyGrade(
@@ -335,32 +369,57 @@ public final class CameraMetalPreviewState: @unchecked Sendable {
             )
             destination.colorSpace = outputColorSpace
 
+            commandBuffer.addCompletedHandler { [weak self] cb in
+                let gpuEnd = cb.gpuEndTime
+                let gpuStart = cb.gpuStartTime
+                guard let self, gpuEnd > gpuStart else { return }
+                let gpuMs = (gpuEnd - gpuStart) * 1000.0
+                self.lock.lock()
+                self.gpuRenderSumMs += gpuMs
+                self.gpuFrameCount += 1
+                self.lock.unlock()
+            }
+
             _ = try? ciCtx.startTask(toRender: positioned, from: bounds, to: destination, at: .zero)
             commandBuffer.present(drawable)
             commandBuffer.commit()
 
-            let submitMs = (CACurrentMediaTime() - tStart) * 1000.0
-            var avgToLog: Double?
+            let now = CACurrentMediaTime()
+            let submitMs = (now - tStart) * 1000.0
+            var perfSummary: (tag: String, avgSubmitMs: Double, avgGpuMs: Double, fps: Double)?
+            var firstFrameTag: String?
 
             lock.lock()
+            let currentTag = activePerfTag
+            if windowStartTime <= 0 {
+                windowStartTime = now
+            }
             if !didEmitFirstPresetFrame {
                 didEmitFirstPresetFrame = true
                 shouldNotifyFirstPreset = true
+                firstFrameTag = currentTag
             }
             presetFrameCount += 1
             presetRenderSumMs += submitMs
             if presetFrameCount >= 60 {
-                avgToLog = presetRenderSumMs / Double(presetFrameCount)
+                let elapsed = max(0.001, now - windowStartTime)
+                let avgSubmit = presetRenderSumMs / Double(presetFrameCount)
+                let avgGpu = gpuFrameCount > 0 ? (gpuRenderSumMs / Double(gpuFrameCount)) : 0
+                let fps = Double(presetFrameCount) / elapsed
+                perfSummary = (currentTag, avgSubmit, avgGpu, fps)
                 presetFrameCount = 0
                 presetRenderSumMs = 0
+                gpuFrameCount = 0
+                gpuRenderSumMs = 0
+                windowStartTime = now
             }
             lock.unlock()
 
-            if shouldNotifyFirstPreset {
-                logger.notice("[CameraPerf] T5_preset (Metal first graded frame) submit=\(String(format: "%.1f", submitMs))ms")
+            if let firstFrameTag {
+                logger.notice("[CameraPerf] T5_gpu [\(firstFrameTag)] firstFrame submit=\(String(format: "%.1f", submitMs))ms (src=\(Int(srcExtent.width))x\(Int(srcExtent.height)) -> dst=\(Int(drawableSize.width))x\(Int(drawableSize.height)))")
             }
-            if let avgToLog {
-                logger.notice("[CameraPerf] Preset Metal avg submit=\(String(format: "%.2f", avgToLog))ms (60 frames)")
+            if let perfSummary {
+                logger.notice("[CameraPerf] Metal [\(perfSummary.tag)] avg submit=\(String(format: "%.2f", perfSummary.avgSubmitMs))ms gpu=\(String(format: "%.2f", perfSummary.avgGpuMs))ms fps=\(String(format: "%.1f", perfSummary.fps)) (60 frames)")
             }
         }
 
@@ -603,11 +662,15 @@ public final class CameraFaceLandmarkTracker: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private let logger = Logger(subsystem: "com.weiweng.veyomobile", category: "CameraPerf")
     private let visionQueue = DispatchQueue(label: "com.veyo.mobile.camera.visionFace", qos: .userInitiated)
     private var isDetecting: Bool = false
     private var lastSubmittedTime: TimeInterval = 0
     private var smoothedFace: CameraTrackedFaceGeometry?
     private var lastReportedDetected: Bool = false
+    private var visionRunCount: Int = 0
+    private var visionSumMs: Double = 0
+    private var visionMaxMs: Double = 0
 
     private let minDetectionInterval: TimeInterval = 0.065 // ~15 Hz
     private let faceExpirationSeconds: TimeInterval = 0.65
@@ -623,6 +686,9 @@ public final class CameraFaceLandmarkTracker: @unchecked Sendable {
         lock.lock()
         smoothedFace = nil
         lastSubmittedTime = 0
+        visionRunCount = 0
+        visionSumMs = 0
+        visionMaxMs = 0
         shouldNotify = lastReportedDetected
         lastReportedDetected = false
         callback = onFaceDetectedChange
@@ -676,14 +742,17 @@ public final class CameraFaceLandmarkTracker: @unchecked Sendable {
         let box = PixelBufferBox(buffer: pixelBuffer)
         visionQueue.async { [weak self] in
             guard let self else { return }
-            let detected = Self.detectPrimaryFace(in: box.buffer, timestamp: CACurrentMediaTime())
-            self.commitDetection(detected)
+            let tStart = CACurrentMediaTime()
+            let detected = Self.detectPrimaryFace(in: box.buffer, timestamp: tStart)
+            let detectMs = (CACurrentMediaTime() - tStart) * 1000.0
+            self.commitDetection(detected, detectMs: detectMs)
         }
     }
 
-    private func commitDetection(_ detected: CameraTrackedFaceGeometry?) {
+    private func commitDetection(_ detected: CameraTrackedFaceGeometry?, detectMs: Double) {
         let now = CACurrentMediaTime()
         var notifyValue: Bool?
+        var visionLog: (avg: Double, maxMs: Double, hasFace: Bool, yawDeg: Double, pitchDeg: Double, rollDeg: Double, lW: Double, rW: Double)?
         let callback: (@Sendable (Bool) -> Void)?
 
         lock.lock()
@@ -705,8 +774,32 @@ public final class CameraFaceLandmarkTracker: @unchecked Sendable {
                 notifyValue = false
             }
         }
+
+        visionRunCount += 1
+        visionSumMs += detectMs
+        if detectMs > visionMaxMs {
+            visionMaxMs = detectMs
+        }
+        if visionRunCount >= 15 {
+            let avg = visionSumMs / Double(visionRunCount)
+            let faceSnap = smoothedFace
+            let yawDeg = (faceSnap?.yawRadians ?? 0) * 180.0 / .pi
+            let pitchDeg = (faceSnap?.pitchRadians ?? 0) * 180.0 / .pi
+            let rollDeg = (faceSnap?.rollRadians ?? 0) * 180.0 / .pi
+            let lW = Double(faceSnap?.leftSideWeight ?? 0)
+            let rW = Double(faceSnap?.rightSideWeight ?? 0)
+            visionLog = (avg, visionMaxMs, faceSnap != nil, yawDeg, pitchDeg, rollDeg, lW, rW)
+            visionRunCount = 0
+            visionSumMs = 0
+            visionMaxMs = 0
+        }
+
         callback = onFaceDetectedChange
         lock.unlock()
+
+        if let visionLog {
+            logger.notice("[CameraPerf] Vision faceDetect avg=\(String(format: "%.1f", visionLog.avg))ms max=\(String(format: "%.1f", visionLog.maxMs))ms (15 runs, detected=\(visionLog.hasFace), yaw=\(String(format: "%.0f", visionLog.yawDeg))°, pitch=\(String(format: "%.0f", visionLog.pitchDeg))°, roll=\(String(format: "%.0f", visionLog.rollDeg))°, L/R=\(String(format: "%.2f", visionLog.lW))/\(String(format: "%.2f", visionLog.rW)))")
+        }
 
         if let notifyValue {
             callback?(notifyValue)
@@ -767,12 +860,13 @@ public final class CameraFaceLandmarkTracker: @unchecked Sendable {
                 )
             }
             let count = pts.count
-            // Vision faceContour runs from left temple (0) -> left jaw -> chin (mid) -> right jaw -> right temple (count - 1)
-            let leftCheekIdx = max(0, min(count - 1, Int(Double(count - 1) * 0.20)))
-            let leftJawIdx = max(0, min(count - 1, Int(Double(count - 1) * 0.34)))
+            let lastIdx = count - 1
+            // Vision faceContour runs temple -> jaw -> chin (mid) -> jaw -> temple; mirror indices symmetrically.
+            let leftCheekIdx = max(0, min(lastIdx, Int((Double(lastIdx) * 0.22).rounded())))
+            let rightCheekIdx = lastIdx - leftCheekIdx
+            let leftJawIdx = max(0, min(lastIdx, Int((Double(lastIdx) * 0.36).rounded())))
+            let rightJawIdx = lastIdx - leftJawIdx
             let chinIdx = count / 2
-            let rightJawIdx = max(0, min(count - 1, Int(Double(count - 1) * 0.66)))
-            let rightCheekIdx = max(0, min(count - 1, Int(Double(count - 1) * 0.80)))
 
             leftCheek = pts[leftCheekIdx]
             leftJaw = pts[leftJawIdx]
@@ -789,6 +883,49 @@ public final class CameraFaceLandmarkTracker: @unchecked Sendable {
             }
         }
 
+        let yaw = primary.yaw?.doubleValue ?? 0.0
+        let pitch = primary.pitch?.doubleValue ?? 0.0
+        let roll = primary.roll?.doubleValue ?? 0.0
+
+        // Pose-adaptive attenuation: keep full strength on frontal faces, smoothly fade off on profile / extreme pitch.
+        let absYaw = abs(yaw)
+        let yawFactor: Double
+        if absYaw <= 0.35 {
+            yawFactor = 1.0
+        } else if absYaw <= 0.96 {
+            let k = (absYaw - 0.35) / (0.96 - 0.35)
+            yawFactor = 1.0 - k * 0.65
+        } else if absYaw <= 1.22 {
+            let k = (absYaw - 0.96) / (1.22 - 0.96)
+            yawFactor = 0.35 - k * 0.20
+        } else {
+            yawFactor = 0.15
+        }
+
+        let absPitch = abs(pitch)
+        let pitchFactor: Double
+        if absPitch <= 0.45 {
+            pitchFactor = 1.0
+        } else if absPitch <= 0.95 {
+            let k = (absPitch - 0.45) / (0.95 - 0.45)
+            pitchFactor = 1.0 - k * 0.40
+        } else {
+            pitchFactor = 0.60
+        }
+
+        // Geometric foreshortening guard along the tilted midline normal so occluded side never pulls background.
+        let mdx = chin.x - faceCenter.x
+        let mdy = chin.y - faceCenter.y
+        let mLen = max(0.0001, hypot(mdx, mdy))
+        let normalX = -mdy / mLen
+        let normalY = mdx / mLen
+        let dLeft = abs((leftCheek.x - faceCenter.x) * normalX + (leftCheek.y - faceCenter.y) * normalY)
+        let dRight = abs((rightCheek.x - faceCenter.x) * normalX + (rightCheek.y - faceCenter.y) * normalY)
+        let avgHalf = max(0.001, (dLeft + dRight) * 0.5)
+        let leftGeo = min(max((dLeft / avgHalf - 0.25) / 0.47, 0.15), 1.0)
+        let rightGeo = min(max((dRight / avgHalf - 0.25) / 0.47, 0.15), 1.0)
+        let globalPoseWeight = CGFloat(yawFactor * pitchFactor)
+
         return CameraTrackedFaceGeometry(
             faceRect: box,
             faceCenter: faceCenter,
@@ -797,6 +934,11 @@ public final class CameraFaceLandmarkTracker: @unchecked Sendable {
             leftJawAnchor: leftJaw,
             rightJawAnchor: rightJaw,
             chinPoint: chin,
+            yawRadians: yaw,
+            pitchRadians: pitch,
+            rollRadians: roll,
+            leftSideWeight: globalPoseWeight * leftGeo,
+            rightSideWeight: globalPoseWeight * rightGeo,
             timestamp: timestamp
         )
     }
@@ -807,6 +949,7 @@ public final class CameraFaceLandmarkTracker: @unchecked Sendable {
         alpha: CGFloat
     ) -> CameraTrackedFaceGeometry {
         func lerp(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a + (b - a) * alpha }
+        func lerpD(_ a: Double, _ b: Double) -> Double { a + (b - a) * Double(alpha) }
         func lerpPt(_ a: CGPoint, _ b: CGPoint) -> CGPoint {
             CGPoint(x: lerp(a.x, b.x), y: lerp(a.y, b.y))
         }
@@ -824,20 +967,119 @@ public final class CameraFaceLandmarkTracker: @unchecked Sendable {
             leftJawAnchor: lerpPt(previous.leftJawAnchor, next.leftJawAnchor),
             rightJawAnchor: lerpPt(previous.rightJawAnchor, next.rightJawAnchor),
             chinPoint: lerpPt(previous.chinPoint, next.chinPoint),
+            yawRadians: lerpD(previous.yawRadians, next.yawRadians),
+            pitchRadians: lerpD(previous.pitchRadians, next.pitchRadians),
+            rollRadians: lerpD(previous.rollRadians, next.rollRadians),
+            leftSideWeight: lerp(previous.leftSideWeight, next.leftSideWeight),
+            rightSideWeight: lerp(previous.rightSideWeight, next.rightSideWeight),
             timestamp: next.timestamp
         )
     }
 }
 
+// MARK: - Single-Pass Metal CIWarpKernel Cache
+
+private final class FaceSlimWarpKernelCache: @unchecked Sendable {
+    static let shared = FaceSlimWarpKernelCache()
+
+    private let lock = NSLock()
+    private var didAttemptCompile = false
+    private var cachedKernel: CIWarpKernel?
+
+    private static let metalSource = """
+    #include <CoreImage/CoreImage.h>
+    using namespace metal;
+
+    static inline float2 veyoDirectionalAnchorOffset(
+        float2 p,
+        float2 anchor,
+        float2 target,
+        float rIn,
+        float rOut,
+        float rTan,
+        float strengthPx
+    ) {
+        if (strengthPx <= 0.001f) {
+            return float2(0.0f);
+        }
+        float2 toTarget = target - anchor;
+        float distToTarget = length(toTarget);
+        if (distToTarget <= 1.0f) {
+            return float2(0.0f);
+        }
+        float2 u = toTarget / distToTarget;
+        float2 t = float2(-u.y, u.x);
+
+        float2 rel = p - anchor;
+        float alongIn = dot(rel, u);
+        float alongTan = dot(rel, t);
+
+        // Asymmetric compact support: softer taper inward toward features, tighter falloff outward so background lines stay straight.
+        float rAxis = (alongIn >= 0.0f) ? rIn : rOut;
+        float nx = alongIn / max(rAxis, 1.0f);
+        float ny = alongTan / max(rTan, 1.0f);
+        float q2 = nx * nx + ny * ny;
+        if (q2 >= 1.0f) {
+            return float2(0.0f);
+        }
+        float oneMinusQ2 = 1.0f - q2;
+        float w = oneMinusQ2 * oneMinusQ2 * oneMinusQ2 * exp(-0.8f * q2);
+        return -u * (strengthPx * w);
+    }
+
+    extern "C" {
+        [[stitchable]] float2 veyoFaceSlimWarp(
+            float4 leftCheek,
+            float4 rightCheek,
+            float4 leftJaw,
+            float4 rightJaw,
+            float4 cheekRadiiAndStrength,
+            float4 jawRadiiAndStrength,
+            coreimage::destination dest
+        ) {
+            float2 p = dest.coord();
+            float2 offset = float2(0.0f);
+
+            float cheekRIn = cheekRadiiAndStrength.x;
+            float cheekROut = cheekRadiiAndStrength.y;
+            float cheekRTan = cheekRIn * 0.85f;
+            offset += veyoDirectionalAnchorOffset(p, leftCheek.xy, leftCheek.zw, cheekRIn, cheekROut, cheekRTan, cheekRadiiAndStrength.z);
+            offset += veyoDirectionalAnchorOffset(p, rightCheek.xy, rightCheek.zw, cheekRIn, cheekROut, cheekRTan, cheekRadiiAndStrength.w);
+
+            float jawRIn = jawRadiiAndStrength.x;
+            float jawROut = jawRadiiAndStrength.y;
+            float jawRTan = jawRIn * 0.85f;
+            offset += veyoDirectionalAnchorOffset(p, leftJaw.xy, leftJaw.zw, jawRIn, jawROut, jawRTan, jawRadiiAndStrength.z);
+            offset += veyoDirectionalAnchorOffset(p, rightJaw.xy, rightJaw.zw, jawRIn, jawROut, jawRTan, jawRadiiAndStrength.w);
+
+            return p + offset;
+        }
+    }
+    """
+
+    func kernel() -> CIWarpKernel? {
+        lock.lock()
+        defer { lock.unlock() }
+        if !didAttemptCompile {
+            didAttemptCompile = true
+            cachedKernel = try? CIKernel.kernels(withMetalString: Self.metalSource)
+                .compactMap { $0 as? CIWarpKernel }
+                .first
+        }
+        return cachedKernel
+    }
+}
+
 // MARK: - GPU CoreImage One-Tap Beauty & Face-Slimming Processor
 
-/// Stateless, GPU-backed CoreImage processor for natural one-tap portrait beauty and face-contour slimming.
-/// Runs identically on live Metal preview frames and full-resolution captured photos.
+/// Stateless, GPU-backed CoreImage + Metal processor for natural one-tap portrait beauty and face-contour slimming.
+/// Uses a single-pass stitchable Metal `CIWarpKernel` for background-safe slimming and a 0.5x downsampled smoothing branch in preview.
 public enum CameraBeautyProcessor {
     public static func apply(
         to input: CIImage,
         settings: CameraBeautySettings,
-        face: CameraTrackedFaceGeometry?
+        face: CameraTrackedFaceGeometry?,
+        isPreview: Bool = true
     ) -> CIImage {
         guard settings.isActive else { return input }
         let extent = input.extent
@@ -845,14 +1087,14 @@ public enum CameraBeautyProcessor {
 
         var output = input
 
-        // 1. One-Tap Face Slimming (localized inward cheek + jawline contour pinch)
+        // 1. One-Tap Face Slimming (single-pass directional Metal CIWarpKernel with pose-adaptive attenuation)
         if settings.isFaceSlimEnabled, settings.faceSlimIntensity > 0.01, let face {
             output = applyFaceSlimming(to: output, extent: extent, face: face, intensity: settings.faceSlimIntensity)
         }
 
-        // 2. One-Tap Portrait Beauty (face-masked natural skin smoothing + luminous complexion lift)
+        // 2. One-Tap Portrait Beauty (0.5x downsampled skin smoothing in preview + luminous complexion lift)
         if settings.isBeautyEnabled, settings.beautyIntensity > 0.01 {
-            output = applyPortraitBeauty(to: output, extent: extent, face: face, intensity: settings.beautyIntensity)
+            output = applyPortraitBeauty(to: output, extent: extent, face: face, intensity: settings.beautyIntensity, isPreview: isPreview)
         }
 
         return output.cropped(to: extent)
@@ -876,6 +1118,9 @@ public enum CameraBeautyProcessor {
                 y: extent.origin.y + norm.y * extent.height
             )
         }
+        func lerpPt(_ a: CGPoint, _ b: CGPoint, _ t: CGFloat) -> CGPoint {
+            CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+        }
 
         let centerPx = toPixel(face.faceCenter)
         let leftCheekPx = toPixel(face.leftCheekAnchor)
@@ -884,34 +1129,61 @@ public enum CameraBeautyProcessor {
         let rightJawPx = toPixel(face.rightJawAnchor)
         let chinPx = toPixel(face.chinPoint)
 
-        // Pull centers sit slightly inward from the outer contour toward the face midline so negative-scale
-        // CIBumpDistortion draws the outer cheek/jaw smoothly inward without distorting eyes, nose, or lips.
-        func inwardAnchor(from edge: CGPoint, toward target: CGPoint, ratio: CGFloat) -> CGPoint {
-            CGPoint(
-                x: edge.x + (target.x - edge.x) * ratio,
-                y: edge.y + (target.y - edge.y) * ratio
-            )
+        // Targets along the tilted midline (center -> chin)
+        let cheekTarget = lerpPt(centerPx, chinPx, 0.28)
+        let jawTarget = lerpPt(centerPx, chinPx, 0.62)
+
+        let leftCheekDist = hypot(leftCheekPx.x - cheekTarget.x, leftCheekPx.y - cheekTarget.y)
+        let rightCheekDist = hypot(rightCheekPx.x - cheekTarget.x, rightCheekPx.y - cheekTarget.y)
+        let halfFaceWidth = max(14.0, (leftCheekDist + rightCheekDist) * 0.5)
+
+        let baseCheekDisp = halfFaceWidth * 0.105 * CGFloat(clampedIntensity)
+        let baseJawDisp = halfFaceWidth * 0.115 * CGFloat(clampedIntensity)
+        let leftCheekStr = baseCheekDisp * face.leftSideWeight
+        let rightCheekStr = baseCheekDisp * face.rightSideWeight
+        let leftJawStr = baseJawDisp * face.leftSideWeight
+        let rightJawStr = baseJawDisp * face.rightSideWeight
+
+        let maxStr = max(max(leftCheekStr, rightCheekStr), max(leftJawStr, rightJawStr))
+        guard maxStr > 0.05 else { return image }
+
+        let cheekRIn = max(24.0, halfFaceWidth * 0.80)
+        let cheekROut = max(halfFaceWidth * 0.50, max(leftCheekStr, rightCheekStr) * 3.6)
+        let jawRIn = max(20.0, halfFaceWidth * 0.72)
+        let jawROut = max(halfFaceWidth * 0.46, max(leftJawStr, rightJawStr) * 3.6)
+
+        if let warpKernel = FaceSlimWarpKernelCache.shared.kernel() {
+            let clamped = image.clampedToExtent()
+            let roiPad = maxStr + 4.0
+            let args: [Any] = [
+                CIVector(x: leftCheekPx.x, y: leftCheekPx.y, z: cheekTarget.x, w: cheekTarget.y),
+                CIVector(x: rightCheekPx.x, y: rightCheekPx.y, z: cheekTarget.x, w: cheekTarget.y),
+                CIVector(x: leftJawPx.x, y: leftJawPx.y, z: jawTarget.x, w: jawTarget.y),
+                CIVector(x: rightJawPx.x, y: rightJawPx.y, z: jawTarget.x, w: jawTarget.y),
+                CIVector(x: cheekRIn, y: cheekROut, z: leftCheekStr, w: rightCheekStr),
+                CIVector(x: jawRIn, y: jawROut, z: leftJawStr, w: rightJawStr)
+            ]
+            if let warped = warpKernel.apply(
+                extent: extent,
+                roiCallback: { _, rect in rect.insetBy(dx: -roiPad, dy: -roiPad) },
+                image: clamped,
+                arguments: args
+            ) {
+                return warped.cropped(to: extent)
+            }
         }
 
+        // Fallback if dynamic Metal stitchable libraries are unavailable.
+        func inwardAnchor(from edge: CGPoint, toward target: CGPoint, ratio: CGFloat) -> CGPoint {
+            CGPoint(x: edge.x + (target.x - edge.x) * ratio, y: edge.y + (target.y - edge.y) * ratio)
+        }
         var working = image.clampedToExtent()
-
-        // Upper/mid cheek taper
         let cheekRadius = Float(max(24, faceWidthPx * 0.42))
-        let cheekScale = Float(-0.20 * clampedIntensity)
-        let leftCheekPull = inwardAnchor(from: leftCheekPx, toward: centerPx, ratio: 0.24)
-        let rightCheekPull = inwardAnchor(from: rightCheekPx, toward: centerPx, ratio: 0.24)
-        working = applyBumpPinch(to: working, center: leftCheekPull, radius: cheekRadius, scale: cheekScale)
-        working = applyBumpPinch(to: working, center: rightCheekPull, radius: cheekRadius, scale: cheekScale)
-
-        // Lower jawline V-taper
+        working = applyBumpPinch(to: working, center: inwardAnchor(from: leftCheekPx, toward: cheekTarget, ratio: 0.24), radius: cheekRadius, scale: Float(-0.20 * clampedIntensity * Double(face.leftSideWeight)))
+        working = applyBumpPinch(to: working, center: inwardAnchor(from: rightCheekPx, toward: cheekTarget, ratio: 0.24), radius: cheekRadius, scale: Float(-0.20 * clampedIntensity * Double(face.rightSideWeight)))
         let jawRadius = Float(max(20, faceWidthPx * 0.36))
-        let jawScale = Float(-0.17 * clampedIntensity)
-        let jawTarget = CGPoint(x: centerPx.x, y: (centerPx.y + chinPx.y) * 0.5)
-        let leftJawPull = inwardAnchor(from: leftJawPx, toward: jawTarget, ratio: 0.26)
-        let rightJawPull = inwardAnchor(from: rightJawPx, toward: jawTarget, ratio: 0.26)
-        working = applyBumpPinch(to: working, center: leftJawPull, radius: jawRadius, scale: jawScale)
-        working = applyBumpPinch(to: working, center: rightJawPull, radius: jawRadius, scale: jawScale)
-
+        working = applyBumpPinch(to: working, center: inwardAnchor(from: leftJawPx, toward: jawTarget, ratio: 0.26), radius: jawRadius, scale: Float(-0.17 * clampedIntensity * Double(face.leftSideWeight)))
+        working = applyBumpPinch(to: working, center: inwardAnchor(from: rightJawPx, toward: jawTarget, ratio: 0.26), radius: jawRadius, scale: Float(-0.17 * clampedIntensity * Double(face.rightSideWeight)))
         return working.cropped(to: extent)
     }
 
@@ -933,36 +1205,47 @@ public enum CameraBeautyProcessor {
         to image: CIImage,
         extent: CGRect,
         face: CameraTrackedFaceGeometry?,
-        intensity: Double
+        intensity: Double,
+        isPreview: Bool
     ) -> CIImage {
         let t = min(max(intensity, 0.0), 1.0)
         let clamped = image.clampedToExtent()
 
-        // Step A: Edge-preserving skin smoothing (noise reduction + soft luminous blur)
+        // Step A: Downsampled edge-preserving skin smoothing (0.5x in live preview = 4x fewer pixels for smooth 60fps).
+        let smoothingScale: CGFloat = isPreview ? 0.5 : 0.75
+        let invScale = 1.0 / smoothingScale
+        let downsampled = clamped.transformed(by: CGAffineTransform(scaleX: smoothingScale, y: smoothingScale))
+
         let nr = CIFilter.noiseReduction()
-        nr.inputImage = clamped
-        nr.noiseLevel = Float(0.015 + 0.032 * t)
-        nr.sharpness = Float(0.55 - 0.15 * t)
-        let denoised = nr.outputImage ?? clamped
+        nr.inputImage = downsampled
+        nr.noiseLevel = Float(0.014 + 0.028 * t)
+        nr.sharpness = Float(0.50 - 0.12 * t)
+        let denoised = nr.outputImage ?? downsampled
 
-        let blurRadius = Float(max(1.2, min(extent.width, extent.height) * 0.0042 * t))
-        let softBlur = denoised.applyingGaussianBlur(sigma: Double(blurRadius))
+        let blurSigma = max(0.8, Double(min(extent.width, extent.height)) * 0.0040 * t * Double(smoothingScale))
+        let softBlur = denoised.applyingGaussianBlur(sigma: blurSigma)
+            .transformed(by: CGAffineTransform(scaleX: invScale, y: invScale))
+            .cropped(to: extent)
 
-        // Blend soft skin layer subtly over denoised layer so pores soften while hair/eyes keep natural structure
-        let smoothMixAlpha = CGFloat(0.22 + 0.26 * t)
+        // Blend softened skin subtly over the crisp original so lashes, eyes, brows, and hair stay sharp without extra sharpen pass in preview.
+        let smoothMixAlpha = CGFloat(0.28 + 0.28 * t)
         let alphaFilter = CIFilter.colorMatrix()
         alphaFilter.inputImage = softBlur
         alphaFilter.aVector = CIVector(x: 0, y: 0, z: 0, w: smoothMixAlpha)
         let softenedSkin = (alphaFilter.outputImage ?? softBlur)
-            .composited(over: denoised)
+            .composited(over: image)
             .cropped(to: extent)
 
-        // Restore crisp eye/lash/hair micro-detail
-        let sharpen = CIFilter.sharpenLuminance()
-        sharpen.inputImage = softenedSkin
-        sharpen.sharpness = Float(0.22 * t)
-        sharpen.radius = 1.4
-        let refinedSkin = (sharpen.outputImage ?? softenedSkin).cropped(to: extent)
+        let refinedSkin: CIImage
+        if isPreview {
+            refinedSkin = softenedSkin
+        } else {
+            let sharpen = CIFilter.sharpenLuminance()
+            sharpen.inputImage = softenedSkin
+            sharpen.sharpness = Float(0.16 * t)
+            sharpen.radius = 1.4
+            refinedSkin = (sharpen.outputImage ?? softenedSkin).cropped(to: extent)
+        }
 
         // Step B: Natural complexion brightening + subtle warm-rosy radiance
         let colorControls = CIFilter.colorControls()

@@ -262,7 +262,7 @@ public struct CameraBeautySettings: Equatable, Sendable {
     }
 }
 
-/// Temporally smoothed primary face landmarks in normalized bottom-left CIImage space (0...1).
+/// Temporally smoothed primary face landmarks and pose-adaptive weights in normalized bottom-left CIImage space (0...1).
 public struct CameraTrackedFaceGeometry: Equatable, Sendable {
     public var faceRect: CGRect
     public var faceCenter: CGPoint
@@ -271,6 +271,11 @@ public struct CameraTrackedFaceGeometry: Equatable, Sendable {
     public var leftJawAnchor: CGPoint
     public var rightJawAnchor: CGPoint
     public var chinPoint: CGPoint
+    public var yawRadians: Double
+    public var pitchRadians: Double
+    public var rollRadians: Double
+    public var leftSideWeight: CGFloat
+    public var rightSideWeight: CGFloat
     public var timestamp: TimeInterval
 
     public init(
@@ -281,6 +286,11 @@ public struct CameraTrackedFaceGeometry: Equatable, Sendable {
         leftJawAnchor: CGPoint,
         rightJawAnchor: CGPoint,
         chinPoint: CGPoint,
+        yawRadians: Double = 0,
+        pitchRadians: Double = 0,
+        rollRadians: Double = 0,
+        leftSideWeight: CGFloat = 1.0,
+        rightSideWeight: CGFloat = 1.0,
         timestamp: TimeInterval
     ) {
         self.faceRect = faceRect
@@ -290,6 +300,11 @@ public struct CameraTrackedFaceGeometry: Equatable, Sendable {
         self.leftJawAnchor = leftJawAnchor
         self.rightJawAnchor = rightJawAnchor
         self.chinPoint = chinPoint
+        self.yawRadians = yawRadians
+        self.pitchRadians = pitchRadians
+        self.rollRadians = rollRadians
+        self.leftSideWeight = leftSideWeight
+        self.rightSideWeight = rightSideWeight
         self.timestamp = timestamp
     }
 }

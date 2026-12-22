@@ -1,8 +1,11 @@
 import CoreGraphics
 import CoreImage
 import Foundation
+import ImageIO
 import Metal
+import UniformTypeIdentifiers
 import VeyoMobileCore
+import Vision
 
 /// GPU-accelerated single-pass Metal `CIImageProcessorKernel` that warps an input image
 /// using a pre-composed 2D normalized source-UV lookup field (`RG32Float`).
@@ -131,7 +134,7 @@ private final class LiquifyMetalProcessorKernel: CIImageProcessorKernel {
 public final class PhotoLiquifyProcessor: @unchecked Sendable {
     private let gridSize: Int
 
-    public init(gridSize: Int = 160) {
+    public init(gridSize: Int = 224) {
         self.gridSize = max(64, min(gridSize, 320))
     }
 
@@ -193,6 +196,20 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
 
         var scratch = field
 
+        // 1. Apply AI Auto Face Liquify adjustments first (non-destructive landmark-guided warps)
+        for face in settings.faceAdjustments where !face.isDefault {
+            applyAutoFaceAdjustment(
+                face,
+                field: &field,
+                scratch: &scratch,
+                gW: gW,
+                gH: gH,
+                scaleX: scaleX,
+                scaleY: scaleY
+            )
+        }
+
+        // 2. Compose manual brush strokes cleanly on top
         for stroke in settings.strokes {
             guard !stroke.points.isEmpty else { continue }
             let radius = max(0.015, stroke.radius)
@@ -487,5 +504,362 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
                 field[idx + 1] = field[idx + 1] * (1 - alpha) + Float(v) * alpha
             }
         }
+    }
+
+    // MARK: - AI Auto Face Liquify Warp Synthesis
+
+    private func applyAutoFaceAdjustment(
+        _ face: PhotoLiquifyFaceAdjustment,
+        field: inout [Float],
+        scratch: inout [Float],
+        gW: Int,
+        gH: Int,
+        scaleX: Double,
+        scaleY: Double
+    ) {
+        let cU = face.faceCenter.x
+        let cV = 1.0 - face.faceCenter.y
+        let fR = max(0.015, face.faceRadius)
+
+        // 1. Small Face (gentle radial pinch around face center)
+        if face.smallFace > 0.01 {
+            let t = face.smallFace / 100.0
+            applyRadialStamp(
+                field: &field,
+                scratch: &scratch,
+                gW: gW,
+                gH: gH,
+                centerU: cU,
+                centerV: cV,
+                radius: fR * 1.25,
+                strength: t * 0.42,
+                isPinch: true,
+                scaleX: scaleX,
+                scaleY: scaleY
+            )
+        }
+
+        // 2. Slim Face (pull left & right cheeks smoothly inward toward face center)
+        if face.slimFace > 0.01 {
+            let t = face.slimFace / 100.0
+            let cheekRadius = max(0.015, fR * 0.68)
+            let pullFactor = 0.16 * t
+            for cheek in [face.leftCheek, face.rightCheek] {
+                let ku = cheek.x
+                let kv = 1.0 - cheek.y
+                let du = (cU - ku) * pullFactor
+                let dv = (cV - kv) * pullFactor * 0.45
+                applyPushStamp(
+                    field: &field,
+                    scratch: &scratch,
+                    gW: gW,
+                    gH: gH,
+                    centerU: ku,
+                    centerV: kv,
+                    deltaU: du,
+                    deltaV: dv,
+                    radius: cheekRadius,
+                    strength: 1.0,
+                    scaleX: scaleX,
+                    scaleY: scaleY
+                )
+            }
+        }
+
+        // 3. Jawline / V-Chin (taper lower jaw inward + subtle chin lift)
+        if face.jawline > 0.01 {
+            let t = face.jawline / 100.0
+            let jawRadius = max(0.014, fR * 0.56)
+            let pullFactor = 0.15 * t
+            for jaw in [face.leftJaw, face.rightJaw] {
+                let ju = jaw.x
+                let jv = 1.0 - jaw.y
+                let du = (cU - ju) * pullFactor
+                let dv = (cV - jv) * pullFactor * 0.35
+                applyPushStamp(
+                    field: &field,
+                    scratch: &scratch,
+                    gW: gW,
+                    gH: gH,
+                    centerU: ju,
+                    centerV: jv,
+                    deltaU: du,
+                    deltaV: dv,
+                    radius: jawRadius,
+                    strength: 1.0,
+                    scaleX: scaleX,
+                    scaleY: scaleY
+                )
+            }
+            let chU = face.chin.x
+            let chV = 1.0 - face.chin.y
+            applyPushStamp(
+                field: &field,
+                scratch: &scratch,
+                gW: gW,
+                gH: gH,
+                centerU: chU,
+                centerV: chV,
+                deltaU: (cU - chU) * 0.05 * t,
+                deltaV: (cV - chV) * 0.06 * t,
+                radius: max(0.012, fR * 0.46),
+                strength: 1.0,
+                scaleX: scaleX,
+                scaleY: scaleY
+            )
+        }
+
+        // 4. Enlarge Eyes (subtle radial bloat centered on left & right pupils)
+        if face.eyeEnlarge > 0.01 {
+            let t = face.eyeEnlarge / 100.0
+            let eR = max(0.008, face.eyeRadius * 1.55)
+            for eye in [face.leftEye, face.rightEye] {
+                applyRadialStamp(
+                    field: &field,
+                    scratch: &scratch,
+                    gW: gW,
+                    gH: gH,
+                    centerU: eye.x,
+                    centerV: 1.0 - eye.y,
+                    radius: eR,
+                    strength: t * 0.65,
+                    isPinch: false,
+                    scaleX: scaleX,
+                    scaleY: scaleY
+                )
+            }
+        }
+
+        // 5. Slim Nose (pull left & right nose wings gently toward nose bridge center)
+        if face.slimNose > 0.01 {
+            let t = face.slimNose / 100.0
+            let nCenterU = face.noseCenter.x
+            let nCenterV = 1.0 - face.noseCenter.y
+            let nR = max(0.008, face.noseRadius * 1.25)
+            let pull = 0.22 * t
+            for wing in [face.leftNose, face.rightNose] {
+                let wu = wing.x
+                let wv = 1.0 - wing.y
+                applyPushStamp(
+                    field: &field,
+                    scratch: &scratch,
+                    gW: gW,
+                    gH: gH,
+                    centerU: wu,
+                    centerV: wv,
+                    deltaU: (nCenterU - wu) * pull,
+                    deltaV: (nCenterV - wv) * pull * 0.2,
+                    radius: nR,
+                    strength: 1.0,
+                    scaleX: scaleX,
+                    scaleY: scaleY
+                )
+            }
+        }
+    }
+}
+
+// MARK: - On-Device Vision Face Anchor Detector for Auto Face Liquify
+
+public struct PhotoLiquifyDetectedFace: Identifiable, Sendable {
+    public let id: UUID
+    public let index: Int
+    public let adjustment: PhotoLiquifyFaceAdjustment
+    public let avatarJPEGData: Data?
+
+    public init(id: UUID, index: Int, adjustment: PhotoLiquifyFaceAdjustment, avatarJPEGData: Data?) {
+        self.id = id
+        self.index = index
+        self.adjustment = adjustment
+        self.avatarJPEGData = avatarJPEGData
+    }
+}
+
+public struct PhotoLiquifyFaceAnchorDetector: Sendable {
+    public init() {}
+
+    /// Detects faces & facial landmarks on-device using Apple Vision (`VNDetectFaceLandmarksRequest`).
+    /// Merges with any previously saved `existingAdjustments` by nearest face center so user sliders persist!
+    public func detectFaces(
+        in cgImage: CGImage,
+        existingAdjustments: [PhotoLiquifyFaceAdjustment] = []
+    ) -> [PhotoLiquifyDetectedFace] {
+        autoreleasepool {
+            let width = Double(cgImage.width)
+            let height = Double(cgImage.height)
+            guard width >= 16, height >= 16 else { return [] }
+
+            let minSide = min(width, height)
+            let scaleX = width / minSide
+            let scaleY = height / minSide
+
+            let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
+            let req = VNDetectFaceLandmarksRequest()
+            do {
+                try handler.perform([req])
+            } catch {
+                return []
+            }
+
+            let observations = (req.results ?? [])
+                .filter { $0.boundingBox.width > 0.008 && $0.boundingBox.height > 0.008 }
+                .sorted { ($0.boundingBox.width * $0.boundingBox.height) > ($1.boundingBox.width * $1.boundingBox.height) }
+                .prefix(24)
+
+            var usedExistingIDs: Set<UUID> = []
+            var results: [PhotoLiquifyDetectedFace] = []
+
+            for (idx, obs) in observations.enumerated() {
+                let box = obs.boundingBox
+                let boxX = Double(box.minX)
+                let boxY = Double(1.0 - box.maxY)
+                let boxW = Double(box.width)
+                let boxH = Double(box.height)
+                let center = PhotoLiquifyPoint(x: boxX + boxW * 0.5, y: boxY + boxH * 0.52)
+                let faceRadius = max(boxW * scaleX, boxH * scaleY) * 0.56
+
+                func toDisplayPoint(_ pt: CGPoint) -> PhotoLiquifyPoint {
+                    let nx = Double(box.minX + pt.x * box.width)
+                    let ny = Double(1.0 - (box.minY + pt.y * box.height))
+                    return PhotoLiquifyPoint(x: nx, y: ny)
+                }
+
+                func centroid(of region: VNFaceLandmarkRegion2D?) -> PhotoLiquifyPoint? {
+                    guard let region, region.pointCount > 0 else { return nil }
+                    var sx = 0.0
+                    var sy = 0.0
+                    for p in region.normalizedPoints {
+                        let dp = toDisplayPoint(p)
+                        sx += dp.x
+                        sy += dp.y
+                    }
+                    let n = Double(region.pointCount)
+                    return PhotoLiquifyPoint(x: sx / n, y: sy / n)
+                }
+
+                var leftCheek = PhotoLiquifyPoint(x: boxX + boxW * 0.08, y: boxY + boxH * 0.58)
+                var rightCheek = PhotoLiquifyPoint(x: boxX + boxW * 0.92, y: boxY + boxH * 0.58)
+                var leftJaw = PhotoLiquifyPoint(x: boxX + boxW * 0.20, y: boxY + boxH * 0.80)
+                var rightJaw = PhotoLiquifyPoint(x: boxX + boxW * 0.80, y: boxY + boxH * 0.80)
+                var chin = PhotoLiquifyPoint(x: boxX + boxW * 0.50, y: boxY + boxH * 0.96)
+
+                if let contour = obs.landmarks?.faceContour, contour.pointCount >= 9 {
+                    let pts = contour.normalizedPoints
+                    let n = pts.count
+                    leftCheek = toDisplayPoint(pts[Int(Double(n - 1) * 0.20)])
+                    leftJaw = toDisplayPoint(pts[Int(Double(n - 1) * 0.34)])
+                    chin = toDisplayPoint(pts[n / 2])
+                    rightJaw = toDisplayPoint(pts[Int(Double(n - 1) * 0.66)])
+                    rightCheek = toDisplayPoint(pts[Int(Double(n - 1) * 0.80)])
+                }
+
+                let leftEye = centroid(of: obs.landmarks?.leftEye)
+                    ?? PhotoLiquifyPoint(x: boxX + boxW * 0.32, y: boxY + boxH * 0.40)
+                let rightEye = centroid(of: obs.landmarks?.rightEye)
+                    ?? PhotoLiquifyPoint(x: boxX + boxW * 0.68, y: boxY + boxH * 0.40)
+                let eyeDist = hypot((rightEye.x - leftEye.x) * scaleX, (rightEye.y - leftEye.y) * scaleY)
+                let eyeRadius = max(0.008, eyeDist * 0.34)
+
+                let noseCenter = centroid(of: obs.landmarks?.nose)
+                    ?? PhotoLiquifyPoint(x: boxX + boxW * 0.50, y: boxY + boxH * 0.56)
+                let noseHalfW = boxW * 0.14
+                let leftNose = PhotoLiquifyPoint(x: noseCenter.x - noseHalfW, y: noseCenter.y + boxH * 0.04)
+                let rightNose = PhotoLiquifyPoint(x: noseCenter.x + noseHalfW, y: noseCenter.y + boxH * 0.04)
+                let noseRadius = max(0.008, faceRadius * 0.24)
+
+                let matchedExisting = existingAdjustments.first { existing in
+                    guard !usedExistingIDs.contains(existing.id) else { return false }
+                    let dist = hypot(existing.faceCenter.x - center.x, existing.faceCenter.y - center.y)
+                    return dist < max(0.05, max(boxW, boxH) * 0.65)
+                }
+                if let matchedExisting {
+                    usedExistingIDs.insert(matchedExisting.id)
+                }
+
+                let adj = PhotoLiquifyFaceAdjustment(
+                    id: matchedExisting?.id ?? UUID(),
+                    boxX: boxX,
+                    boxY: boxY,
+                    boxWidth: boxW,
+                    boxHeight: boxH,
+                    faceCenter: center,
+                    faceRadius: faceRadius,
+                    leftCheek: leftCheek,
+                    rightCheek: rightCheek,
+                    leftJaw: leftJaw,
+                    rightJaw: rightJaw,
+                    chin: chin,
+                    leftEye: leftEye,
+                    rightEye: rightEye,
+                    eyeRadius: eyeRadius,
+                    leftNose: leftNose,
+                    rightNose: rightNose,
+                    noseCenter: noseCenter,
+                    noseRadius: noseRadius,
+                    slimFace: matchedExisting?.slimFace ?? 0,
+                    jawline: matchedExisting?.jawline ?? 0,
+                    eyeEnlarge: matchedExisting?.eyeEnlarge ?? 0,
+                    slimNose: matchedExisting?.slimNose ?? 0,
+                    smallFace: matchedExisting?.smallFace ?? 0
+                )
+
+                let avatar = makeFaceAvatarJPEG(from: cgImage, visionBox: box, maxSide: 120)
+                results.append(PhotoLiquifyDetectedFace(
+                    id: adj.id,
+                    index: idx + 1,
+                    adjustment: adj,
+                    avatarJPEGData: avatar
+                ))
+            }
+
+            return results
+        }
+    }
+
+    private func makeFaceAvatarJPEG(from cgImage: CGImage, visionBox: CGRect, maxSide: Int) -> Data? {
+        let w = CGFloat(cgImage.width)
+        let h = CGFloat(cgImage.height)
+        let pxRect = CGRect(
+            x: visionBox.minX * w,
+            y: (1.0 - visionBox.maxY) * h,
+            width: visionBox.width * w,
+            height: visionBox.height * h
+        )
+        let side = max(pxRect.width, pxRect.height) * 1.48
+        let cropRect = CGRect(
+            x: pxRect.midX - side * 0.5,
+            y: pxRect.midY - side * 0.5,
+            width: side,
+            height: side
+        ).intersection(CGRect(x: 0, y: 0, width: w, height: h)).integral
+
+        guard cropRect.width >= 10, cropRect.height >= 10,
+              let cropped = cgImage.cropping(to: cropRect) else { return nil }
+
+        let targetSide = min(maxSide, max(cropped.width, cropped.height))
+        let scale = CGFloat(targetSide) / CGFloat(max(cropped.width, cropped.height))
+        let outW = max(16, Int((CGFloat(cropped.width) * scale).rounded()))
+        let outH = max(16, Int((CGFloat(cropped.height) * scale).rounded()))
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: outW * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: outW, height: outH))
+        guard let resized = ctx.makeImage() else { return nil }
+
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, resized, [kCGImageDestinationLossyCompressionQuality: 0.78] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
     }
 }

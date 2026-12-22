@@ -1196,9 +1196,112 @@ public struct PhotoLiquifyStroke: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+/// Non-destructive AI Auto Face Liquify parameters bound to Vision-detected facial landmark anchors.
+/// All coordinates are normalized `[0, 1]` in top-left display space so preview and full-resolution export match 1:1.
+public struct PhotoLiquifyFaceAdjustment: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    /// Normalized face bounding box (`x, y, width, height` in top-left display space) for tap selection & focus zoom.
+    public var boxX: Double
+    public var boxY: Double
+    public var boxWidth: Double
+    public var boxHeight: Double
+
+    // Facial landmark anchors (top-left normalized `[0, 1]`)
+    public var faceCenter: PhotoLiquifyPoint
+    public var faceRadius: Double
+    public var leftCheek: PhotoLiquifyPoint
+    public var rightCheek: PhotoLiquifyPoint
+    public var leftJaw: PhotoLiquifyPoint
+    public var rightJaw: PhotoLiquifyPoint
+    public var chin: PhotoLiquifyPoint
+    public var leftEye: PhotoLiquifyPoint
+    public var rightEye: PhotoLiquifyPoint
+    public var eyeRadius: Double
+    public var leftNose: PhotoLiquifyPoint
+    public var rightNose: PhotoLiquifyPoint
+    public var noseCenter: PhotoLiquifyPoint
+    public var noseRadius: Double
+
+    // User-adjustable sliders (`0...100`)
+    public var slimFace: Double
+    public var jawline: Double
+    public var eyeEnlarge: Double
+    public var slimNose: Double
+    public var smallFace: Double
+
+    public init(
+        id: UUID = UUID(),
+        boxX: Double,
+        boxY: Double,
+        boxWidth: Double,
+        boxHeight: Double,
+        faceCenter: PhotoLiquifyPoint,
+        faceRadius: Double,
+        leftCheek: PhotoLiquifyPoint,
+        rightCheek: PhotoLiquifyPoint,
+        leftJaw: PhotoLiquifyPoint,
+        rightJaw: PhotoLiquifyPoint,
+        chin: PhotoLiquifyPoint,
+        leftEye: PhotoLiquifyPoint,
+        rightEye: PhotoLiquifyPoint,
+        eyeRadius: Double,
+        leftNose: PhotoLiquifyPoint,
+        rightNose: PhotoLiquifyPoint,
+        noseCenter: PhotoLiquifyPoint,
+        noseRadius: Double,
+        slimFace: Double = 0,
+        jawline: Double = 0,
+        eyeEnlarge: Double = 0,
+        slimNose: Double = 0,
+        smallFace: Double = 0
+    ) {
+        self.id = id
+        self.boxX = boxX
+        self.boxY = boxY
+        self.boxWidth = boxWidth
+        self.boxHeight = boxHeight
+        self.faceCenter = faceCenter
+        self.faceRadius = max(0.01, faceRadius)
+        self.leftCheek = leftCheek
+        self.rightCheek = rightCheek
+        self.leftJaw = leftJaw
+        self.rightJaw = rightJaw
+        self.chin = chin
+        self.leftEye = leftEye
+        self.rightEye = rightEye
+        self.eyeRadius = max(0.005, eyeRadius)
+        self.leftNose = leftNose
+        self.rightNose = rightNose
+        self.noseCenter = noseCenter
+        self.noseRadius = max(0.005, noseRadius)
+        self.slimFace = min(max(slimFace, 0), 100)
+        self.jawline = min(max(jawline, 0), 100)
+        self.eyeEnlarge = min(max(eyeEnlarge, 0), 100)
+        self.slimNose = min(max(slimNose, 0), 100)
+        self.smallFace = min(max(smallFace, 0), 100)
+    }
+
+    public var isDefault: Bool {
+        slimFace <= 0.01 &&
+        jawline <= 0.01 &&
+        eyeEnlarge <= 0.01 &&
+        slimNose <= 0.01 &&
+        smallFace <= 0.01
+    }
+
+    public mutating func resetSliders() {
+        slimFace = 0
+        jawline = 0
+        eyeEnlarge = 0
+        slimNose = 0
+        smallFace = 0
+    }
+}
+
 public struct PhotoLiquifySettings: Codable, Hashable, Sendable {
     public var isEnabled: Bool
     public var strokes: [PhotoLiquifyStroke]
+    public var faceAdjustments: [PhotoLiquifyFaceAdjustment]
     /// Reserved for Phase 3 background-line protection via person segmentation.
     public var protectBackground: Bool
 
@@ -1207,19 +1310,43 @@ public struct PhotoLiquifySettings: Codable, Hashable, Sendable {
     public init(
         isEnabled: Bool = true,
         strokes: [PhotoLiquifyStroke] = [],
+        faceAdjustments: [PhotoLiquifyFaceAdjustment] = [],
         protectBackground: Bool = false
     ) {
         self.isEnabled = isEnabled
         self.strokes = strokes
+        self.faceAdjustments = faceAdjustments
         self.protectBackground = protectBackground
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case isEnabled
+        case strokes
+        case faceAdjustments
+        case protectBackground
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        self.strokes = try container.decodeIfPresent([PhotoLiquifyStroke].self, forKey: .strokes) ?? []
+        self.faceAdjustments = try container.decodeIfPresent([PhotoLiquifyFaceAdjustment].self, forKey: .faceAdjustments) ?? []
+        self.protectBackground = try container.decodeIfPresent(Bool.self, forKey: .protectBackground) ?? false
+    }
+
+    public var hasActiveFaceAdjustments: Bool {
+        faceAdjustments.contains { !$0.isDefault }
+    }
+
     public var isDefault: Bool {
-        !isEnabled || strokes.isEmpty
+        !isEnabled || (strokes.isEmpty && !hasActiveFaceAdjustments)
     }
 
     public mutating func reset() {
         strokes.removeAll()
+        for idx in faceAdjustments.indices {
+            faceAdjustments[idx].resetSliders()
+        }
         isEnabled = true
     }
 }

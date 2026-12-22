@@ -486,20 +486,26 @@ struct CanonMonitorView: View {
                 }
                 .buttonStyle(.plain)
 
-                if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
-                    Button {
-                        controller.markOpeningWiFiSettings()
-                        UIApplication.shared.open(settingsURL)
-                    } label: {
-                        Label("去连 Wi-Fi", systemImage: "gearshape.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                Button {
+                    controller.markOpeningWiFiSettings()
+                    if let wifiURL = URL(string: "App-Prefs:root=WIFI") {
+                        UIApplication.shared.open(wifiURL, options: [:]) { opened in
+                            if !opened, let fallback = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(fallback)
+                            }
+                        }
+                    } else if let fallback = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(fallback)
                     }
-                    .buttonStyle(.plain)
+                } label: {
+                    Label("去连 Wi-Fi", systemImage: "wifi")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
+                .buttonStyle(.plain)
             }
 
             Button {

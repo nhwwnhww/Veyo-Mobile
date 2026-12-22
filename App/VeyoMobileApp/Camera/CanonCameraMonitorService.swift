@@ -707,9 +707,20 @@ public actor CanonPTPIPClient {
             throw CanonMonitorServiceError.invalidEndpoint
         }
 
-        // Inspect iPhone's current Wi-Fi (en0) IPv4 to build accurate camera candidate IPs
-        let localIP = NetworkInterfaceHelper.localWiFiIPv4Address()
-        onLog?("PTP/IP 启动 · 本机 Wi-Fi IP: \(localIP ?? "未获取到(DHCP中)")")
+        // Wait up to 6s for iPhone Wi-Fi (en0) to finish DHCP after switching from Settings
+        var localIP = NetworkInterfaceHelper.localWiFiIPv4Address()
+        if localIP == nil {
+            onLog?("PTP/IP 等待手机 Wi-Fi 获取 IP (DHCP)…")
+            for _ in 0..<15 {
+                try Task.checkCancellation()
+                try? await Task.sleep(for: .milliseconds(400))
+                if let ip = NetworkInterfaceHelper.localWiFiIPv4Address() {
+                    localIP = ip
+                    break
+                }
+            }
+        }
+        onLog?("PTP/IP 本机 Wi-Fi IP: \(localIP ?? "未获取到(请确认已连入相机热点)")")
 
         var candidateHosts: [String] = []
         func addCandidate(_ ip: String) {
@@ -730,8 +741,28 @@ public actor CanonPTPIPClient {
         addCandidate("192.168.1.1")
         onLog?("PTP/IP 探测候选地址: \(candidateHosts.joined(separator: ", ")):\(port)")
 
-        // 1. Open Command Socket over Wi-Fi (bypassing iOS Cellular fallback on Internet-less camera AP)
-        let (resolvedHost, cmdConn) = try await connectFirstReadyHost(hosts: candidateHosts, port: nwPort, onLog: onLog)
+        // 1. Open Command Socket over Wi-Fi with automatic retry while camera AP / DHCP settles
+        var resolvedHost = host
+        var cmdConn: NWConnection?
+        var lastConnectError: Error = CanonMonitorServiceError.ptpipFailed("连接超时")
+        for attempt in 1...3 {
+            try Task.checkCancellation()
+            do {
+                let result = try await connectFirstReadyHost(hosts: candidateHosts, port: nwPort, onLog: onLog)
+                resolvedHost = result.0
+                cmdConn = result.1
+                break
+            } catch {
+                lastConnectError = error
+                if attempt < 3 {
+                    onLog?("PTP/IP 第 \(attempt) 次建连未通，1.2 秒后重试…")
+                    try? await Task.sleep(for: .milliseconds(1200))
+                }
+            }
+        }
+        guard let cmdConn else {
+            throw lastConnectError
+        }
         self.commandConnection = cmdConn
         onLog?("PTP/IP TCP 已连通 \(resolvedHost):\(port)")
 
@@ -875,7 +906,7 @@ public actor CanonPTPIPClient {
                 conn.start(queue: queue)
             }
 
-            DispatchQueue.global().asyncAfter(deadline: .now() + 7.5) {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 3.5) {
                 if resumed.trySet() {
                     for (_, conn) in connections { conn.cancel() }
                     continuation.resume(throwing: CanonMonitorServiceError.ptpipFailed("连接超时（请确认手机已连入相机 Wi-Fi 热点且允许「本地网络」权限）"))

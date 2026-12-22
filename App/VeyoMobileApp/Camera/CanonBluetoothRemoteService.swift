@@ -251,13 +251,14 @@ public final class CanonBluetoothRemoteClient: NSObject {
 
 extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDelegate {
     public nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        let state = central.state
         MainActor.assumeIsolated {
-            self.bluetoothState = central.state
-            self.lastStatusMessage = self.stateDescription(for: central.state)
-            if central.state == .poweredOn && self.pendingScanAfterPowerOn {
+            self.bluetoothState = state
+            self.lastStatusMessage = self.stateDescription(for: state)
+            if state == .poweredOn && self.pendingScanAfterPowerOn {
                 self.pendingScanAfterPowerOn = false
                 self.startScanning()
-            } else if central.state == .poweredOff || central.state == .unauthorized {
+            } else if state == .poweredOff || state == .unauthorized {
                 self.isScanning = false
                 self.isReadyForCommands = false
             }
@@ -270,20 +271,23 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
         advertisementData: [String: Any],
         rssi RSSI: NSNumber
     ) {
+        let advertisedUUIDs = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? []
+        let advertisesCanon = advertisedUUIDs.contains(Self.canonServiceUUID)
+        let rssiValue = RSSI.intValue
+        nonisolated(unsafe) let discoveredPeripheral = peripheral
         MainActor.assumeIsolated {
-            self.peripheralsByID[peripheral.identifier] = peripheral
-            let advertisedUUIDs = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? []
-            let advertisesCanon = advertisedUUIDs.contains(Self.canonServiceUUID)
-            self.upsertDiscovered(peripheral: peripheral, rssi: RSSI.intValue, advertisesCanon: advertisesCanon)
+            self.peripheralsByID[discoveredPeripheral.identifier] = discoveredPeripheral
+            self.upsertDiscovered(peripheral: discoveredPeripheral, rssi: rssiValue, advertisesCanon: advertisesCanon)
         }
     }
 
     public nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        nonisolated(unsafe) let connectedPeripheral = peripheral
         MainActor.assumeIsolated {
-            self.connectedDeviceID = peripheral.identifier
-            self.connectedDeviceName = peripheral.name ?? "Canon EOS"
+            self.connectedDeviceID = connectedPeripheral.identifier
+            self.connectedDeviceName = connectedPeripheral.name ?? "Canon EOS"
             self.lastStatusMessage = "已连接蓝牙，正在握手佳能遥控服务…"
-            peripheral.discoverServices([Self.canonServiceUUID])
+            connectedPeripheral.discoverServices([Self.canonServiceUUID])
         }
     }
 
@@ -292,8 +296,8 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
         didFailToConnect peripheral: CBPeripheral,
         error: Error?
     ) {
+        let detail = error?.localizedDescription ?? "蓝牙连接失败"
         MainActor.assumeIsolated {
-            let detail = error?.localizedDescription ?? "蓝牙连接失败"
             self.lastStatusMessage = detail
             self.isReadyForCommands = false
             self.onConnectionStateChange?(.error("蓝牙连接失败：\(detail)"))
@@ -305,15 +309,16 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
         didDisconnectPeripheral peripheral: CBPeripheral,
         error: Error?
     ) {
+        let errorText = error?.localizedDescription
         MainActor.assumeIsolated {
             self.isReadyForCommands = false
             self.commandCharacteristic = nil
             self.pairingCharacteristic = nil
             self.connectedDeviceID = nil
             self.connectedDeviceName = nil
-            if let error {
-                self.lastStatusMessage = "蓝牙已断开：\(error.localizedDescription)"
-                self.onConnectionStateChange?(.error("蓝牙连接断开：\(error.localizedDescription)"))
+            if let errorText {
+                self.lastStatusMessage = "蓝牙已断开：\(errorText)"
+                self.onConnectionStateChange?(.error("蓝牙连接断开：\(errorText)"))
             } else {
                 self.lastStatusMessage = "蓝牙已断开"
                 self.onConnectionStateChange?(.disconnected)
@@ -322,17 +327,19 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
     }
 
     public nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        let errorText = error?.localizedDescription
+        nonisolated(unsafe) let active = peripheral
         MainActor.assumeIsolated {
-            if let error {
-                self.onConnectionStateChange?(.error("发现蓝牙服务失败：\(error.localizedDescription)"))
+            if let errorText {
+                self.onConnectionStateChange?(.error("发现蓝牙服务失败：\(errorText)"))
                 return
             }
-            guard let services = peripheral.services,
+            guard let services = active.services,
                   let canonService = services.first(where: { $0.uuid == Self.canonServiceUUID }) else {
                 self.onConnectionStateChange?(.error("未发现佳能蓝牙遥控服务（请确认相机已进入「无线遥控器配对」界面）"))
                 return
             }
-            peripheral.discoverCharacteristics([Self.pairingCharUUID, Self.commandCharUUID], for: canonService)
+            active.discoverCharacteristics([Self.pairingCharUUID, Self.commandCharUUID], for: canonService)
         }
     }
 
@@ -341,12 +348,15 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
         didDiscoverCharacteristicsFor service: CBService,
         error: Error?
     ) {
+        let errorText = error?.localizedDescription
+        nonisolated(unsafe) let active = peripheral
+        nonisolated(unsafe) let targetService = service
         MainActor.assumeIsolated {
-            if let error {
-                self.onConnectionStateChange?(.error("读取蓝牙特征失败：\(error.localizedDescription)"))
+            if let errorText {
+                self.onConnectionStateChange?(.error("读取蓝牙特征失败：\(errorText)"))
                 return
             }
-            guard let characteristics = service.characteristics else { return }
+            guard let characteristics = targetService.characteristics else { return }
             for char in characteristics {
                 if char.uuid == Self.pairingCharUUID {
                     self.pairingCharacteristic = char
@@ -358,18 +368,18 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
             if let pairChar = self.pairingCharacteristic {
                 // Standard Canon BR-E1 pairing trigger: single byte 0x03 (blank remote name avoids firmware reboot lockup)
                 let writeType: CBCharacteristicWriteType = pairChar.properties.contains(.write) ? .withResponse : .withoutResponse
-                peripheral.writeValue(Data([0x03]), for: pairChar, type: writeType)
+                active.writeValue(Data([0x03]), for: pairChar, type: writeType)
             }
 
             if self.commandCharacteristic != nil {
                 self.isReadyForCommands = true
-                let name = peripheral.name ?? "Canon EOS"
-                UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: Self.lastPairedUUIDKey)
+                let name = active.name ?? "Canon EOS"
+                UserDefaults.standard.set(active.identifier.uuidString, forKey: Self.lastPairedUUIDKey)
                 self.lastStatusMessage = "蓝牙遥控已就绪"
                 let info = CameraDeviceInfo(
                     productName: name,
                     firmwareVersion: "BLE · BR-E1",
-                    serialNumber: String(peripheral.identifier.uuidString.prefix(8)),
+                    serialNumber: String(active.identifier.uuidString.prefix(8)),
                     ipAddress: "Bluetooth",
                     transportMode: .bluetooth,
                     batteryLevel: "BLE",
@@ -388,9 +398,10 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
         didWriteValueFor characteristic: CBCharacteristic,
         error: Error?
     ) {
+        let errorText = error?.localizedDescription
         MainActor.assumeIsolated {
-            if let error {
-                self.lastStatusMessage = "蓝牙写入提示：\(error.localizedDescription)"
+            if let errorText {
+                self.lastStatusMessage = "蓝牙写入提示：\(errorText)"
             }
         }
     }

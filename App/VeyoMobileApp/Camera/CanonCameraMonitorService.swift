@@ -893,6 +893,7 @@ public actor CanonPTPIPClient {
     private var eventSocket: POSIXTCPSocket?
     private var transactionID: UInt32 = 1
     private var sessionOpen = false
+    private var currentQuality: CameraLiveViewQuality = .smooth
 
     // Must match the 16-byte persistent device ID sent during Canon BLE Camera Connect pairing (0x03)
     private static let persistentGUIDKey = "veyo.canonBLE.persistentDeviceID16"
@@ -923,9 +924,11 @@ public actor CanonPTPIPClient {
     public func connect(
         host: String,
         port: Int = 15740,
+        quality: CameraLiveViewQuality = .smooth,
         onLog: (@Sendable (String) -> Void)? = nil
     ) async throws -> CameraDeviceInfo {
         disconnect()
+        self.currentQuality = quality
 
         guard port > 0 && port <= 65535 else {
             throw CanonMonitorServiceError.invalidEndpoint
@@ -1097,16 +1100,16 @@ public actor CanonPTPIPClient {
         let remoteRes = try? await sendOperation(opCode: 0x9114, params: [1], on: activeCmdSock)
         let eventRes = try? await sendOperation(opCode: 0x9115, params: [1], on: activeCmdSock)
         _ = try? await sendOperation(opCode: 0x9116, params: [], on: activeCmdSock)
-        // Enable LiveView (Evf_Mode 0xD1B1 = 1, Evf_OutputDevice 0xD1B0 = 3 TFT+PC)
+        // Enable LiveView (Evf_Mode 0xD1B1 = 1, Evf_OutputDevice 0xD1B0 = TFT+PC_Small(0x09) or TFT+PC(0x03))
         let evfModeRes = try? await sendSetDevicePropValueEx(propCode: 0xD1B1, value: 1, on: activeCmdSock)
-        let evfOutRes = try? await sendSetDevicePropValueEx(propCode: 0xD1B0, value: 3, on: activeCmdSock)
-        _ = try? await sendOperation(opCode: 0x9116, params: [], on: activeCmdSock)
+        let outResult = await applyOutputDevice(for: quality, on: activeCmdSock, onLog: onLog)
         onLog?(String(
-            format: "PTP/IP EVF 初始化: Remote=0x%04X Event=0x%04X Mode=0x%04X Out=0x%04X",
+            format: "PTP/IP EVF 初始化: Remote=0x%04X Event=0x%04X Mode=0x%04X Out(0x%X)=0x%04X",
             remoteRes?.responseCode ?? 0,
             eventRes?.responseCode ?? 0,
             evfModeRes ?? 0,
-            evfOutRes ?? 0
+            outResult.appliedDevice,
+            outResult.responseCode
         ))
 
         return CameraDeviceInfo(
@@ -1128,8 +1131,56 @@ public actor CanonPTPIPClient {
     public func enableLiveViewOutput() async {
         guard let socket = commandSocket, sessionOpen else { return }
         _ = try? await sendSetDevicePropValueEx(propCode: 0xD1B1, value: 1, on: socket)
-        _ = try? await sendSetDevicePropValueEx(propCode: 0xD1B0, value: 3, on: socket)
-        _ = try? await sendOperation(opCode: 0x9116, params: [], on: socket)
+        _ = await applyOutputDevice(for: currentQuality, on: socket, onLog: nil)
+    }
+
+    /// Live-switches between Canon `PC_Small` (low-res high-FPS, 0x09/0x08) and `PC` (high-res, 0x03).
+    /// Returns true if the requested camera-side stream tier was accepted by the body.
+    @discardableResult
+    public func setLiveViewQuality(
+        _ quality: CameraLiveViewQuality,
+        onLog: (@Sendable (String) -> Void)? = nil
+    ) async -> Bool {
+        currentQuality = quality
+        guard let socket = commandSocket, sessionOpen else { return true }
+        let result = await applyOutputDevice(for: quality, on: socket, onLog: onLog)
+        if quality == .smooth {
+            return result.appliedDevice == 0x09 || result.appliedDevice == 0x08
+        }
+        return result.responseCode == 0x2001
+    }
+
+    private func applyOutputDevice(
+        for quality: CameraLiveViewQuality,
+        on socket: POSIXTCPSocket,
+        onLog: (@Sendable (String) -> Void)?
+    ) async -> (appliedDevice: UInt32, responseCode: UInt16) {
+        if quality == .smooth {
+            // Try 0x09 (TFT + PC_Small) first so camera LCD stays usable while streaming small high-FPS JPEGs
+            let res9 = (try? await sendSetDevicePropValueEx(propCode: 0xD1B0, value: 0x09, on: socket)) ?? 0
+            if res9 == 0x2001 {
+                _ = try? await sendOperation(opCode: 0x9116, params: [], on: socket)
+                onLog?("PTP/IP 切换流畅流: Evf_OutputDevice=0x09 (TFT+PC_Small)")
+                return (0x09, res9)
+            }
+            // Fallback 1: 0x08 (PC_Small only)
+            let res8 = (try? await sendSetDevicePropValueEx(propCode: 0xD1B0, value: 0x08, on: socket)) ?? 0
+            if res8 == 0x2001 {
+                _ = try? await sendOperation(opCode: 0x9116, params: [], on: socket)
+                onLog?("PTP/IP 切换流畅流: Evf_OutputDevice=0x08 (PC_Small)")
+                return (0x08, res8)
+            }
+            // Fallback 2: standard 0x03 (TFT + PC)
+            let res3 = (try? await sendSetDevicePropValueEx(propCode: 0xD1B0, value: 0x03, on: socket)) ?? 0
+            _ = try? await sendOperation(opCode: 0x9116, params: [], on: socket)
+            onLog?(String(format: "PTP/IP 机身未接受 PC_Small(0x%04X/0x%04X)，回退 0x03", res9, res8))
+            return (0x03, res3)
+        } else {
+            let res3 = (try? await sendSetDevicePropValueEx(propCode: 0xD1B0, value: 0x03, on: socket)) ?? 0
+            _ = try? await sendOperation(opCode: 0x9116, params: [], on: socket)
+            onLog?(String(format: "PTP/IP 切换高清流: Evf_OutputDevice=0x03 (resp=0x%04X)", res3))
+            return (0x03, res3)
+        }
     }
 
     public struct PTPIPLiveViewPacket: Sendable {

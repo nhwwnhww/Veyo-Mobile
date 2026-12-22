@@ -281,6 +281,7 @@ public final class CanonMonitorController {
     private static let savedModeKey = "veyo.canonMonitor.mode"
     private static let savedPreferHTTPSKey = "veyo.canonMonitor.preferHTTPS"
     private static let savedAuthUserKey = "veyo.canonMonitor.authUser"
+    private static let savedLiveViewQualityKey = "veyo.canonMonitor.liveViewQuality"
 
     public var transportMode: CameraMonitorTransportMode
     public var hostAddress: String
@@ -288,6 +289,8 @@ public final class CanonMonitorController {
     public var preferHTTPS: Bool
     public var authUsername: String
     public var authPassword: String = ""
+    public var liveViewQuality: CameraLiveViewQuality
+    public var lastFrameKB: Int = 0
     public var connectionState: CameraConnectionState = .disconnected
     public var telemetry: CameraExposureTelemetry = .init()
     public var overlayConfig: MonitorOverlayConfig = .init()
@@ -337,6 +340,8 @@ public final class CanonMonitorController {
             self.preferHTTPS = UserDefaults.standard.bool(forKey: Self.savedPreferHTTPSKey)
         }
         self.authUsername = UserDefaults.standard.string(forKey: Self.savedAuthUserKey) ?? ""
+        let savedQualityRaw = UserDefaults.standard.string(forKey: Self.savedLiveViewQualityKey) ?? CameraLiveViewQuality.smooth.rawValue
+        self.liveViewQuality = CameraLiveViewQuality(rawValue: savedQualityRaw) ?? .smooth
 
         self.bluetoothClient.onConnectionStateChange = { [weak self] state in
             guard let self, self.transportMode == .bluetooth else { return }
@@ -366,6 +371,45 @@ public final class CanonMonitorController {
         UserDefaults.standard.set(portNumber, forKey: Self.savedPortKey)
         UserDefaults.standard.set(preferHTTPS, forKey: Self.savedPreferHTTPSKey)
         UserDefaults.standard.set(authUsername, forKey: Self.savedAuthUserKey)
+        UserDefaults.standard.set(liveViewQuality.rawValue, forKey: Self.savedLiveViewQualityKey)
+    }
+
+    /// Live-switches between smooth (low-res high-FPS) and high-quality (higher detail, lower FPS) preview.
+    public func setLiveViewQuality(_ quality: CameraLiveViewQuality) {
+        guard liveViewQuality != quality || !connectionState.isConnected else { return }
+        liveViewQuality = quality
+        UserDefaults.standard.set(quality.rawValue, forKey: Self.savedLiveViewQualityKey)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+
+        guard connectionState.isConnected else { return }
+        let mode = transportMode
+        Task { [weak self] in
+            guard let self else { return }
+            switch mode {
+            case .ptpip:
+                let accepted = await self.ptpipClient.setLiveViewQuality(quality) { [weak self] msg in
+                    Task { @MainActor [weak self] in
+                        self?.bluetoothClient.appendLog(msg)
+                    }
+                }
+                if quality == .smooth && !accepted {
+                    self.showToast("当前机身固件未开放 PC_Small 小图流，已保持标准预览流")
+                } else {
+                    self.showToast(quality == .smooth ? "已切换流畅预览（低清高帧）" : "已切换高清预览（细节优先）")
+                }
+            case .ccapi:
+                do {
+                    try await self.ccapiClient.startLiveView(size: quality == .smooth ? "small" : "medium")
+                    self.showToast(quality == .smooth ? "已切换流畅预览（small）" : "已切换高清预览（medium）")
+                } catch {
+                    self.showToast("切换画质失败：\(error.localizedDescription)")
+                }
+            case .mock:
+                self.showToast(quality == .smooth ? "模拟流畅预览（低清高帧）" : "模拟高清预览（细节优先）")
+            case .bluetooth, .uvcExternal:
+                break
+            }
+        }
     }
 
     public func refreshWiFiStatus() {
@@ -493,7 +537,8 @@ public final class CanonMonitorController {
                     self.startSettingsPolling()
 
                     do {
-                        try await self.ccapiClient.startLiveView(size: "medium")
+                        let ccapiSize = self.liveViewQuality == .smooth ? "small" : "medium"
+                        try await self.ccapiClient.startLiveView(size: ccapiSize)
                         self.showToast("已连接 \(result.info.productName) (\(result.endpoint.scheme.uppercased()):\(result.endpoint.port))")
                     } catch {
                         // Camera may still be on the Wi-Fi menu screen; keep connected and retry liveview smoothly.
@@ -502,7 +547,11 @@ public final class CanonMonitorController {
                     await self.runCCAPILiveViewLoop()
 
                 case .ptpip:
-                    let info = try await self.ptpipClient.connect(host: targetHost, port: targetPort) { [weak self] msg in
+                    let info = try await self.ptpipClient.connect(
+                        host: targetHost,
+                        port: targetPort,
+                        quality: self.liveViewQuality
+                    ) { [weak self] msg in
                         Task { @MainActor [weak self] in
                             self?.bluetoothClient.appendLog(msg)
                         }
@@ -672,6 +721,7 @@ public final class CanonMonitorController {
             do {
                 let jpegData = try await ccapiClient.fetchLiveViewFrame()
                 consecutiveErrors = 0
+                self.lastFrameKB = max(1, jpegData.count / 1024)
                 let config = overlayConfig
                 let rendered = await processor.process(jpegData: jpegData, config: config)
                 if !Task.isCancelled, let img = rendered.image {
@@ -688,13 +738,14 @@ public final class CanonMonitorController {
                     frameCount = 0
                     lastFPSMark = now
                 }
-                try? await Task.sleep(for: .milliseconds(25))
+                try? await Task.sleep(for: .milliseconds(self.liveViewQuality == .smooth ? 10 : 25))
             } catch is CancellationError {
                 return
             } catch {
                 consecutiveErrors += 1
                 if consecutiveErrors == 3 || consecutiveErrors == 8 {
-                    try? await ccapiClient.startLiveView(size: "medium")
+                    let ccapiSize = self.liveViewQuality == .smooth ? "small" : "medium"
+                    try? await ccapiClient.startLiveView(size: ccapiSize)
                 }
                 if consecutiveErrors >= 15 {
                     connectionState = .error("实时取景中断：\(error.localizedDescription)")
@@ -749,11 +800,14 @@ public final class CanonMonitorController {
                     lastLoggedAFStatus = nextAFStatus
                 }
 
+                self.lastFrameKB = max(1, packet.jpegData.count / 1024)
+
                 // Overlap network fetch with GPU/ImageIO rendering (drop stale frame if render is busy)
                 if !self.isLiveRenderInFlight {
                     self.isLiveRenderInFlight = true
                     let config = overlayConfig
-                    let updateHistogram = (totalPackets % 3 == 1)
+                    let histInterval = (self.liveViewQuality == .smooth) ? 5 : 3
+                    let updateHistogram = (totalPackets % histInterval == 1)
                     let jpegData = packet.jpegData
                     renderTask = Task { @MainActor [weak self] in
                         guard let self else { return }

@@ -137,7 +137,9 @@ struct CanonMonitorView: View {
                         .lineLimit(1)
 
                     if controller.connectionState.isConnected && controller.telemetry.liveFPS > 0.5 {
-                        Text("\(Int(controller.telemetry.liveFPS.rounded()))fps")
+                        Text(controller.lastFrameKB > 0
+                             ? "\(Int(controller.telemetry.liveFPS.rounded()))fps · \(controller.lastFrameKB)KB"
+                             : "\(Int(controller.telemetry.liveFPS.rounded()))fps")
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundStyle(VeyoTheme.accent)
                     }
@@ -936,6 +938,17 @@ struct CanonMonitorView: View {
             // Row 1: Monitor Tools
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
+                    if controller.transportMode != .bluetooth {
+                        monitorToolChip(
+                            icon: controller.liveViewQuality == .smooth ? "hare.fill" : "sparkles.tv",
+                            label: controller.liveViewQuality == .smooth ? "流畅" : "高清",
+                            isActive: controller.liveViewQuality == .highQuality
+                        ) {
+                            let next: CameraLiveViewQuality = (controller.liveViewQuality == .smooth) ? .highQuality : .smooth
+                            controller.setLiveViewQuality(next)
+                        }
+                    }
+
                     monitorToolChip(
                         icon: "cube.transparent",
                         label: controller.overlayConfig.lutSelection.isActive ? controller.overlayConfig.lutSelection.displayName : "LUT",
@@ -1437,6 +1450,21 @@ private struct CanonConnectionSheet: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(VeyoTheme.accent)
                         }
+                    }
+
+                    Section("预览画质与帧率策略") {
+                        Picker("预览模式", selection: Binding(
+                            get: { controller.liveViewQuality },
+                            set: { controller.setLiveViewQuality($0) }
+                        )) {
+                            Text("流畅（低清高帧）").tag(CameraLiveViewQuality.smooth)
+                            Text("高清（细节优先）").tag(CameraLiveViewQuality.highQuality)
+                        }
+                        .pickerStyle(.segmented)
+
+                        Text(controller.liveViewQuality.subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(VeyoTheme.textSecondary)
                     }
 
                     Section("相机地址（默认无需修改）") {

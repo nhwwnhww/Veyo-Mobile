@@ -250,6 +250,34 @@ public enum CameraAFStatus: String, Equatable, Sendable {
     }
 }
 
+public enum CameraLiveViewQuality: String, Codable, CaseIterable, Identifiable, Sendable {
+    case smooth = "smooth"
+    case highQuality = "high"
+
+    public var id: String { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .smooth: "流畅"
+        case .highQuality: "高清"
+        }
+    }
+
+    public var title: String {
+        switch self {
+        case .smooth: "流畅预览（低清高帧）"
+        case .highQuality: "高清预览（细节优先）"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .smooth: "向相机请求小尺寸预览流（PC_Small），单帧体积更小、帧率更高、延迟更低"
+        case .highQuality: "向相机请求标准高清预览流（PC），画面更锐利，适合细看构图与合焦，帧率较低"
+        }
+    }
+}
+
 public struct CameraAFFrame: Equatable, Sendable {
     /// Normalized coordinates in [0, 1] relative to the raw sensor LiveView frame.
     public let normalizedRect: CGRect

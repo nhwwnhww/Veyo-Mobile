@@ -312,6 +312,7 @@ public final class CanonMonitorController {
     public var authPassword: String = ""
     public var liveViewQuality: CameraLiveViewQuality
     public var lastFrameKB: Int = 0
+    public var latestLVDiagnostic: String = ""
     public var connectionState: CameraConnectionState = .disconnected
     public var telemetry: CameraExposureTelemetry = .init()
     public var overlayConfig: MonitorOverlayConfig = .init()
@@ -663,6 +664,7 @@ public final class CanonMonitorController {
             liveFrameImage = nil
             isCameraFramePortrait = false
             lastFrameKB = 0
+            latestLVDiagnostic = ""
             afFrames = []
             primaryAFStatus = .inactive
             rgbHistogram = .empty
@@ -814,8 +816,11 @@ public final class CanonMonitorController {
                     focusLockHaptic.impactOccurred()
                 }
                 self.primaryAFStatus = nextAFStatus
-                if !loggedInitialLVSegments || nextAFStatus != lastLoggedAFStatus {
-                    if let summary = packet.diagnosticSummary {
+                if let summary = packet.diagnosticSummary {
+                    if !loggedInitialLVSegments || nextAFStatus != lastLoggedAFStatus || totalPackets % 45 == 0 {
+                        self.latestLVDiagnostic = summary
+                    }
+                    if !loggedInitialLVSegments || nextAFStatus != lastLoggedAFStatus {
                         print("[VeyoLV] \(summary)")
                         self.bluetoothClient.appendLog(summary)
                     }
@@ -829,9 +834,7 @@ public final class CanonMonitorController {
                 if !self.isLiveRenderInFlight {
                     self.isLiveRenderInFlight = true
                     let config = overlayConfig
-                    let isSmooth = (self.liveViewQuality == .smooth)
-                    let histInterval = isSmooth ? 6 : 3
-                    let updateHistogram = (totalPackets % histInterval == 1)
+                    let updateHistogram = (totalPackets % 4 == 1)
                     let jpegData = packet.jpegData
                     renderTask = Task { @MainActor [weak self] in
                         guard let self else { return }
@@ -839,7 +842,7 @@ public final class CanonMonitorController {
                             jpegData: jpegData,
                             config: config,
                             computeHistogram: updateHistogram,
-                            fastDownsample: isSmooth
+                            fastDownsample: false
                         )
                         self.isLiveRenderInFlight = false
                         guard !Task.isCancelled, let img = rendered.image else { return }

@@ -938,7 +938,7 @@ struct CanonMonitorView: View {
             // Row 1: Monitor Tools
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    if controller.transportMode != .bluetooth {
+                    if controller.transportMode == .ccapi {
                         monitorToolChip(
                             icon: controller.liveViewQuality == .smooth ? "hare.fill" : "sparkles.tv",
                             label: controller.liveViewQuality == .smooth ? "流畅" : "高清",
@@ -1452,19 +1452,21 @@ private struct CanonConnectionSheet: View {
                         }
                     }
 
-                    Section("预览画质与帧率策略") {
-                        Picker("预览模式", selection: Binding(
-                            get: { controller.liveViewQuality },
-                            set: { controller.setLiveViewQuality($0) }
-                        )) {
-                            Text("流畅（低清高帧）").tag(CameraLiveViewQuality.smooth)
-                            Text("高清（细节优先）").tag(CameraLiveViewQuality.highQuality)
+                    if !controller.latestLVDiagnostic.isEmpty {
+                        Section("实时取景分段诊断（对焦框适配）") {
+                            Text(controller.latestLVDiagnostic)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                                .textSelection(.enabled)
+                            Button {
+                                UIPasteboard.general.string = controller.latestLVDiagnostic
+                                controller.showToast("已复制取景分段日志")
+                            } label: {
+                                Label("复制分段日志", systemImage: "doc.on.doc")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(VeyoTheme.accent)
+                            }
                         }
-                        .pickerStyle(.segmented)
-
-                        Text(controller.liveViewQuality.subtitle)
-                            .font(.caption2)
-                            .foregroundStyle(VeyoTheme.textSecondary)
                     }
 
                     Section("相机地址（默认无需修改）") {

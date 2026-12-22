@@ -1319,6 +1319,14 @@ public struct PhotoLiquifyBodyAdjustment: Identifiable, Codable, Hashable, Senda
     public var hasLegs: Bool
     public var hipY: Double
     public var ankleY: Double
+    /// Exact 2D leg bone endpoints (top-left normalized `[0, 1]`) for bone-aligned capsule slimming
+    /// across standing, seated, crossed, and angled poses.
+    public var leftHip: PhotoLiquifyPoint?
+    public var rightHip: PhotoLiquifyPoint?
+    public var leftKnee: PhotoLiquifyPoint?
+    public var rightKnee: PhotoLiquifyPoint?
+    public var leftAnkle: PhotoLiquifyPoint?
+    public var rightAnkle: PhotoLiquifyPoint?
     public var leftThighOuter: PhotoLiquifyPoint
     public var rightThighOuter: PhotoLiquifyPoint
     public var leftThighCenter: PhotoLiquifyPoint
@@ -1350,6 +1358,12 @@ public struct PhotoLiquifyBodyAdjustment: Identifiable, Codable, Hashable, Senda
         hasLegs: Bool,
         hipY: Double,
         ankleY: Double,
+        leftHip: PhotoLiquifyPoint? = nil,
+        rightHip: PhotoLiquifyPoint? = nil,
+        leftKnee: PhotoLiquifyPoint? = nil,
+        rightKnee: PhotoLiquifyPoint? = nil,
+        leftAnkle: PhotoLiquifyPoint? = nil,
+        rightAnkle: PhotoLiquifyPoint? = nil,
         leftThighOuter: PhotoLiquifyPoint,
         rightThighOuter: PhotoLiquifyPoint,
         leftThighCenter: PhotoLiquifyPoint,
@@ -1378,6 +1392,12 @@ public struct PhotoLiquifyBodyAdjustment: Identifiable, Codable, Hashable, Senda
         self.hasLegs = hasLegs
         self.hipY = min(max(hipY, 0.0), 1.0)
         self.ankleY = min(max(ankleY, 0.0), 1.0)
+        self.leftHip = leftHip
+        self.rightHip = rightHip
+        self.leftKnee = leftKnee
+        self.rightKnee = rightKnee
+        self.leftAnkle = leftAnkle
+        self.rightAnkle = rightAnkle
         self.leftThighOuter = leftThighOuter
         self.rightThighOuter = rightThighOuter
         self.leftThighCenter = leftThighCenter

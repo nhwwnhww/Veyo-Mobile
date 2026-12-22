@@ -798,49 +798,67 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
             }
         }
 
-        // 3. Slim Legs (outer thigh & outer calf taper toward each leg's center axis)
+        // 3. Slim Legs (bone-aligned perpendicular capsule slimming along hip->knee and knee->ankle)
+        // Works smoothly across standing, seated, crossed, and 45-degree angled poses with zero circular dents.
         if body.hasLegs && body.slimLegs > 0.01 {
             let curve = aestheticCurve(body.slimLegs)
-            let thighR = max(0.016, body.legRadius * 1.05)
-            let calfR = max(0.014, body.legRadius * 0.88)
+            let thighRadius = max(0.022, body.legRadius * 1.35)
+            let calfRadius = max(0.018, body.legRadius * 1.10)
+            let thighAmount = 0.145 * curve
+            let calfAmount = 0.125 * curve
 
-            let thighPairs: [(PhotoLiquifyPoint, PhotoLiquifyPoint)] = [
-                (body.leftThighOuter, body.leftThighCenter),
-                (body.rightThighOuter, body.rightThighCenter)
-            ]
-            for (outer, center) in thighPairs {
-                applyPushStamp(
+            if let lHip = body.leftHip, let lKnee = body.leftKnee {
+                applyBoneSegmentSlim(
+                    from: lHip,
+                    to: lKnee,
+                    radius: thighRadius,
+                    amount: thighAmount,
                     field: &field,
                     scratch: &scratch,
                     gW: gW,
                     gH: gH,
-                    centerU: outer.x,
-                    centerV: outer.y,
-                    deltaU: (center.x - outer.x) * 0.105 * curve,
-                    deltaV: 0,
-                    radius: thighR,
-                    strength: 1.0,
                     scaleX: scaleX,
                     scaleY: scaleY
                 )
             }
-
-            let calfPairs: [(PhotoLiquifyPoint, PhotoLiquifyPoint)] = [
-                (body.leftCalfOuter, body.leftCalfCenter),
-                (body.rightCalfOuter, body.rightCalfCenter)
-            ]
-            for (outer, center) in calfPairs {
-                applyPushStamp(
+            if let rHip = body.rightHip, let rKnee = body.rightKnee {
+                applyBoneSegmentSlim(
+                    from: rHip,
+                    to: rKnee,
+                    radius: thighRadius,
+                    amount: thighAmount,
                     field: &field,
                     scratch: &scratch,
                     gW: gW,
                     gH: gH,
-                    centerU: outer.x,
-                    centerV: outer.y,
-                    deltaU: (center.x - outer.x) * 0.090 * curve,
-                    deltaV: 0,
-                    radius: calfR,
-                    strength: 1.0,
+                    scaleX: scaleX,
+                    scaleY: scaleY
+                )
+            }
+            if let lKnee = body.leftKnee, let lAnkle = body.leftAnkle {
+                applyBoneSegmentSlim(
+                    from: lKnee,
+                    to: lAnkle,
+                    radius: calfRadius,
+                    amount: calfAmount,
+                    field: &field,
+                    scratch: &scratch,
+                    gW: gW,
+                    gH: gH,
+                    scaleX: scaleX,
+                    scaleY: scaleY
+                )
+            }
+            if let rKnee = body.rightKnee, let rAnkle = body.rightAnkle {
+                applyBoneSegmentSlim(
+                    from: rKnee,
+                    to: rAnkle,
+                    radius: calfRadius,
+                    amount: calfAmount,
+                    field: &field,
+                    scratch: &scratch,
+                    gW: gW,
+                    gH: gH,
                     scaleX: scaleX,
                     scaleY: scaleY
                 )
@@ -848,8 +866,102 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
         }
     }
 
-    /// Photographic horizontal-band leg elongation across `[hipY, ankleY]`.
-    /// Uniform across X so floor lines, baseboards, and vertical edges remain completely straight.
+    /// Slims pixels strictly perpendicular to a 2D anatomical bone segment (`a -> b`),
+    /// tapering smoothly to 0 at both joint endpoints (`sin(pi * s)`) so knees, hips, and ankles never kink.
+    private func applyBoneSegmentSlim(
+        from a: PhotoLiquifyPoint,
+        to b: PhotoLiquifyPoint,
+        radius: Double,
+        amount: Double,
+        field: inout [Float],
+        scratch: inout [Float],
+        gW: Int,
+        gH: Int,
+        scaleX: Double,
+        scaleY: Double
+    ) {
+        let abX = (b.x - a.x) * scaleX
+        let abY = (b.y - a.y) * scaleY
+        let segLen = hypot(abX, abY)
+        guard segLen > 0.035, radius > 0.005, amount > 1e-4 else { return }
+
+        // Unit tangent T along the bone and unit normal N perpendicular to the bone (in aspect-corrected space)
+        let tx = abX / segLen
+        let ty = abY / segLen
+        let nx = -ty
+        let ny = tx
+
+        let rU = radius / scaleX
+        let rV = radius / scaleY
+        let minU = min(a.x, b.x) - rU
+        let maxU = max(a.x, b.x) + rU
+        let minV = min(a.y, b.y) - rV
+        let maxV = max(a.y, b.y) + rV
+
+        let minX = max(0, Int(floor(minU * Double(gW))) - 1)
+        let maxX = min(gW - 1, Int(ceil(maxU * Double(gW))) + 1)
+        let minY = max(0, Int(floor(minV * Double(gH))) - 1)
+        let maxY = min(gH - 1, Int(ceil(maxV * Double(gH))) + 1)
+        guard minX <= maxX, minY <= maxY else { return }
+
+        let invR = 1.0 / radius
+
+        for y in minY...maxY {
+            let v = (Double(y) + 0.5) / Double(gH)
+            let pY = (v - a.y) * scaleY
+            let rowBase = y * gW * 2
+            for x in minX...maxX {
+                let u = (Double(x) + 0.5) / Double(gW)
+                let pX = (u - a.x) * scaleX
+                let idx = rowBase + x * 2
+
+                // Longitudinal projection along the bone [0, 1]
+                let s = (pX * tx + pY * ty) / segLen
+                if s <= 0.0 || s >= 1.0 {
+                    scratch[idx] = field[idx]
+                    scratch[idx + 1] = field[idx + 1]
+                    continue
+                }
+
+                // Signed perpendicular distance from the bone axis
+                let d = pX * nx + pY * ny
+                let normD = abs(d) * invR
+                if normD >= 1.0 {
+                    scratch[idx] = field[idx]
+                    scratch[idx + 1] = field[idx + 1]
+                    continue
+                }
+
+                // Smooth longitudinal taper + smooth radial bell (zero seam, zero pinch crease)
+                let alongWeight = sin(Double.pi * s)
+                let radialT = 1.0 - normD * normD
+                let w = radialT * radialT * alongWeight * amount
+
+                // Inverse UV mapping: sample slightly farther out along N so the leg narrows inward toward the bone
+                let shiftU = (d * nx * w) / scaleX
+                let shiftV = (d * ny * w) / scaleY
+                let (su, sv) = sampleFieldBilinear(field, gW: gW, gH: gH, u: u + shiftU, v: v + shiftV)
+                scratch[idx] = su
+                scratch[idx + 1] = sv
+            }
+        }
+
+        for y in minY...maxY {
+            let rowBase = y * gW * 2
+            for x in minX...maxX {
+                let idx = rowBase + x * 2
+                field[idx] = scratch[idx]
+                field[idx + 1] = scratch[idx + 1]
+            }
+        }
+    }
+
+    /// Monotonic photographic leg elongation across `[yStart, yEnd]`.
+    /// Unlike a bell-curve displacement (which stretches the top half and squashes knees/calves),
+    /// this integrates a strictly monotonic stretch rate (`d(prevV)/dv <= 1` everywhere):
+    /// - Upper body (`v <= yStart`): 100% untouched (1:1 proportion)
+    /// - Leg band (`yStart < v < yEnd`): smooth uniform vertical elongation up to ~11%
+    /// - Feet/ground (`v >= yEnd`): 100% undistorted (1:1 proportion), shifted cleanly downward
     private func applyVerticalLegElongation(
         _ body: PhotoLiquifyBodyAdjustment,
         field: inout [Float],
@@ -860,24 +972,46 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
         let curve = aestheticCurve(body.elongateLegs)
         guard curve > 0.001 else { return }
 
-        let yStart = min(max(body.hipY, 0.20), 0.82)
-        let yEnd = min(0.985, max(yStart + 0.10, body.ankleY + 0.04))
+        let rawSpan = max(0.08, body.ankleY - body.hipY)
+        // Start slightly below hip/skirt line so elongation focuses on the legs, not the waist/skirt
+        let yStart = min(max(body.hipY + rawSpan * 0.16, 0.25), 0.85)
+        let yEnd = min(0.985, max(yStart + 0.08, body.ankleY + 0.02))
         let span = yEnd - yStart
-        guard span > 0.08 else { return }
+        guard span > 0.06 else { return }
 
-        // Subtle photographic stretch up to ~8.5% of the leg band height
-        let stretchAmp = 0.085 * curve * span
+        // Smooth plateau stretch factor S in [1.0, 1.12]
+        let maxReduction = 1.0 - (1.0 / (1.0 + 0.12 * curve))
+        let ramp = 0.18
 
+        // Precompute exact monotonic integral of d(prevV)/dv for each grid row (O(gH), zero squashing)
+        var mappedV = [Double](repeating: 0, count: gH)
+        let dv = 1.0 / Double(gH)
+        var accV = 0.0
         for y in 0..<gH {
             let v = (Double(y) + 0.5) / Double(gH)
-            let prevV: Double
-            if v > yStart && v < yEnd {
-                let local = (v - yStart) / span // 0...1
-                let bell = pow(sin(Double.pi * local), 1.35)
-                prevV = min(max(v - stretchAmp * bell, 0.0), 1.0)
+            let rate: Double
+            if v <= yStart || v >= yEnd {
+                rate = 1.0
             } else {
-                prevV = v
+                let u = (v - yStart) / span
+                let env: Double
+                if u < ramp {
+                    let t = u / ramp
+                    env = t * t * (3.0 - 2.0 * t)
+                } else if u > (1.0 - ramp) {
+                    let t = (1.0 - u) / ramp
+                    env = t * t * (3.0 - 2.0 * t)
+                } else {
+                    env = 1.0
+                }
+                rate = 1.0 - maxReduction * env
             }
+            mappedV[y] = min(max(accV + 0.5 * dv * rate, 0.0), 1.0)
+            accV += dv * rate
+        }
+
+        for y in 0..<gH {
+            let prevV = mappedV[y]
             let rowBase = y * gW * 2
             for x in 0..<gW {
                 let u = (Double(x) + 0.5) / Double(gW)
@@ -1505,6 +1639,13 @@ public struct PhotoLiquifyBodyAnchorDetector: Sendable {
                     usedExistingIDs.insert(matchedExisting.id)
                 }
 
+                let resolvedLeftHip = lHip ?? PhotoLiquifyPoint(x: leftHipX, y: hipMidY)
+                let resolvedRightHip = rHip ?? PhotoLiquifyPoint(x: rightHipX, y: hipMidY)
+                let resolvedLeftKnee = lKnee ?? (hasLegs ? PhotoLiquifyPoint(x: leftKneeX, y: kneeY) : nil)
+                let resolvedRightKnee = rKnee ?? (hasLegs ? PhotoLiquifyPoint(x: rightKneeX, y: kneeY) : nil)
+                let resolvedLeftAnkle = lAnkle ?? (hasLegs ? PhotoLiquifyPoint(x: leftAnkleX, y: ankleY) : nil)
+                let resolvedRightAnkle = rAnkle ?? (hasLegs ? PhotoLiquifyPoint(x: rightAnkleX, y: ankleY) : nil)
+
                 let adj = PhotoLiquifyBodyAdjustment(
                     id: matchedExisting?.id ?? UUID(),
                     boxX: boxX,
@@ -1520,6 +1661,12 @@ public struct PhotoLiquifyBodyAnchorDetector: Sendable {
                     hasLegs: hasLegs,
                     hipY: hipMidY,
                     ankleY: ankleY,
+                    leftHip: resolvedLeftHip,
+                    rightHip: resolvedRightHip,
+                    leftKnee: resolvedLeftKnee,
+                    rightKnee: resolvedRightKnee,
+                    leftAnkle: resolvedLeftAnkle,
+                    rightAnkle: resolvedRightAnkle,
                     leftThighOuter: PhotoLiquifyPoint(x: lThighOuterX, y: thighY),
                     rightThighOuter: PhotoLiquifyPoint(x: rThighOuterX, y: thighY),
                     leftThighCenter: lThighCenter,

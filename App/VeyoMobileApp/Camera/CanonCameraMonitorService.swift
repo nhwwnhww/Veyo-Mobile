@@ -645,12 +645,15 @@ public actor CanonCCAPIClient {
     }
 }
 
-// MARK: - Canon PTP/IP (TCP 15740 over Wi-Fi)
+// MARK: - Canon PTP/IP (TCP 15740 over Wi-Fi — Dual Socket Command + Event)
 
 public actor CanonPTPIPClient {
     private var commandConnection: NWConnection?
+    private var eventConnection: NWConnection?
     private var transactionID: UInt32 = 1
     private var sessionOpen = false
+
+    private static let persistentGUIDKey = "veyo.canonPTPIP.clientGUID16"
 
     public init() {}
 
@@ -660,23 +663,25 @@ public actor CanonPTPIPClient {
         guard let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)) else {
             throw CanonMonitorServiceError.invalidEndpoint
         }
-        let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
-        self.commandConnection = connection
 
-        try await waitUntilReady(connection: connection)
+        // 1. Open Command Socket
+        let cmdConn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+        self.commandConnection = cmdConn
+        try await waitUntilReady(connection: cmdConn)
 
         let initPacket = buildInitCommandRequest(friendlyName: "VeyoMobile")
-        try await send(data: initPacket, on: connection)
+        try await send(data: initPacket, on: cmdConn)
 
-        let ackPayload = try await readPTPIPPacket(from: connection)
-        guard ackPayload.count >= 8 else {
+        let ackPayload = try await readPTPIPPacket(from: cmdConn)
+        guard ackPayload.count >= 12 else {
             throw CanonMonitorServiceError.ptpipFailed("握手响应过短")
         }
         let packetType = ackPayload.readUInt32LE(at: 4)
         guard packetType == 0x0000_0002 else {
-            throw CanonMonitorServiceError.ptpipFailed("相机拒绝了 PTP/IP 配对请求（请在相机 Wi-Fi 菜单确认连接）")
+            throw CanonMonitorServiceError.ptpipFailed("相机拒绝了 PTP/IP 配对请求（请确认相机处于「连接到 Camera Connect」或 Wi-Fi 遥控界面）")
         }
 
+        let connectionNumber = ackPayload.readUInt32LE(at: 8)
         let cameraName: String = {
             guard ackPayload.count > 30 else { return "Canon EOS (PTP/IP)" }
             let nameSlice = ackPayload.subdata(in: 28..<ackPayload.count)
@@ -685,15 +690,32 @@ public actor CanonPTPIPClient {
             return decoded.isEmpty ? "Canon EOS (PTP/IP)" : decoded
         }()
 
-        _ = try? await sendOperation(opCode: 0x1002, params: [1], on: connection)
+        // 2. Open Event Socket (required by Canon EOS cameras in Camera Connect / Wi-Fi mode)
+        let evtConn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+        self.eventConnection = evtConn
+        try await waitUntilReady(connection: evtConn)
+
+        let initEventPacket = buildInitEventRequest(connectionNumber: connectionNumber)
+        try await send(data: initEventPacket, on: evtConn)
+
+        let eventAck = try await readPTPIPPacket(from: evtConn)
+        guard eventAck.count >= 8, eventAck.readUInt32LE(at: 4) == 0x0000_0004 else {
+            throw CanonMonitorServiceError.ptpipFailed("相机拒绝了 PTP/IP 事件通道握手")
+        }
+
+        // 3. OpenSession (0x1002), SetRemoteMode (0x9114), SetEventMode (0x9115)
+        let openResult = try await sendOperation(opCode: 0x1002, params: [1], on: cmdConn)
+        if openResult.responseCode != 0x2001 && openResult.responseCode != 0x201E {
+            throw CanonMonitorServiceError.ptpipFailed(String(format: "OpenSession 失败 (0x%04X)", openResult.responseCode))
+        }
         sessionOpen = true
 
-        _ = try? await sendOperation(opCode: 0x9114, params: [1], on: connection)
-        _ = try? await sendOperation(opCode: 0x9115, params: [1], on: connection)
+        _ = try? await sendOperation(opCode: 0x9114, params: [1], on: cmdConn)
+        _ = try? await sendOperation(opCode: 0x9115, params: [1], on: cmdConn)
 
         return CameraDeviceInfo(
             productName: cameraName,
-            firmwareVersion: "PTP/IP",
+            firmwareVersion: "PTP/IP · 双通道",
             serialNumber: "",
             ipAddress: host,
             transportMode: .ptpip,
@@ -706,8 +728,8 @@ public actor CanonPTPIPClient {
         guard let connection = commandConnection, sessionOpen else {
             throw CanonMonitorServiceError.ptpipFailed("未建立 PTP/IP 会话")
         }
-        let payload = try await sendOperation(opCode: 0x9153, params: [0x0010_0000], on: connection)
-        if let jpeg = extractJPEG(from: payload) {
+        let result = try await sendOperation(opCode: 0x9153, params: [0x0010_0000], on: connection)
+        if let jpeg = extractJPEG(from: result.data) {
             return jpeg
         }
         throw CanonMonitorServiceError.liveViewUnavailable
@@ -723,6 +745,8 @@ public actor CanonPTPIPClient {
     }
 
     public func disconnect() {
+        eventConnection?.cancel()
+        eventConnection = nil
         commandConnection?.cancel()
         commandConnection = nil
         sessionOpen = false
@@ -799,7 +823,7 @@ public actor CanonPTPIPClient {
         return full
     }
 
-    private func sendOperation(opCode: UInt16, params: [UInt32], on connection: NWConnection) async throws -> Data {
+    private func sendOperation(opCode: UInt16, params: [UInt32], on connection: NWConnection) async throws -> (responseCode: UInt16, data: Data) {
         let txID = transactionID
         transactionID &+= 1
 
@@ -822,7 +846,8 @@ public actor CanonPTPIPClient {
             let type = resp.readUInt32LE(at: 4)
             switch type {
             case 0x0000_0007:
-                return accumulatedData
+                let code = resp.count >= 10 ? UInt16(resp.readUInt32LE(at: 8) & 0xFFFF) : 0x2001
+                return (code, accumulatedData)
             case 0x0000_0009:
                 continue
             case 0x0000_000A, 0x0000_000C:
@@ -833,7 +858,18 @@ public actor CanonPTPIPClient {
                 continue
             }
         }
-        return accumulatedData
+        return (0x2000, accumulatedData)
+    }
+
+    private func persistentClientGUID() -> Data {
+        if let saved = UserDefaults.standard.data(forKey: Self.persistentGUIDKey), saved.count == 16 {
+            return saved
+        }
+        var bytes = [UInt8](repeating: 0, count: 16)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let data = Data(bytes)
+        UserDefaults.standard.set(data, forKey: Self.persistentGUIDKey)
+        return data
     }
 
     private func buildInitCommandRequest(friendlyName: String) -> Data {
@@ -843,17 +879,22 @@ public actor CanonPTPIPClient {
         }
         nameData.appendLE(UInt16(0))
 
-        let guidBytes: [UInt8] = [
-            0x56, 0x45, 0x59, 0x4F, 0x4D, 0x4F, 0x42, 0x49,
-            0x4C, 0x45, 0x32, 0x30, 0x32, 0x36, 0x52, 0x36
-        ]
+        let guidData = persistentClientGUID()
         let totalLength = UInt32(8 + 16 + nameData.count + 4)
         var data = Data(capacity: Int(totalLength))
         data.appendLE(totalLength)
         data.appendLE(UInt32(0x0000_0001))
-        data.append(contentsOf: guidBytes)
+        data.append(guidData)
         data.append(nameData)
         data.appendLE(UInt32(0x0001_0000))
+        return data
+    }
+
+    private func buildInitEventRequest(connectionNumber: UInt32) -> Data {
+        var data = Data(capacity: 12)
+        data.appendLE(UInt32(12))
+        data.appendLE(UInt32(0x0000_0003))
+        data.appendLE(connectionNumber)
         return data
     }
 

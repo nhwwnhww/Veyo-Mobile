@@ -280,6 +280,9 @@ public final class CanonMonitorController {
         self.bluetoothClient.onStatusToast = { [weak self] message in
             self?.showToast(message)
         }
+        self.bluetoothClient.onWiFiCredentialsReady = { [weak self] ssid, _ in
+            self?.showToast("已读取相机热点 \(ssid)，密码已自动复制")
+        }
     }
 
     public func applyPreset(_ preset: CameraMonitorPresetProfile) {
@@ -403,6 +406,22 @@ public final class CanonMonitorController {
         transportMode = .bluetooth
         persistEndpointPreferences()
         bluetoothClient.connect(deviceID: device.id)
+    }
+
+    public func wakeUpCameraWiFiAndCopyPassword() {
+        bluetoothClient.wakeUpCameraWiFiAP()
+    }
+
+    public func copyCameraWiFiPassword() {
+        bluetoothClient.copyWiFiPassword()
+    }
+
+    public func connectPTPIPAfterWiFiJoin(host: String = "192.168.1.2", port: Int = 15740) {
+        transportMode = .ptpip
+        hostAddress = host
+        portNumber = port
+        persistEndpointPreferences()
+        connect()
     }
 
     public func disconnect(resetState: Bool = true) {

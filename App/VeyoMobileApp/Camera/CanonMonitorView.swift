@@ -296,11 +296,19 @@ struct CanonMonitorView: View {
                     Text(device.productName)
                         .font(.title3.weight(.bold))
                         .foregroundStyle(.white)
-                    Text("蓝牙遥控已连接 · BR-E1 低功耗协议")
+                    Text(controller.bluetoothClient.activeProtocol == .cameraConnect
+                         ? "已连接 Camera Connect 蓝牙 · 可唤醒热点并切 PTP/IP"
+                         : "蓝牙遥控已连接 · BR-E1 低功耗协议")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(VeyoTheme.accent)
                 }
                 .padding(.top, 12)
+
+                // Camera Connect Wi-Fi AP Handover Card (Free Personal Team friendly)
+                if controller.bluetoothClient.activeProtocol == .cameraConnect || controller.bluetoothClient.hasWiFiCredentials || controller.bluetoothClient.wifiAPStarted {
+                    cameraConnectWiFiHandoverCard
+                        .padding(.horizontal, 20)
+                }
 
                 // Primary Shutter & Video REC Controls
                 HStack(spacing: 16) {
@@ -387,6 +395,121 @@ struct CanonMonitorView: View {
             }
             .padding(.vertical, 16)
         }
+    }
+
+    private var cameraConnectWiFiHandoverCard: some View {
+        let ble = controller.bluetoothClient
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Wi-Fi 热点一键交接（PTP/IP 取景）", systemImage: "wifi.circle.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(VeyoTheme.accent)
+                Spacer()
+                if ble.wifiAPStarted {
+                    Text("热点已唤醒")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.green, in: Capsule())
+                }
+            }
+
+            if ble.hasWiFiCredentials {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Wi-Fi 名称")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.6))
+                        Spacer()
+                        Text(ble.wifiSSID)
+                            .font(.caption.weight(.semibold).monospaced())
+                            .foregroundStyle(.white)
+                            .textSelection(.enabled)
+                    }
+                    HStack {
+                        Text("8 位密码")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.6))
+                        Spacer()
+                        Text(ble.wifiPassword.isEmpty ? "读取中…" : ble.wifiPassword)
+                            .font(.caption.weight(.bold).monospaced())
+                            .foregroundStyle(VeyoTheme.accent)
+                            .textSelection(.enabled)
+                        if !ble.wifiPassword.isEmpty {
+                            Button {
+                                controller.copyCameraWiFiPassword()
+                            } label: {
+                                Text(ble.hasPasswordCopied ? "已复制" : "复制")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(VeyoTheme.accent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(10)
+                .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else {
+                Text("正在等待机身返回 Wi-Fi 名称与密码；若未自动出现，请点下方按钮刷新或先在相机屏幕按 OK。")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.72))
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    if ble.hasWiFiCredentials {
+                        controller.wakeUpCameraWiFiAndCopyPassword()
+                    } else {
+                        ble.requestWiFiCredentialsRefresh()
+                    }
+                } label: {
+                    Label(
+                        ble.hasWiFiCredentials ? (ble.isStartingWiFiAP ? "正在唤醒…" : "唤醒热点并复制密码") : "读取 Wi-Fi 密码",
+                        systemImage: ble.hasWiFiCredentials ? "bolt.horizontal.circle.fill" : "arrow.clockwise"
+                    )
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(VeyoTheme.onAccent)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(VeyoTheme.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                    Button {
+                        UIApplication.shared.open(settingsURL)
+                    } label: {
+                        Label("去连 Wi-Fi", systemImage: "gearshape.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Button {
+                controller.connectPTPIPAfterWiFiJoin()
+            } label: {
+                Label("已连上相机热点 → 建立 PTP/IP 取景", systemImage: "antenna.radiowaves.left.and.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(VeyoTheme.accent.opacity(0.5), lineWidth: 0.8))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(14)
+        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(VeyoTheme.accent.opacity(0.45), lineWidth: 1))
     }
 
     private func bleSecondaryButton(icon: String, label: String, action: @escaping () -> Void) -> some View {
@@ -937,15 +1060,25 @@ private struct CanonConnectionSheet: View {
                                             .foregroundStyle(VeyoTheme.accent)
                                             .frame(width: 24)
                                         VStack(alignment: .leading, spacing: 2) {
-                                            Text(device.name)
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(VeyoTheme.textPrimary)
-                                            Text(device.advertisesCanonService ? "已识别佳能遥控服务 · 信号 \(device.rssi) dBm" : "附近蓝牙设备 · 信号 \(device.rssi) dBm")
+                                            HStack(spacing: 6) {
+                                                Text(device.name)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(VeyoTheme.textPrimary)
+                                                if device.protocolKind != .unknown {
+                                                    Text(device.protocolKind.badgeText)
+                                                        .font(.system(size: 9, weight: .bold))
+                                                        .foregroundStyle(VeyoTheme.accent)
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 2)
+                                                        .background(VeyoTheme.accent.opacity(0.15), in: Capsule())
+                                                }
+                                            }
+                                            Text(device.advertisesCanonService ? "已识别佳能服务 · 信号 \(device.rssi) dBm" : "附近蓝牙设备 · 信号 \(device.rssi) dBm")
                                                 .font(.caption2)
                                                 .foregroundStyle(VeyoTheme.textSecondary)
                                         }
                                         Spacer()
-                                        Text("配对")
+                                        Text("连接")
                                             .font(.caption.weight(.semibold))
                                             .foregroundStyle(VeyoTheme.onAccent)
                                             .padding(.horizontal, 10)
@@ -956,14 +1089,56 @@ private struct CanonConnectionSheet: View {
                             }
                         }
                     } header: {
-                        Text("附近佳能蓝牙相机（点击秒连）")
+                        Text("附近佳能蓝牙相机（支持 Camera Connect / BR-E1）")
                     }
 
-                    Section("佳能蓝牙配对步骤（约 5 秒完成）") {
+                    if controller.bluetoothClient.hasWiFiCredentials || controller.bluetoothClient.wifiAPStarted {
+                        Section("已读取的相机 Wi-Fi 热点（免费个人账号交接）") {
+                            if !controller.bluetoothClient.wifiSSID.isEmpty {
+                                HStack {
+                                    Text("SSID")
+                                        .foregroundStyle(VeyoTheme.textSecondary)
+                                    Spacer()
+                                    Text(controller.bluetoothClient.wifiSSID)
+                                        .font(.footnote.weight(.semibold).monospaced())
+                                        .textSelection(.enabled)
+                                }
+                            }
+                            if !controller.bluetoothClient.wifiPassword.isEmpty {
+                                HStack {
+                                    Text("密码")
+                                        .foregroundStyle(VeyoTheme.textSecondary)
+                                    Spacer()
+                                    Text(controller.bluetoothClient.wifiPassword)
+                                        .font(.footnote.weight(.bold).monospaced())
+                                        .foregroundStyle(VeyoTheme.accent)
+                                        .textSelection(.enabled)
+                                    Button("复制") {
+                                        controller.copyCameraWiFiPassword()
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                }
+                            }
+                            Button("唤醒相机 Wi-Fi 并复制密码") {
+                                controller.wakeUpCameraWiFiAndCopyPassword()
+                            }
+                            .foregroundStyle(VeyoTheme.accent)
+                            Button("已连上热点 → 建立 PTP/IP 取景") {
+                                controller.connectPTPIPAfterWiFiJoin()
+                                dismiss()
+                            }
+                        }
+                    }
+
+                    Section("配对步骤（推荐 Camera Connect 模式）") {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("1. 打开相机菜单「通信设置（蓝色图标）→ Wi-Fi/蓝牙连接 → 连接无线遥控器（BR-E1）→ 添加要连接的设备」。")
-                            Text("2. 相机屏幕显示「正在配对…」时，在上方列表点击你的相机名称，并在 iPhone 弹出的系统配对框中点「配对」。")
-                            Text("3. 配对成功后：拍照请把机身驱动模式设为「自拍/遥控」，录视频请在机身菜单把「遥控」设为「启用」。")
+                            Text("方式 A（推荐 · 可唤醒热点 + 实时取景）：")
+                                .fontWeight(.semibold)
+                            Text("1. 打开相机「连接至智能手机」→ 按 SET 下页进入「连接到 Camera Connect（显示 EOSR6V_WEI）」。")
+                            Text("2. 在上方列表点相机名；首次握手若机身弹出确认框，按 OK 即可自动记住设备。")
+                            Text("3. 连接后自动读取 Wi-Fi 名称和 8 位密码，点「唤醒热点并复制密码」→ 去系统 Wi-Fi 粘贴连上 → 点「建立 PTP/IP 取景」。")
+                            Text("方式 B（纯蓝牙快门/录像）：相机进入「连接无线遥控器（BR-E1）」，配对后即可免 Wi-Fi 遥控。")
+                                .padding(.top, 4)
                         }
                         .font(.caption)
                         .foregroundStyle(VeyoTheme.textSecondary)

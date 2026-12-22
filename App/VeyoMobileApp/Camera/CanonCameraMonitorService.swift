@@ -1221,6 +1221,7 @@ public actor CanonPTPIPClient {
         public let jpegData: Data
         public let afFrames: [CameraAFFrame]
         public let diagnosticSummary: String?
+        public let afActivitySnapshot: String?
     }
 
     public func fetchLiveViewFrame(onDiagnostic: (@Sendable (String) -> Void)? = nil) async throws -> Data {
@@ -1239,7 +1240,8 @@ public actor CanonPTPIPClient {
                 return PTPIPLiveViewPacket(
                     jpegData: jpeg,
                     afFrames: parsed.afFrames,
-                    diagnosticSummary: parsed.diagnosticSummary
+                    diagnosticSummary: parsed.diagnosticSummary,
+                    afActivitySnapshot: parsed.afActivitySnapshot
                 )
             }
             onDiagnostic?(String(format: "PTP/IP 0x9153 resp=0x%04X data=%dB", result.responseCode, result.data.count))
@@ -1247,7 +1249,7 @@ public actor CanonPTPIPClient {
         }
     }
 
-    private func parseLiveViewPayload(_ data: Data) -> (jpegData: Data?, afFrames: [CameraAFFrame], diagnosticSummary: String?) {
+    private func parseLiveViewPayload(_ data: Data) -> (jpegData: Data?, afFrames: [CameraAFFrame], diagnosticSummary: String?, afActivitySnapshot: String?) {
         var jpegSegment: Data?
         var sensorWidth: UInt32 = 0
         var sensorHeight: UInt32 = 0
@@ -1255,7 +1257,8 @@ public actor CanonPTPIPClient {
         var visibleHeight: UInt32 = 0
         var fallbackCoordW: UInt32 = 0
         var fallbackCoordH: UInt32 = 0
-        var afSegments: [(id: UInt32, data: Data)] = []
+        var legacyAFSegments: [(id: UInt32, data: Data)] = []
+        var digicXAFSegments: [(id: UInt32, data: Data)] = []
         var seenSegmentIDs: [String] = []
 
         var offset = 0
@@ -1301,9 +1304,15 @@ public actor CanonPTPIPClient {
                         fallbackCoordH = h
                     }
                 }
-            case 0x08, 0x09, 0x13, 0x16:
+            case 0x08, 0x09:
+                // Legacy EOS Touch/Face AF frame segment (absent on DIGIC X EOS R6 V)
                 if segLen >= 28 {
-                    afSegments.append((segID, data.subdata(in: offset..<(offset + segLen))))
+                    legacyAFSegments.append((segID, data.subdata(in: offset..<(offset + segLen))))
+                }
+            case 0x15, 0x18, 0x1C, 0x1D, 0x1F:
+                // DIGIC X Dual Pixel CMOS AF II candidate segments (all 0 or 0xFFFF/0xFFFFFFFF when idle)
+                if segLen >= 12 {
+                    digicXAFSegments.append((segID, data.subdata(in: offset..<(offset + segLen))))
                 }
             default:
                 break
@@ -1315,18 +1324,18 @@ public actor CanonPTPIPClient {
         let resolvedJPEG = jpegSegment ?? extractJPEG(from: data)
         let rawRefW = sensorWidth > 0 ? sensorWidth : (visibleWidth > 0 ? visibleWidth : fallbackCoordW)
         let rawRefH = sensorHeight > 0 ? sensorHeight : (visibleHeight > 0 ? visibleHeight : fallbackCoordH)
-        // Canon EOS R6 / R6 II / R6 V default sensor coordinate grid fallback (6000x4000) when 0x0E/0x05 omitted
         let refW = Double(rawRefW > 0 ? rawRefW : 6000)
         let refH = Double(rawRefH > 0 ? rawRefH : 4000)
 
         var frames: [CameraAFFrame] = []
         var afDiagParts: [String] = []
-        for entry in afSegments {
+
+        // 1. Legacy 0x08 / 0x09 parser
+        for entry in legacyAFSegments {
             let seg = entry.data
             let statusRaw = seg.readUInt32LE(at: 12)
             let mappedStatus = mapCanonAFStatus(statusRaw)
 
-            // Try standard 0x08 layout (rects start at offset 20, count at 16) first, then 16-byte header variant
             let candidateStarts: [(start: Int, count: Int)] = {
                 let c16 = Int(seg.readUInt32LE(at: 16))
                 let max20 = max(0, (seg.count - 20) / 16)
@@ -1372,10 +1381,131 @@ public actor CanonPTPIPClient {
             }
         }
 
+        // 2. DIGIC X AF candidate scanner & focus-moment snapshot latch (0x15 / 0x18 / 0x1C / 0x1D / 0x1F)
+        func isIdleWord(_ w: UInt32) -> Bool {
+            w == 0 || w == 0xFFFF || w == 0xFFFFFFFF
+        }
+
+        var activeDigicX: [(id: UInt32, data: Data, words: [UInt32])] = []
+        var isDigicXLocked = false
+        for entry in digicXAFSegments {
+            let payloadWords = max(0, (entry.data.count - 8) / 4)
+            guard payloadWords > 0 else { continue }
+            var words: [UInt32] = []
+            words.reserveCapacity(payloadWords)
+            var hasNonIdle = false
+            for idx in 0..<payloadWords {
+                let w = entry.data.readUInt32LE(at: 8 + idx * 4)
+                words.append(w)
+                if !isIdleWord(w) {
+                    hasNonIdle = true
+                }
+            }
+            if hasNonIdle {
+                activeDigicX.append((entry.id, entry.data, words))
+                if entry.id == 0x1D {
+                    isDigicXLocked = true
+                }
+            }
+        }
+
+        var afSnapshot: String? = nil
+        if !activeDigicX.isEmpty {
+            let dumpParts = activeDigicX.map { item -> String in
+                // Trim trailing idle padding while keeping up to 16 UInt32 words for compact inspection
+                var lastActiveIdx = item.words.count - 1
+                while lastActiveIdx > 0 && isIdleWord(item.words[lastActiveIdx]) {
+                    lastActiveIdx -= 1
+                }
+                let count = min(16, lastActiveIdx + 1)
+                let hexWords = item.words.prefix(count).map { String(format: "%X", $0) }.joined(separator: "/")
+                return String(format: "0x%X(%dB:%@)", item.id, item.data.count, hexWords)
+            }
+            afSnapshot = "AF快照[ref=\(rawRefW)x\(rawRefH),vis=\(visibleWidth)x\(visibleHeight)]: \(dumpParts.joined(separator: ", "))"
+
+            if frames.isEmpty {
+                let digicStatus: CameraAFStatus = isDigicXLocked ? .locked : .tracking
+                let gridCandidates: [(w: Double, h: Double)] = {
+                    var grids: [(Double, Double)] = [(refW, refH)]
+                    if visibleWidth > 0 && visibleHeight > 0 && (visibleWidth != rawRefW || visibleHeight != rawRefH) {
+                        grids.append((Double(visibleWidth), Double(visibleHeight)))
+                    }
+                    return grids
+                }()
+
+                let scanOrder: [UInt32] = [0x1C, 0x1F, 0x18, 0x15]
+                for targetID in scanOrder {
+                    guard let item = activeDigicX.first(where: { $0.id == targetID }) else { continue }
+                    let seg = item.data
+                    var matchedInSeg = 0
+
+                    // Pass A: UInt32 (x, y, w, h) quads
+                    var pos = 8
+                    while pos + 16 <= seg.count && frames.count < 8 {
+                        let rx = Double(seg.readUInt32LE(at: pos))
+                        let ry = Double(seg.readUInt32LE(at: pos + 4))
+                        let rw = Double(seg.readUInt32LE(at: pos + 8))
+                        let rh = Double(seg.readUInt32LE(at: pos + 12))
+                        if let norm = validateDigicXBox(rx: rx, ry: ry, rw: rw, rh: rh, grids: gridCandidates) {
+                            if !frames.contains(where: { abs($0.normalizedRect.minX - norm.minX) < 0.01 && abs($0.normalizedRect.minY - norm.minY) < 0.01 }) {
+                                frames.append(CameraAFFrame(normalizedRect: norm, status: digicStatus, rawStatusCode: targetID, isPrimary: frames.isEmpty))
+                                matchedInSeg += 1
+                            }
+                            pos += 16
+                        } else {
+                            pos += 4
+                        }
+                    }
+
+                    // Pass B: UInt16 (x, y, w, h) quads fallback
+                    if matchedInSeg == 0 {
+                        var pos16 = 8
+                        while pos16 + 8 <= seg.count && frames.count < 8 {
+                            let rx = Double(seg.readUInt16LE(at: pos16))
+                            let ry = Double(seg.readUInt16LE(at: pos16 + 2))
+                            let rw = Double(seg.readUInt16LE(at: pos16 + 4))
+                            let rh = Double(seg.readUInt16LE(at: pos16 + 6))
+                            if let norm = validateDigicXBox(rx: rx, ry: ry, rw: rw, rh: rh, grids: gridCandidates) {
+                                if !frames.contains(where: { abs($0.normalizedRect.minX - norm.minX) < 0.01 && abs($0.normalizedRect.minY - norm.minY) < 0.01 }) {
+                                    frames.append(CameraAFFrame(normalizedRect: norm, status: digicStatus, rawStatusCode: targetID, isPrimary: frames.isEmpty))
+                                    matchedInSeg += 1
+                                }
+                                pos16 += 8
+                            } else {
+                                pos16 += 2
+                            }
+                        }
+                    }
+
+                    if matchedInSeg > 0 {
+                        afDiagParts.append(String(format: "AFX(0x%X)[n=%d]", targetID, matchedInSeg))
+                        break
+                    }
+                }
+            }
+        }
+
         let summary: String? = seenSegmentIDs.isEmpty
             ? nil
             : "LV段: \(seenSegmentIDs.joined(separator: ","))" + (afDiagParts.isEmpty ? "" : " · \(afDiagParts.joined(separator: ","))")
-        return (resolvedJPEG, frames, summary)
+        return (resolvedJPEG, frames, summary, afSnapshot)
+    }
+
+    private func validateDigicXBox(rx: Double, ry: Double, rw: Double, rh: Double, grids: [(w: Double, h: Double)]) -> CGRect? {
+        guard rw >= 40, rh >= 40, rw <= rh * 5.0, rh <= rw * 5.0 else { return nil }
+        for grid in grids {
+            guard rw < grid.w * 0.85, rh < grid.h * 0.85,
+                  rx + rw <= grid.w * 1.02, ry + rh <= grid.h * 1.02 else {
+                continue
+            }
+            return CGRect(
+                x: min(max(rx / grid.w, 0), 1),
+                y: min(max(ry / grid.h, 0), 1),
+                width: min(max(rw / grid.w, 0.02), 1),
+                height: min(max(rh / grid.h, 0.02), 1)
+            )
+        }
+        return nil
     }
 
     private func mapCanonAFStatus(_ raw: UInt32) -> CameraAFStatus {
@@ -1598,6 +1728,11 @@ private extension Data {
     mutating func appendLE(_ value: UInt16) {
         var le = value.littleEndian
         Swift.withUnsafeBytes(of: &le) { append(contentsOf: $0) }
+    }
+
+    func readUInt16LE(at offset: Int) -> UInt16 {
+        guard offset + 2 <= count else { return 0 }
+        return UInt16(self[offset]) | (UInt16(self[offset + 1]) << 8)
     }
 
     func readUInt32LE(at offset: Int) -> UInt32 {

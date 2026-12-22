@@ -1452,6 +1452,27 @@ private struct CanonConnectionSheet: View {
                         }
                     }
 
+                    Section("合焦瞬间快照（对焦框适配）") {
+                        if !controller.latestAFSnapshot.isEmpty {
+                            Text(controller.latestAFSnapshot)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(VeyoTheme.accent)
+                                .textSelection(.enabled)
+                            Button {
+                                UIPasteboard.general.string = controller.latestAFSnapshot
+                                controller.showToast("已复制合焦快照")
+                            } label: {
+                                Label("复制合焦快照", systemImage: "doc.on.doc")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(VeyoTheme.accent)
+                            }
+                        } else {
+                            Text("半按快门合焦或人脸追焦后会自动锁存（松手后也不会被清空），方便精准校准对焦框。")
+                                .font(.caption2)
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                        }
+                    }
+
                     if !controller.latestLVDiagnostic.isEmpty {
                         Section("实时取景分段诊断（对焦框适配）") {
                             Text(controller.latestLVDiagnostic)

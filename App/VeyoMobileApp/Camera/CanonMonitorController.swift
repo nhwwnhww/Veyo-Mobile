@@ -313,6 +313,7 @@ public final class CanonMonitorController {
     public var liveViewQuality: CameraLiveViewQuality
     public var lastFrameKB: Int = 0
     public var latestLVDiagnostic: String = ""
+    public var latestAFSnapshot: String = ""
     public var connectionState: CameraConnectionState = .disconnected
     public var telemetry: CameraExposureTelemetry = .init()
     public var overlayConfig: MonitorOverlayConfig = .init()
@@ -665,6 +666,7 @@ public final class CanonMonitorController {
             isCameraFramePortrait = false
             lastFrameKB = 0
             latestLVDiagnostic = ""
+            latestAFSnapshot = ""
             afFrames = []
             primaryAFStatus = .inactive
             rgbHistogram = .empty
@@ -816,6 +818,11 @@ public final class CanonMonitorController {
                     focusLockHaptic.impactOccurred()
                 }
                 self.primaryAFStatus = nextAFStatus
+                if let afSnap = packet.afActivitySnapshot, afSnap != self.latestAFSnapshot {
+                    self.latestAFSnapshot = afSnap
+                    print("[VeyoAF] \(afSnap)")
+                    self.bluetoothClient.appendLog(afSnap)
+                }
                 if let summary = packet.diagnosticSummary {
                     if !loggedInitialLVSegments || nextAFStatus != lastLoggedAFStatus || totalPackets % 45 == 0 {
                         self.latestLVDiagnostic = summary

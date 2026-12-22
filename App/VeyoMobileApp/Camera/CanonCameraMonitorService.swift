@@ -954,11 +954,15 @@ public actor CanonPTPIPClient {
         addCandidate("192.168.1.1")
         onLog?("PTP/IP POSIX(en0) 探测: \(candidateHosts.joined(separator: ", ")):\(port)")
 
-        // 1. Open Command Socket via direct en0-bound POSIX TCP socket with retry
+        // 1. Open Command Socket via direct en0-bound POSIX TCP socket with retry (handles slow DHCP)
         var resolvedHost = host
         var cmdSock: POSIXTCPSocket?
         var lastConnectError: Error = CanonMonitorServiceError.ptpipFailed("连接超时")
-        outer: for attempt in 1...3 {
+        outer: for attempt in 1...5 {
+            if attempt > 1, let refreshedIP = NetworkInterfaceHelper.localWiFiIPv4Address(), refreshedIP != localIP {
+                localIP = refreshedIP
+                onLog?("PTP/IP 网卡已更新: \(NetworkInterfaceHelper.allActiveIPv4Summary())")
+            }
             for candidate in candidateHosts {
                 try Task.checkCancellation()
                 do {
@@ -973,28 +977,77 @@ public actor CanonPTPIPClient {
                     onLog?("PTP/IP 尝试 \(candidate): \(error.localizedDescription)")
                 }
             }
-            if attempt < 3 {
-                onLog?("PTP/IP 第 \(attempt) 轮未通，1 秒后重试…")
-                try? await Task.sleep(for: .milliseconds(1000))
+            if attempt < 5 {
+                onLog?("PTP/IP 第 \(attempt) 轮未通，1.2 秒后重试…")
+                try? await Task.sleep(for: .milliseconds(1200))
             }
         }
-        guard let cmdSock else {
+        guard var activeCmdSock = cmdSock else {
             throw lastConnectError
         }
-        self.commandSocket = cmdSock
+        self.commandSocket = activeCmdSock
         onLog?("PTP/IP TCP 已连通 \(resolvedHost):\(port)")
 
-        let initPacket = buildInitCommandRequest(friendlyName: "VeyoMobile")
-        try await send(data: initPacket, on: cmdSock)
+        // 1b. Init Command Handshake with automatic retry on Busy (0x0002) and mixed-endian GUID fallback on Rejected (0x0001)
+        let primaryGUID = persistentClientGUID()
+        let mixedEndianGUID = swapGUIDToMixedEndian(primaryGUID)
+        let guidHex = primaryGUID.prefix(6).map { String(format: "%02x", $0) }.joined()
+        onLog?("PTP/IP 发送 InitCmdReq (GUID=\(guidHex)…)")
 
-        let ackPayload = try await readPTPIPPacket(from: cmdSock)
-        guard ackPayload.count >= 12 else {
-            throw CanonMonitorServiceError.ptpipFailed("握手响应过短")
+        let handshakeAttempts: [(label: String, guid: Data)] = [
+            ("原始GUID", primaryGUID),
+            ("混合端序GUID", mixedEndianGUID),
+            ("原始GUID重试", primaryGUID)
+        ]
+
+        var acceptedAck: Data?
+        var lastRejectReason: UInt32 = 0
+        for (idx, attemptSpec) in handshakeAttempts.enumerated() {
+            if idx > 0 {
+                activeCmdSock.close()
+                try? await Task.sleep(for: .milliseconds(lastRejectReason == 0x0002 ? 1200 : 250))
+                let reconnectHost = resolvedHost
+                activeCmdSock = try await runSocketIO {
+                    try POSIXTCPSocket.connect(host: reconnectHost, port: port, bindToWiFiInterface: true, timeoutSeconds: 3.0)
+                }
+                self.commandSocket = activeCmdSock
+                onLog?("PTP/IP 握手重试 (\(attemptSpec.label))…")
+            }
+
+            let initPacket = buildInitCommandRequest(friendlyName: "VeyoMobile", guid: attemptSpec.guid)
+            try await send(data: initPacket, on: activeCmdSock)
+
+            let ackPayload = try await readPTPIPPacket(from: activeCmdSock)
+            guard ackPayload.count >= 12 else {
+                throw CanonMonitorServiceError.ptpipFailed("握手响应过短")
+            }
+            let packetType = ackPayload.readUInt32LE(at: 4)
+            if packetType == 0x0000_0002 {
+                onLog?(String(format: "PTP/IP InitCmdAck 成功 (%@, %dB)", attemptSpec.label, ackPayload.count))
+                acceptedAck = ackPayload
+                break
+            } else if packetType == 0x0000_0005 {
+                let reason = ackPayload.readUInt32LE(at: 8)
+                lastRejectReason = reason
+                onLog?(String(format: "PTP/IP InitFail(%@) reason=0x%08X", attemptSpec.label, reason))
+                continue
+            } else {
+                onLog?(String(format: "PTP/IP 未知握手响应 type=0x%04X (%dB)", packetType, ackPayload.count))
+                throw CanonMonitorServiceError.ptpipFailed("相机返回异常握手包（type=0x\(String(format: "%X", packetType))）")
+            }
         }
-        let packetType = ackPayload.readUInt32LE(at: 4)
-        onLog?(String(format: "PTP/IP InitCmdAck type=0x%04X (%dB)", packetType, ackPayload.count))
-        guard packetType == 0x0000_0002 else {
-            throw CanonMonitorServiceError.ptpipFailed("相机拒绝了 PTP/IP 配对请求（type=0x\(String(format: "%X", packetType))）")
+
+        guard let ackPayload = acceptedAck else {
+            let reasonHint: String
+            switch lastRejectReason {
+            case 0x0000_0001:
+                reasonHint = "配对 ID 不匹配 (reason=0x1)：请在相机「连接至智能手机 → 添加要连接的设备」重新蓝牙配对一次，让机身同步当前设备的配对 ID"
+            case 0x0000_0002:
+                reasonHint = "相机正忙 (reason=0x2)：请等待 2 秒后再点「建立 PTP/IP 取景」"
+            default:
+                reasonHint = String(format: "type=0x5, reason=0x%X", lastRejectReason)
+            }
+            throw CanonMonitorServiceError.ptpipFailed("相机拒绝了 PTP/IP 配对请求（\(reasonHint)）")
         }
 
         let connectionNumber = ackPayload.readUInt32LE(at: 8)
@@ -1023,18 +1076,18 @@ public actor CanonPTPIPClient {
         onLog?("PTP/IP Event 通道握手成功")
 
         // 3. OpenSession (0x1002), SetRemoteMode (0x9114), SetEventMode (0x9115), Enable EVF LiveView
-        let openResult = try await sendOperation(opCode: 0x1002, params: [1], on: cmdSock)
+        let openResult = try await sendOperation(opCode: 0x1002, params: [1], on: activeCmdSock)
         onLog?(String(format: "PTP/IP OpenSession=0x%04X", openResult.responseCode))
         if openResult.responseCode != 0x2001 && openResult.responseCode != 0x201E {
             throw CanonMonitorServiceError.ptpipFailed(String(format: "OpenSession 失败 (0x%04X)", openResult.responseCode))
         }
         sessionOpen = true
 
-        _ = try? await sendOperation(opCode: 0x9114, params: [1], on: cmdSock)
-        _ = try? await sendOperation(opCode: 0x9115, params: [1], on: cmdSock)
+        _ = try? await sendOperation(opCode: 0x9114, params: [1], on: activeCmdSock)
+        _ = try? await sendOperation(opCode: 0x9115, params: [1], on: activeCmdSock)
         // Enable LiveView (Evf_Mode 0xD1B1 = 1, Evf_OutputDevice 0xD1B0 = 3 TFT+PC)
-        _ = try? await sendSetDevicePropValueEx(propCode: 0xD1B1, value: 1, on: cmdSock)
-        _ = try? await sendSetDevicePropValueEx(propCode: 0xD1B0, value: 3, on: cmdSock)
+        _ = try? await sendSetDevicePropValueEx(propCode: 0xD1B1, value: 1, on: activeCmdSock)
+        _ = try? await sendSetDevicePropValueEx(propCode: 0xD1B0, value: 3, on: activeCmdSock)
         onLog?("PTP/IP 已开启 EVF 实时取景输出")
 
         return CameraDeviceInfo(
@@ -1193,19 +1246,30 @@ public actor CanonPTPIPClient {
         return data
     }
 
-    private func buildInitCommandRequest(friendlyName: String) -> Data {
+    private func swapGUIDToMixedEndian(_ guid: Data) -> Data {
+        guard guid.count == 16 else { return guid }
+        let b = [UInt8](guid)
+        let swapped: [UInt8] = [
+            b[3], b[2], b[1], b[0],
+            b[5], b[4],
+            b[7], b[6],
+            b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+        ]
+        return Data(swapped)
+    }
+
+    private func buildInitCommandRequest(friendlyName: String, guid: Data) -> Data {
         var nameData = Data()
         for scalar in friendlyName.utf16 {
             nameData.appendLE(scalar)
         }
         nameData.appendLE(UInt16(0))
 
-        let guidData = persistentClientGUID()
         let totalLength = UInt32(8 + 16 + nameData.count + 4)
         var data = Data(capacity: Int(totalLength))
         data.appendLE(totalLength)
         data.appendLE(UInt32(0x0000_0001))
-        data.append(guidData)
+        data.append(guid)
         data.append(nameData)
         data.appendLE(UInt32(0x0001_0000))
         return data

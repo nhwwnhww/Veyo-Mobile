@@ -149,6 +149,37 @@ private enum NetworkInterfaceHelper {
         }
         return names
     }
+
+    /// Returns the iPhone's current Wi-Fi (`en0`) IPv4 address, if assigned via DHCP.
+    static func localWiFiIPv4Address() -> String? {
+        var ifaddrPointer: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPointer) == 0, let firstAddr = ifaddrPointer else { return nil }
+        defer { freeifaddrs(ifaddrPointer) }
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = ptr {
+            let flags = Int32(current.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isRunning = (flags & IFF_RUNNING) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            if isUp && isRunning && !isLoopback,
+               let addr = current.pointee.ifa_addr,
+               addr.pointee.sa_family == UInt8(AF_INET) {
+                let name = String(cString: current.pointee.ifa_name)
+                if name == "en0" {
+                    var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostBuffer, socklen_t(hostBuffer.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let ip = String(cString: hostBuffer)
+                        if !ip.isEmpty && !ip.hasPrefix("169.254.") {
+                            return ip
+                        }
+                    }
+                }
+            }
+            ptr = current.pointee.ifa_next
+        }
+        return nil
+    }
 }
 
 // MARK: - Canon CCAPI (HTTP/HTTPS REST over Wi-Fi or USB-LAN)
@@ -653,21 +684,56 @@ public actor CanonPTPIPClient {
     private var transactionID: UInt32 = 1
     private var sessionOpen = false
 
-    private static let persistentGUIDKey = "veyo.canonPTPIP.clientGUID16"
+    // Must match the 16-byte persistent device ID sent during Canon BLE Camera Connect pairing (0x03)
+    private static let persistentGUIDKey = "veyo.canonBLE.persistentDeviceID16"
 
     public init() {}
 
-    public func connect(host: String, port: Int = 15740) async throws -> CameraDeviceInfo {
+    private static func makeWiFiTCPParameters() -> NWParameters {
+        let params = NWParameters.tcp
+        params.requiredInterfaceType = .wifi
+        params.prohibitedInterfaceTypes = [.cellular]
+        return params
+    }
+
+    public func connect(
+        host: String,
+        port: Int = 15740,
+        onLog: (@Sendable (String) -> Void)? = nil
+    ) async throws -> CameraDeviceInfo {
         disconnect()
 
         guard let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)) else {
             throw CanonMonitorServiceError.invalidEndpoint
         }
 
-        // 1. Open Command Socket
-        let cmdConn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+        // Inspect iPhone's current Wi-Fi (en0) IPv4 to build accurate camera candidate IPs
+        let localIP = NetworkInterfaceHelper.localWiFiIPv4Address()
+        onLog?("PTP/IP 启动 · 本机 Wi-Fi IP: \(localIP ?? "未获取到(DHCP中)")")
+
+        var candidateHosts: [String] = []
+        func addCandidate(_ ip: String) {
+            let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed != localIP, !candidateHosts.contains(trimmed) else { return }
+            candidateHosts.append(trimmed)
+        }
+        addCandidate(host)
+        if let localIP {
+            let parts = localIP.split(separator: ".")
+            if parts.count == 4 {
+                let prefix = "\(parts[0]).\(parts[1]).\(parts[2])"
+                addCandidate("\(prefix).2")
+                addCandidate("\(prefix).1")
+            }
+        }
+        addCandidate("192.168.1.2")
+        addCandidate("192.168.1.1")
+        onLog?("PTP/IP 探测候选地址: \(candidateHosts.joined(separator: ", ")):\(port)")
+
+        // 1. Open Command Socket over Wi-Fi (bypassing iOS Cellular fallback on Internet-less camera AP)
+        let (resolvedHost, cmdConn) = try await connectFirstReadyHost(hosts: candidateHosts, port: nwPort, onLog: onLog)
         self.commandConnection = cmdConn
-        try await waitUntilReady(connection: cmdConn)
+        onLog?("PTP/IP TCP 已连通 \(resolvedHost):\(port)")
 
         let initPacket = buildInitCommandRequest(friendlyName: "VeyoMobile")
         try await send(data: initPacket, on: cmdConn)
@@ -677,8 +743,9 @@ public actor CanonPTPIPClient {
             throw CanonMonitorServiceError.ptpipFailed("握手响应过短")
         }
         let packetType = ackPayload.readUInt32LE(at: 4)
+        onLog?(String(format: "PTP/IP InitCmdAck type=0x%04X (%dB)", packetType, ackPayload.count))
         guard packetType == 0x0000_0002 else {
-            throw CanonMonitorServiceError.ptpipFailed("相机拒绝了 PTP/IP 配对请求（请确认相机处于「连接到 Camera Connect」或 Wi-Fi 遥控界面）")
+            throw CanonMonitorServiceError.ptpipFailed("相机拒绝了 PTP/IP 配对请求（type=0x\(String(format: "%X", packetType))）")
         }
 
         let connectionNumber = ackPayload.readUInt32LE(at: 8)
@@ -691,9 +758,9 @@ public actor CanonPTPIPClient {
         }()
 
         // 2. Open Event Socket (required by Canon EOS cameras in Camera Connect / Wi-Fi mode)
-        let evtConn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+        let evtConn = NWConnection(host: NWEndpoint.Host(resolvedHost), port: nwPort, using: Self.makeWiFiTCPParameters())
         self.eventConnection = evtConn
-        try await waitUntilReady(connection: evtConn)
+        try await waitUntilReady(connection: evtConn, hostLabel: "\(resolvedHost)(Event)", timeoutSeconds: 5.0, onLog: onLog)
 
         let initEventPacket = buildInitEventRequest(connectionNumber: connectionNumber)
         try await send(data: initEventPacket, on: evtConn)
@@ -702,9 +769,11 @@ public actor CanonPTPIPClient {
         guard eventAck.count >= 8, eventAck.readUInt32LE(at: 4) == 0x0000_0004 else {
             throw CanonMonitorServiceError.ptpipFailed("相机拒绝了 PTP/IP 事件通道握手")
         }
+        onLog?("PTP/IP Event 通道握手成功")
 
-        // 3. OpenSession (0x1002), SetRemoteMode (0x9114), SetEventMode (0x9115)
+        // 3. OpenSession (0x1002), SetRemoteMode (0x9114), SetEventMode (0x9115), Enable EVF LiveView
         let openResult = try await sendOperation(opCode: 0x1002, params: [1], on: cmdConn)
+        onLog?(String(format: "PTP/IP OpenSession=0x%04X", openResult.responseCode))
         if openResult.responseCode != 0x2001 && openResult.responseCode != 0x201E {
             throw CanonMonitorServiceError.ptpipFailed(String(format: "OpenSession 失败 (0x%04X)", openResult.responseCode))
         }
@@ -712,12 +781,16 @@ public actor CanonPTPIPClient {
 
         _ = try? await sendOperation(opCode: 0x9114, params: [1], on: cmdConn)
         _ = try? await sendOperation(opCode: 0x9115, params: [1], on: cmdConn)
+        // Enable LiveView (Evf_Mode 0xD1B1 = 1, Evf_OutputDevice 0xD1B0 = 3 TFT+PC)
+        _ = try? await sendSetDevicePropValueEx(propCode: 0xD1B1, value: 1, on: cmdConn)
+        _ = try? await sendSetDevicePropValueEx(propCode: 0xD1B0, value: 3, on: cmdConn)
+        onLog?("PTP/IP 已开启 EVF 实时取景输出")
 
         return CameraDeviceInfo(
             productName: cameraName,
             firmwareVersion: "PTP/IP · 双通道",
             serialNumber: "",
-            ipAddress: host,
+            ipAddress: resolvedHost,
             transportMode: .ptpip,
             batteryLevel: "Wi-Fi",
             supportedAPIVersions: ["PTP/IP 1.0"]
@@ -752,13 +825,79 @@ public actor CanonPTPIPClient {
         sessionOpen = false
     }
 
-    private func waitUntilReady(connection: NWConnection) async throws {
+    private func connectFirstReadyHost(
+        hosts: [String],
+        port: NWEndpoint.Port,
+        onLog: (@Sendable (String) -> Void)?
+    ) async throws -> (String, NWConnection) {
+        guard !hosts.isEmpty else {
+            throw CanonMonitorServiceError.invalidEndpoint
+        }
+        if hosts.count == 1 {
+            let host = hosts[0]
+            let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: Self.makeWiFiTCPParameters())
+            try await waitUntilReady(connection: conn, hostLabel: host, timeoutSeconds: 6.5, onLog: onLog)
+            return (host, conn)
+        }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            let resumed = LockedFlag()
+            let queue = DispatchQueue(label: "com.veyo.ptpip.probe")
+            let connections: [(String, NWConnection)] = hosts.map { host in
+                (host, NWConnection(host: NWEndpoint.Host(host), port: port, using: Self.makeWiFiTCPParameters()))
+            }
+            let failedCount = LockedCounter()
+            let total = connections.count
+
+            for (host, conn) in connections {
+                conn.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        if resumed.trySet() {
+                            for (otherHost, otherConn) in connections where otherHost != host {
+                                otherConn.cancel()
+                            }
+                            continuation.resume(returning: (host, conn))
+                        } else {
+                            conn.cancel()
+                        }
+                    case .waiting(let err):
+                        onLog?("PTP/IP \(host) 等待中: \(err.localizedDescription)")
+                    case .failed(let err):
+                        onLog?("PTP/IP \(host) 失败: \(err.localizedDescription)")
+                        if failedCount.incrementAndGet() >= total, resumed.trySet() {
+                            continuation.resume(throwing: CanonMonitorServiceError.ptpipFailed("无法连接相机端口 15740：\(err.localizedDescription)"))
+                        }
+                    default:
+                        break
+                    }
+                }
+                conn.start(queue: queue)
+            }
+
+            DispatchQueue.global().asyncAfter(deadline: .now() + 7.5) {
+                if resumed.trySet() {
+                    for (_, conn) in connections { conn.cancel() }
+                    continuation.resume(throwing: CanonMonitorServiceError.ptpipFailed("连接超时（请确认手机已连入相机 Wi-Fi 热点且允许「本地网络」权限）"))
+                }
+            }
+        }
+    }
+
+    private func waitUntilReady(
+        connection: NWConnection,
+        hostLabel: String,
+        timeoutSeconds: Double = 5.0,
+        onLog: (@Sendable (String) -> Void)? = nil
+    ) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let resumed = LockedFlag()
             connection.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
                     if resumed.trySet() { continuation.resume() }
+                case .waiting(let err):
+                    onLog?("PTP/IP \(hostLabel) 等待中: \(err.localizedDescription)")
                 case .failed(let err):
                     if resumed.trySet() {
                         continuation.resume(throwing: CanonMonitorServiceError.ptpipFailed(err.localizedDescription))
@@ -773,7 +912,7 @@ public actor CanonPTPIPClient {
             }
             connection.start(queue: DispatchQueue(label: "com.veyo.ptpip.net"))
 
-            DispatchQueue.global().asyncAfter(deadline: .now() + 5.0) {
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds) {
                 if resumed.trySet() {
                     connection.cancel()
                     continuation.resume(throwing: CanonMonitorServiceError.ptpipFailed("连接超时（请确认手机已连入相机 Wi-Fi 热点）"))
@@ -821,6 +960,49 @@ public actor CanonPTPIPClient {
         full.append(header)
         full.append(body)
         return full
+    }
+
+    private func sendSetDevicePropValueEx(propCode: UInt32, value: UInt32, on connection: NWConnection) async throws -> UInt16 {
+        let txID = transactionID
+        transactionID &+= 1
+
+        // 1. Operation Request (dataPhase = 2 = host-to-camera)
+        var opPacket = Data()
+        opPacket.appendLE(UInt32(18))
+        opPacket.appendLE(UInt32(0x0000_0006))
+        opPacket.appendLE(UInt32(0x0000_0002))
+        opPacket.appendLE(UInt16(0x9110))
+        opPacket.appendLE(txID)
+        try await send(data: opPacket, on: connection)
+
+        // 2. Start Data Packet (0x0009, 12-byte payload)
+        var startData = Data()
+        startData.appendLE(UInt32(20))
+        startData.appendLE(UInt32(0x0000_0009))
+        startData.appendLE(txID)
+        startData.appendLE(UInt32(12))
+        startData.appendLE(UInt32(0))
+        try await send(data: startData, on: connection)
+
+        // 3. End Data Packet (0x000C): [12][propCode][value]
+        var endData = Data()
+        endData.appendLE(UInt32(24))
+        endData.appendLE(UInt32(0x0000_000C))
+        endData.appendLE(txID)
+        endData.appendLE(UInt32(12))
+        endData.appendLE(propCode)
+        endData.appendLE(value)
+        try await send(data: endData, on: connection)
+
+        // 4. Operation Response (0x0007)
+        for _ in 0..<8 {
+            let resp = try await readPTPIPPacket(from: connection)
+            guard resp.count >= 8 else { continue }
+            if resp.readUInt32LE(at: 4) == 0x0000_0007 {
+                return resp.count >= 10 ? UInt16(resp.readUInt32LE(at: 8) & 0xFFFF) : 0x2001
+            }
+        }
+        return 0x2000
     }
 
     private func sendOperation(opCode: UInt16, params: [UInt32], on connection: NWConnection) async throws -> (responseCode: UInt16, data: Data) {
@@ -927,6 +1109,18 @@ private final class LockedFlag: @unchecked Sendable {
         if flag { return false }
         flag = true
         return true
+    }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func incrementAndGet() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        count += 1
+        return count
     }
 }
 

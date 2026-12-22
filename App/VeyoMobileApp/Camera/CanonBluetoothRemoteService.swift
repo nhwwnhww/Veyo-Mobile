@@ -187,13 +187,13 @@ public final class CanonBluetoothRemoteClient: NSObject {
         }
     }
 
-    private func appendLog(_ message: String) {
+    public func appendLog(_ message: String) {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
         let line = "[\(formatter.string(from: Date()))] \(message)"
         debugLogs.append(line)
-        if debugLogs.count > 24 {
-            debugLogs.removeFirst(debugLogs.count - 24)
+        if debugLogs.count > 30 {
+            debugLogs.removeFirst(debugLogs.count - 30)
         }
     }
 

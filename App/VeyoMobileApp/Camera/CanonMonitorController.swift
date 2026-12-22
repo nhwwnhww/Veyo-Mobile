@@ -324,8 +324,11 @@ public final class CanonMonitorController {
     public func handleAppBecameActive() {
         guard awaitingWiFiReturnForPTPIP else { return }
         awaitingWiFiReturnForPTPIP = false
-        showToast("已返回微影，正在自动建立 PTP/IP 取景…")
-        connectPTPIPAfterWiFiJoin()
+        showToast("已返回微影，正在等待 Wi-Fi 路由并建立 PTP/IP 取景…")
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(900))
+            self?.connectPTPIPAfterWiFiJoin()
+        }
     }
 
     public func connect() {
@@ -393,7 +396,11 @@ public final class CanonMonitorController {
                     await self.runCCAPILiveViewLoop()
 
                 case .ptpip:
-                    let info = try await self.ptpipClient.connect(host: targetHost, port: targetPort)
+                    let info = try await self.ptpipClient.connect(host: targetHost, port: targetPort) { [weak self] msg in
+                        Task { @MainActor [weak self] in
+                            self?.bluetoothClient.appendLog(msg)
+                        }
+                    }
                     try Task.checkCancellation()
                     self.connectionState = .connected(info)
                     self.telemetry = CameraExposureTelemetry(

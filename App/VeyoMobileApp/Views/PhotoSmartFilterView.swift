@@ -148,6 +148,8 @@ struct PhotoSmartFilterView: View {
                 reason: manual ? "已手动保留（覆盖自动判定）" : "已手动淘汰（覆盖自动判定）",
                 headlineScore: base.headlineScore,
                 evaluatedCategory: base.evaluatedCategory,
+                sceneTag: base.sceneTag,
+                secondaryTags: base.secondaryTags,
                 evaluatedFaceCount: base.evaluatedFaceCount,
                 sharpFaceCount: base.sharpFaceCount,
                 closedEyeCount: base.closedEyeCount,
@@ -960,69 +962,89 @@ struct PhotoSmartFilterView: View {
 
                 // Top & Bottom HUD overlays
                 VStack {
-                    HStack(spacing: 6) {
-                        if let dec {
-                            HStack(spacing: 4) {
-                                Image(systemName: dec.passed ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                Text(dec.passed ? "通过" : "淘汰")
-                                Text("· \(dec.evaluatedCategory.label)")
-                                Text("· \(Int(dec.headlineScore.rounded()))分")
-                                    .monospacedDigit()
-                            }
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background((dec.passed ? Color.green : Color.red).opacity(0.86), in: Capsule())
-                        } else {
-                            HStack(spacing: 5) {
-                                ProgressView().scaleEffect(0.65).tint(.white)
-                                Text("分析中…")
-                            }
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(Color.black.opacity(0.65), in: Capsule())
-                        }
-
-                        Spacer()
-
-                        // Swipe mode toggle pill
-                        Button {
-                            swipeMode = (swipeMode == .rapidCull) ? .browse : .rapidCull
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            showBanner("\(swipeMode.title)：\(swipeMode.hint)")
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: swipeMode == .rapidCull ? "hand.draw" : "arrow.left.and.right")
-                                Text(swipeMode.title)
-                            }
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(Color.black.opacity(0.68), in: Capsule())
-                            .overlay(Capsule().stroke(VeyoTheme.accent.opacity(0.6), lineWidth: 0.8))
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            Task {
-                                analysisTask?.cancel()
-                                await viewModel.selectAndDevelop(item: item)
-                                dismiss()
-                            }
-                        } label: {
-                            Label("调色", systemImage: "slider.horizontal.3")
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            if let dec {
+                                HStack(spacing: 4) {
+                                    Image(systemName: dec.passed ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                    Text(dec.passed ? "通过" : "淘汰")
+                                    Text("·")
+                                    Image(systemName: dec.sceneTag.iconName)
+                                        .font(.system(size: 10, weight: .bold))
+                                    Text(dec.sceneTag.label)
+                                    Text("· \(Int(dec.headlineScore.rounded()))分")
+                                        .monospacedDigit()
+                                }
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background((dec.passed ? Color.green : Color.red).opacity(0.86), in: Capsule())
+                            } else {
+                                HStack(spacing: 5) {
+                                    ProgressView().scaleEffect(0.65).tint(.white)
+                                    Text("分析中…")
+                                }
                                 .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(Color.black.opacity(0.65), in: Capsule())
+                            }
+
+                            Spacer()
+
+                            // Swipe mode toggle pill
+                            Button {
+                                swipeMode = (swipeMode == .rapidCull) ? .browse : .rapidCull
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                showBanner("\(swipeMode.title)：\(swipeMode.hint)")
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: swipeMode == .rapidCull ? "hand.draw" : "arrow.left.and.right")
+                                    Text(swipeMode.title)
+                                }
+                                .font(.system(size: 10, weight: .bold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 5)
                                 .background(Color.black.opacity(0.68), in: Capsule())
-                                .overlay(Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.7))
+                                .overlay(Capsule().stroke(VeyoTheme.accent.opacity(0.6), lineWidth: 0.8))
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                Task {
+                                    analysisTask?.cancel()
+                                    await viewModel.selectAndDevelop(item: item)
+                                    dismiss()
+                                }
+                            } label: {
+                                Label("调色", systemImage: "slider.horizontal.3")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(Color.black.opacity(0.68), in: Capsule())
+                                    .overlay(Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.7))
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
+
+                        if let dec, !dec.secondaryTags.isEmpty {
+                            HStack(spacing: 5) {
+                                ForEach(dec.secondaryTags, id: \.self) { cue in
+                                    Text(cue)
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.92))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2.5)
+                                        .background(Color.black.opacity(0.58), in: Capsule())
+                                        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.6))
+                                }
+                            }
+                        }
                     }
                     .padding(10)
 
@@ -1397,11 +1419,27 @@ struct PhotoSmartFilterView: View {
 
     @ViewBuilder
     private func landscapeInspectionStrip(analysis: PhotoFocusAnalysisResult?) -> some View {
+        let rawTag = analysis?.detectedSceneTag ?? .scene
+        let displayTag: PhotoSceneTag = (rawTag == .portrait || rawTag == .groupPortrait) ? .scene : rawTag
+        let cues = analysis?.secondaryTags ?? []
+        let shadowGoodThreshold = displayTag == .night ? 0.55 : 0.25
+
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Label("风景锐度与曝光分析", systemImage: "mountain.2")
+            HStack(spacing: 6) {
+                Label("\(displayTag.label) · 锐度与曝光分析", systemImage: displayTag.iconName)
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(VeyoTheme.textPrimary)
+                    .lineLimit(1)
+
+                ForEach(cues, id: \.self) { cue in
+                    Text(cue)
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(VeyoTheme.accent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(VeyoTheme.accent.opacity(0.14), in: Capsule())
+                }
+
                 Spacer()
                 if let m = analysis?.landscapeMetrics {
                     Text("综合 \(Int(m.overallScore.rounded())) 分")
@@ -1412,10 +1450,10 @@ struct PhotoSmartFilterView: View {
 
             if let m = analysis?.landscapeMetrics {
                 HStack(spacing: 8) {
-                    metricPill(title: "多区锐度", value: "\(Int(m.scenicSharpnessScore.rounded()))分", good: m.scenicSharpnessScore >= options.intensity.landscapePassThreshold)
+                    metricPill(title: displayTag == .closeUp ? "主体锐度" : "多区锐度", value: "\(Int(m.scenicSharpnessScore.rounded()))分", good: m.scenicSharpnessScore >= options.intensity.landscapePassThreshold)
                     metricPill(title: "峰值区域", value: "\(Int(m.peakZoneSharpnessScore.rounded()))分", good: m.peakZoneSharpnessScore >= options.intensity.landscapePassThreshold)
                     metricPill(title: "高光过曝", value: "\(Int((m.highlightClipRatio * 100).rounded()))%", good: m.highlightClipRatio <= 0.18)
-                    metricPill(title: "暗部死黑", value: "\(Int((m.shadowCrushRatio * 100).rounded()))%", good: m.shadowCrushRatio <= 0.25)
+                    metricPill(title: "暗部死黑", value: "\(Int((m.shadowCrushRatio * 100).rounded()))%", good: m.shadowCrushRatio <= shadowGoodThreshold)
                 }
             } else {
                 Text("正在评估多区域锐度与曝光分布…")
@@ -1480,6 +1518,15 @@ struct PhotoSmartFilterView: View {
                             .overlay(alignment: .bottomLeading) {
                                 if faceCount > 0 {
                                     Text("\(faceCount)脸")
+                                        .font(.system(size: 8, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(Color.black.opacity(0.72), in: Capsule())
+                                        .padding(3)
+                                } else if let tag = resultsByID[item.id]?.detectedSceneTag {
+                                    let safeTag: PhotoSceneTag = (tag == .portrait || tag == .groupPortrait) ? .scene : tag
+                                    Text(safeTag.label)
                                         .font(.system(size: 8, weight: .bold))
                                         .foregroundStyle(.white)
                                         .padding(.horizontal, 4)

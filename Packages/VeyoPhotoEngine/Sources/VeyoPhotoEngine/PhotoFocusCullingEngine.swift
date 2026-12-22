@@ -128,7 +128,7 @@ public struct PhotoFilterOptions: Equatable, Codable, Sendable {
     }
 }
 
-/// Multi-zone optical sharpness & exposure health metrics for landscape / scenic photos.
+/// Multi-zone optical sharpness & exposure health metrics for non-portrait / scenic / close-up photos.
 public struct LandscapeQualityMetrics: Equatable, Codable, Sendable {
     /// Combined 0...100 scenic sharpness score (top-2 of 5 zones + center).
     public let scenicSharpnessScore: Double
@@ -136,17 +136,23 @@ public struct LandscapeQualityMetrics: Equatable, Codable, Sendable {
     public let centerSharpnessScore: Double
     /// Peak sharpness among rule-of-thirds quadrants 0...100 (avoids penalizing empty sky).
     public let peakZoneSharpnessScore: Double
+    /// Center-vs-softest-corner sharpness delta (high values indicate shallow DOF / close-up bokeh).
+    public let bokehContrast: Double
+    /// Average grayscale luminance (0...255) for night/low-light detection.
+    public let meanLuma: Double
     /// Fraction of pixels near blown-out white (0...1).
     public let highlightClipRatio: Double
     /// Fraction of pixels near crushed black (0...1).
     public let shadowCrushRatio: Double
-    /// Overall landscape quality score 0...100 combining sharpness and exposure health.
+    /// Overall quality score 0...100 combining sharpness and exposure health.
     public let overallScore: Double
 
     public init(
         scenicSharpnessScore: Double,
         centerSharpnessScore: Double,
         peakZoneSharpnessScore: Double,
+        bokehContrast: Double = 0,
+        meanLuma: Double = 128,
         highlightClipRatio: Double,
         shadowCrushRatio: Double,
         overallScore: Double
@@ -154,6 +160,8 @@ public struct LandscapeQualityMetrics: Equatable, Codable, Sendable {
         self.scenicSharpnessScore = scenicSharpnessScore
         self.centerSharpnessScore = centerSharpnessScore
         self.peakZoneSharpnessScore = peakZoneSharpnessScore
+        self.bokehContrast = bokehContrast
+        self.meanLuma = meanLuma
         self.highlightClipRatio = highlightClipRatio
         self.shadowCrushRatio = shadowCrushRatio
         self.overallScore = overallScore
@@ -335,6 +343,50 @@ public enum FaceIdentityMatcher {
     }
 }
 
+/// Rich on-device scene & subject recognition tag displayed on each photo for visual clarity and trust.
+public enum PhotoSceneTag: String, Equatable, Codable, Sendable {
+    case portrait
+    case groupPortrait
+    case closeUp
+    case landscape
+    case architecture
+    case food
+    case pet
+    case night
+    case street
+    case scene
+
+    public var label: String {
+        switch self {
+        case .portrait: "人像"
+        case .groupPortrait: "合影"
+        case .closeUp: "特写"
+        case .landscape: "风景"
+        case .architecture: "建筑"
+        case .food: "美食"
+        case .pet: "宠物"
+        case .night: "夜景"
+        case .street: "街拍"
+        case .scene: "场景"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .portrait: "person.fill"
+        case .groupPortrait: "person.2.fill"
+        case .closeUp: "camera.macro"
+        case .landscape: "mountain.2.fill"
+        case .architecture: "building.2.fill"
+        case .food: "fork.knife"
+        case .pet: "pawprint.fill"
+        case .night: "moon.stars.fill"
+        case .street: "road.lanes"
+        case .scene: "photo.fill"
+        }
+    }
+}
+
 public enum PhotoEvaluatedCategory: String, Equatable, Sendable {
     case portrait
     case landscape
@@ -352,6 +404,8 @@ public struct PhotoFilterDecision: Equatable, Sendable {
     public let reason: String
     public let headlineScore: Double
     public let evaluatedCategory: PhotoEvaluatedCategory
+    public let sceneTag: PhotoSceneTag
+    public let secondaryTags: [String]
     public let evaluatedFaceCount: Int
     public let sharpFaceCount: Int
     public let closedEyeCount: Int
@@ -361,7 +415,9 @@ public struct PhotoFilterDecision: Equatable, Sendable {
         passed: Bool,
         reason: String,
         headlineScore: Double,
-        evaluatedCategory: PhotoEvaluatedCategory = .portrait,
+        evaluatedCategory: PhotoEvaluatedCategory = .landscape,
+        sceneTag: PhotoSceneTag = .scene,
+        secondaryTags: [String] = [],
         evaluatedFaceCount: Int,
         sharpFaceCount: Int,
         closedEyeCount: Int,
@@ -371,6 +427,8 @@ public struct PhotoFilterDecision: Equatable, Sendable {
         self.reason = reason
         self.headlineScore = headlineScore
         self.evaluatedCategory = evaluatedCategory
+        self.sceneTag = sceneTag
+        self.secondaryTags = secondaryTags
         self.evaluatedFaceCount = evaluatedFaceCount
         self.sharpFaceCount = sharpFaceCount
         self.closedEyeCount = closedEyeCount
@@ -384,13 +442,17 @@ public struct PhotoFocusAnalysisResult: Equatable, Sendable {
     public let faces: [DetectedFaceFocusResult]
     public let globalSharpnessScore: Double
     public let landscapeMetrics: LandscapeQualityMetrics
+    public let detectedSceneTag: PhotoSceneTag
+    public let secondaryTags: [String]
 
     public init(
         assetID: UUID,
         hasHumanSubject: Bool,
         faces: [DetectedFaceFocusResult],
         globalSharpnessScore: Double,
-        landscapeMetrics: LandscapeQualityMetrics? = nil
+        landscapeMetrics: LandscapeQualityMetrics? = nil,
+        detectedSceneTag: PhotoSceneTag = .scene,
+        secondaryTags: [String] = []
     ) {
         self.assetID = assetID
         self.hasHumanSubject = hasHumanSubject
@@ -404,6 +466,8 @@ public struct PhotoFocusAnalysisResult: Equatable, Sendable {
             shadowCrushRatio: 0,
             overallScore: globalSharpnessScore
         )
+        self.detectedSceneTag = detectedSceneTag
+        self.secondaryTags = secondaryTags
     }
 
     /// True if this photo qualifies as a portrait under the current passerby setting.
@@ -451,6 +515,7 @@ public struct PhotoFocusAnalysisResult: Equatable, Sendable {
             let minScore = active.map(\.focusScore).min() ?? 0
             let maxScore = active.map(\.focusScore).max() ?? 0
             let avgScore = active.map(\.focusScore).reduce(0, +) / Double(active.count)
+            let portraitTag: PhotoSceneTag = active.count >= 2 ? .groupPortrait : .portrait
 
             switch options.intensity {
             case .high:
@@ -468,6 +533,8 @@ public struct PhotoFocusAnalysisResult: Equatable, Sendable {
                     reason: reason,
                     headlineScore: minScore,
                     evaluatedCategory: .portrait,
+                    sceneTag: portraitTag,
+                    secondaryTags: secondaryTags,
                     evaluatedFaceCount: active.count,
                     sharpFaceCount: passingFaces.count,
                     closedEyeCount: closedCount,
@@ -489,6 +556,8 @@ public struct PhotoFocusAnalysisResult: Equatable, Sendable {
                     reason: reason,
                     headlineScore: maxScore,
                     evaluatedCategory: .portrait,
+                    sceneTag: portraitTag,
+                    secondaryTags: secondaryTags,
                     evaluatedFaceCount: active.count,
                     sharpFaceCount: passingFaces.count,
                     closedEyeCount: closedCount,
@@ -506,6 +575,8 @@ public struct PhotoFocusAnalysisResult: Equatable, Sendable {
                     reason: reason,
                     headlineScore: avgScore > 0 ? max(avgScore, bestSignal) : bestSignal,
                     evaluatedCategory: .portrait,
+                    sceneTag: portraitTag,
+                    secondaryTags: secondaryTags,
                     evaluatedFaceCount: active.count,
                     sharpFaceCount: passingFaces.count,
                     closedEyeCount: closedCount,
@@ -514,17 +585,20 @@ public struct PhotoFocusAnalysisResult: Equatable, Sendable {
             }
         }
 
-        // Back-of-head / distant silhouette in portrait mode
+        // No face detected -> NEVER falsely label as "人像"; use real detected scene tag
+        let fallbackTag: PhotoSceneTag = (detectedSceneTag == .portrait || detectedSceneTag == .groupPortrait) ? .scene : detectedSceneTag
         let passed = globalSharpnessScore >= options.intensity.landscapePassThreshold
-        let tag = hasHumanSubject ? "人物背影/远景" : "未检测到人脸"
+        let subjectPrefix = hasHumanSubject ? "背影/远景" : fallbackTag.label
         let reason = passed
-            ? "\(tag) · 主体合焦 (\(Int(globalSharpnessScore.rounded())) 分)"
-            : "\(tag) · 画面跑焦偏糊 (\(Int(globalSharpnessScore.rounded())) 分)"
+            ? "\(subjectPrefix) · 主体合焦 (\(Int(globalSharpnessScore.rounded())) 分)"
+            : "\(subjectPrefix) · 画面跑焦偏糊 (\(Int(globalSharpnessScore.rounded())) 分)"
         return PhotoFilterDecision(
             passed: passed,
             reason: reason,
             headlineScore: globalSharpnessScore,
-            evaluatedCategory: .portrait,
+            evaluatedCategory: .landscape,
+            sceneTag: fallbackTag,
+            secondaryTags: secondaryTags,
             evaluatedFaceCount: 0,
             sharpFaceCount: 0,
             closedEyeCount: 0,
@@ -535,18 +609,24 @@ public struct PhotoFocusAnalysisResult: Equatable, Sendable {
     private func evaluateLandscape(with options: PhotoFilterOptions) -> PhotoFilterDecision {
         let m = landscapeMetrics
         let threshold = options.intensity.landscapePassThreshold
+        let nonPortraitTag: PhotoSceneTag = (detectedSceneTag == .portrait || detectedSceneTag == .groupPortrait) ? .scene : detectedSceneTag
+        let tagLabel = nonPortraitTag.label
+        // For close-up shots with shallow DOF bokeh, weight center/peak focus more strongly
+        let effectiveSharpness = nonPortraitTag == .closeUp
+            ? max(m.scenicSharpnessScore, m.centerSharpnessScore * 0.72 + m.peakZoneSharpnessScore * 0.28)
+            : m.scenicSharpnessScore
 
         switch options.intensity {
         case .high:
             let severelyBlown = m.highlightClipRatio > 0.22
-            let severelyCrushed = m.shadowCrushRatio > 0.30
-            let sharpEnough = m.scenicSharpnessScore >= threshold && m.overallScore >= (threshold - 4.0)
+            let severelyCrushed = nonPortraitTag == .night ? (m.shadowCrushRatio > 0.55) : (m.shadowCrushRatio > 0.30)
+            let sharpEnough = effectiveSharpness >= threshold && m.overallScore >= (threshold - 4.0)
             let passed = sharpEnough && !severelyBlown && !severelyCrushed
             let reason: String
             if passed {
-                reason = "风景锐利通透 · 主体 \(Int(m.scenicSharpnessScore.rounded())) 分"
+                reason = "\(tagLabel)主体锐利清晰 · \(Int(effectiveSharpness.rounded())) 分"
             } else if !sharpEnough {
-                reason = "风景主体偏糊/跑焦 (\(Int(m.scenicSharpnessScore.rounded())) 分)"
+                reason = "\(tagLabel)主体偏糊/跑焦 (\(Int(effectiveSharpness.rounded())) 分)"
             } else if severelyBlown {
                 reason = "高光大面积过曝 (\(Int((m.highlightClipRatio * 100).rounded()))%)"
             } else {
@@ -555,8 +635,10 @@ public struct PhotoFocusAnalysisResult: Equatable, Sendable {
             return PhotoFilterDecision(
                 passed: passed,
                 reason: reason,
-                headlineScore: m.overallScore,
+                headlineScore: nonPortraitTag == .closeUp ? max(m.overallScore, effectiveSharpness) : m.overallScore,
                 evaluatedCategory: .landscape,
+                sceneTag: nonPortraitTag,
+                secondaryTags: secondaryTags,
                 evaluatedFaceCount: 0,
                 sharpFaceCount: 0,
                 closedEyeCount: 0,
@@ -564,15 +646,17 @@ public struct PhotoFocusAnalysisResult: Equatable, Sendable {
             )
 
         case .medium:
-            let passed = m.scenicSharpnessScore >= threshold
+            let passed = effectiveSharpness >= threshold
             let reason = passed
-                ? "风景合焦清晰 · 锐度 \(Int(m.scenicSharpnessScore.rounded())) 分"
-                : "风景画面跑焦偏软 (\(Int(m.scenicSharpnessScore.rounded())) 分)"
+                ? "\(tagLabel)合焦清晰 · 锐度 \(Int(effectiveSharpness.rounded())) 分"
+                : "\(tagLabel)画面跑焦偏软 (\(Int(effectiveSharpness.rounded())) 分)"
             return PhotoFilterDecision(
                 passed: passed,
                 reason: reason,
-                headlineScore: m.scenicSharpnessScore,
+                headlineScore: effectiveSharpness,
                 evaluatedCategory: .landscape,
+                sceneTag: nonPortraitTag,
+                secondaryTags: secondaryTags,
                 evaluatedFaceCount: 0,
                 sharpFaceCount: 0,
                 closedEyeCount: 0,
@@ -580,16 +664,18 @@ public struct PhotoFocusAnalysisResult: Equatable, Sendable {
             )
 
         case .low:
-            let bestScore = max(m.scenicSharpnessScore, m.peakZoneSharpnessScore)
+            let bestScore = max(effectiveSharpness, m.peakZoneSharpnessScore)
             let passed = bestScore >= threshold
             let reason = passed
-                ? "风景清晰度可用 (\(Int(bestScore.rounded())) 分)"
+                ? "\(tagLabel)清晰度可用 (\(Int(bestScore.rounded())) 分)"
                 : "严重手抖或明显失焦 (\(Int(bestScore.rounded())) 分)"
             return PhotoFilterDecision(
                 passed: passed,
                 reason: reason,
                 headlineScore: bestScore,
                 evaluatedCategory: .landscape,
+                sceneTag: nonPortraitTag,
+                secondaryTags: secondaryTags,
                 evaluatedFaceCount: 0,
                 sharpFaceCount: 0,
                 closedEyeCount: 0,
@@ -620,12 +706,13 @@ public struct PhotoFocusCullingEngine: Sendable {
             let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
             let landmarksReq = VNDetectFaceLandmarksRequest()
             let qualityReq = VNDetectFaceCaptureQualityRequest()
+            let classifyReq = VNClassifyImageRequest()
 
             do {
-                try handler.perform([landmarksReq, qualityReq])
+                try handler.perform([landmarksReq, qualityReq, classifyReq])
             } catch {
                 let rectReq = VNDetectFaceRectanglesRequest()
-                try? handler.perform([rectReq])
+                try? handler.perform([rectReq, classifyReq])
             }
 
             let landmarkFaces = (landmarksReq.results ?? [])
@@ -633,8 +720,9 @@ public struct PhotoFocusCullingEngine: Sendable {
                 .sorted { ($0.boundingBox.width * $0.boundingBox.height) > ($1.boundingBox.width * $1.boundingBox.height) }
 
             let qualityFaces = qualityReq.results ?? []
+            let classifications = (classifyReq.results ?? []).filter { $0.confidence >= 0.20 }
 
-            // Compute multi-zone landscape sharpness + exposure health
+            // Compute multi-zone sharpness, shallow-DOF bokeh contrast, luma & exposure health
             let landscapeMetrics = computeLandscapeMetrics(in: cgImage)
             let globalSharpness = landscapeMetrics.scenicSharpnessScore
 
@@ -642,13 +730,20 @@ public struct PhotoFocusCullingEngine: Sendable {
                 let humanReq = VNDetectHumanRectanglesRequest()
                 humanReq.upperBodyOnly = false
                 try? handler.perform([humanReq])
-                let hasHuman = (humanReq.results ?? []).contains { $0.confidence >= 0.5 }
+                let hasHuman = (humanReq.results ?? []).contains { $0.confidence >= 0.55 }
+                let sceneClassification = classifySceneTag(
+                    observations: classifications,
+                    metrics: landscapeMetrics,
+                    faceCount: 0
+                )
                 return PhotoFocusAnalysisResult(
                     assetID: assetID,
                     hasHumanSubject: hasHuman,
                     faces: [],
                     globalSharpnessScore: globalSharpness,
-                    landscapeMetrics: landscapeMetrics
+                    landscapeMetrics: landscapeMetrics,
+                    detectedSceneTag: sceneClassification.tag,
+                    secondaryTags: sceneClassification.cues
                 )
             }
 
@@ -690,14 +785,100 @@ public struct PhotoFocusCullingEngine: Sendable {
                 ))
             }
 
+            let nonPasserbyCount = faceResults.filter { !$0.isBackgroundPasserby }.count
+            let sceneClassification = classifySceneTag(
+                observations: classifications,
+                metrics: landscapeMetrics,
+                faceCount: max(1, nonPasserbyCount)
+            )
+
             return PhotoFocusAnalysisResult(
                 assetID: assetID,
                 hasHumanSubject: true,
                 faces: faceResults,
                 globalSharpnessScore: globalSharpness,
-                landscapeMetrics: landscapeMetrics
+                landscapeMetrics: landscapeMetrics,
+                detectedSceneTag: sceneClassification.tag,
+                secondaryTags: sceneClassification.cues
             )
         }
+    }
+
+    // MARK: - On-Device Scene & Subject Recognition (VNClassifyImageRequest + Optical Cues)
+
+    private func classifySceneTag(
+        observations: [VNClassificationObservation],
+        metrics: LandscapeQualityMetrics,
+        faceCount: Int
+    ) -> (tag: PhotoSceneTag, cues: [String]) {
+        var cues: [String] = []
+        if metrics.bokehContrast >= 20 && metrics.centerSharpnessScore >= 52 {
+            cues.append("浅景深")
+        }
+        if metrics.meanLuma < 56 {
+            cues.append("暗光")
+        }
+        if metrics.highlightClipRatio > 0.14 {
+            cues.append("大光比")
+        }
+
+        if faceCount >= 2 {
+            return (.groupPortrait, Array((["多人同框"] + cues).prefix(2)))
+        } else if faceCount == 1 {
+            return (.portrait, Array(cues.prefix(2)))
+        }
+
+        func maxScore(matching keywords: [String]) -> Float {
+            var best: Float = 0
+            for obs in observations {
+                let id = obs.identifier.lowercased()
+                if keywords.contains(where: { id.contains($0) }) {
+                    if obs.confidence > best { best = obs.confidence }
+                }
+            }
+            return best
+        }
+
+        let petScore = maxScore(matching: ["cat", "dog", "puppy", "kitten", "pet", "animal", "bird", "horse", "wildlife", "mammal", "fox", "deer", "rabbit"])
+        if petScore >= 0.28 {
+            return (.pet, Array(cues.prefix(2)))
+        }
+
+        let foodScore = maxScore(matching: ["food", "dish", "meal", "dessert", "cake", "pastry", "coffee", "drink", "beverage", "tea", "wine", "cocktail", "fruit", "salad", "sushi", "noodle", "ramen", "pizza", "burger", "bread", "restaurant"])
+        if foodScore >= 0.28 {
+            return (.food, Array(cues.prefix(2)))
+        }
+
+        let closeUpScore = maxScore(matching: ["macro", "still_life", "flower", "blossom", "petal", "leaf", "plant", "watch", "jewelry", "camera", "lens", "cup", "mug", "bottle", "glass", "book", "toy", "figurine", "product", "electronics", "keyboard", "cosmetics", "perfume", "shoe", "bag", "insect", "butterfly"])
+        let isOpticalCloseUp = metrics.centerSharpnessScore >= 58 && metrics.bokehContrast >= 20
+        if closeUpScore >= 0.24 || isOpticalCloseUp {
+            if isOpticalCloseUp && !cues.contains("浅景深") {
+                cues.insert("浅景深", at: 0)
+            }
+            return (.closeUp, Array(cues.prefix(2)))
+        }
+
+        let nightScore = maxScore(matching: ["night", "fireworks", "neon", "star", "moon", "aurora", "milky_way"])
+        if nightScore >= 0.22 || (metrics.meanLuma < 50 && metrics.highlightClipRatio > 0.005) {
+            return (.night, Array(cues.prefix(2)))
+        }
+
+        let archScore = maxScore(matching: ["architecture", "building", "skyscraper", "tower", "bridge", "cathedral", "church", "temple", "palace", "castle", "monument", "interior", "hall", "museum", "staircase", "cityscape", "urban", "skyline"])
+        if archScore >= 0.24 {
+            return (.architecture, Array(cues.prefix(2)))
+        }
+
+        let streetScore = maxScore(matching: ["street", "road", "crosswalk", "traffic", "car", "vehicle", "bicycle", "motorcycle", "train", "subway", "station", "alley", "sidewalk", "storefront", "cafe", "shop"])
+        if streetScore >= 0.26 {
+            return (.street, Array(cues.prefix(2)))
+        }
+
+        let landscapeScore = maxScore(matching: ["landscape", "mountain", "hill", "peak", "sky", "cloud", "ocean", "sea", "beach", "coast", "lake", "river", "waterfall", "forest", "tree", "woodland", "meadow", "valley", "desert", "snow", "glacier", "sunset", "sunrise", "horizon", "nature", "scenery", "outdoor", "park", "garden"])
+        if landscapeScore >= 0.22 {
+            return (.landscape, Array(cues.prefix(2)))
+        }
+
+        return (.scene, Array(cues.prefix(2)))
     }
 
     // MARK: - Landscape Multi-Zone Sharpness & Exposure Health
@@ -722,10 +903,12 @@ public struct PhotoFocusCullingEngine: Sendable {
         ].sorted(by: >)
 
         let peakQuad = quadScores.first ?? centerScore
+        let softestQuad = quadScores.last ?? centerScore
+        let bokehContrast = max(0.0, centerScore - softestQuad)
         let topTwoAvg = quadScores.count >= 2 ? (quadScores[0] + quadScores[1]) * 0.5 : peakQuad
         let scenicSharpness = min(100.0, max(0.0, centerScore * 0.45 + topTwoAvg * 0.55))
 
-        // Quick downsampled luma histogram for highlight clipping & shadow crushing
+        // Quick downsampled luma histogram for highlight clipping, shadow crushing & mean luma
         let exposure = computeExposureClipRatios(in: cgImage)
         var exposurePenalty = 0.0
         if exposure.highlightClipRatio > 0.12 {
@@ -740,13 +923,15 @@ public struct PhotoFocusCullingEngine: Sendable {
             scenicSharpnessScore: scenicSharpness,
             centerSharpnessScore: centerScore,
             peakZoneSharpnessScore: peakQuad,
+            bokehContrast: bokehContrast,
+            meanLuma: exposure.meanLuma,
             highlightClipRatio: exposure.highlightClipRatio,
             shadowCrushRatio: exposure.shadowCrushRatio,
             overallScore: overall
         )
     }
 
-    private func computeExposureClipRatios(in cgImage: CGImage) -> (highlightClipRatio: Double, shadowCrushRatio: Double) {
+    private func computeExposureClipRatios(in cgImage: CGImage) -> (highlightClipRatio: Double, shadowCrushRatio: Double, meanLuma: Double) {
         let evalW = 96
         let evalH = 96
         var gray = [UInt8](repeating: 0, count: evalW * evalH)
@@ -768,15 +953,17 @@ public struct PhotoFocusCullingEngine: Sendable {
             ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: evalW, height: evalH))
             return true
         }
-        guard ok else { return (0, 0) }
+        guard ok else { return (0, 0, 128) }
         var highCount = 0
         var lowCount = 0
+        var sum = 0
         for v in gray {
+            sum += Int(v)
             if v >= 250 { highCount += 1 }
             if v <= 6 { lowCount += 1 }
         }
         let total = Double(gray.count)
-        return (Double(highCount) / total, Double(lowCount) / total)
+        return (Double(highCount) / total, Double(lowCount) / total, Double(sum) / total)
     }
 
     // MARK: - Optical Sharpness (Laplacian Variance + Sobel Gradient)

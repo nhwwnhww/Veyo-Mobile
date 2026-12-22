@@ -1083,12 +1083,20 @@ public actor CanonPTPIPClient {
         }
         sessionOpen = true
 
-        _ = try? await sendOperation(opCode: 0x9114, params: [1], on: activeCmdSock)
-        _ = try? await sendOperation(opCode: 0x9115, params: [1], on: activeCmdSock)
+        let remoteRes = try? await sendOperation(opCode: 0x9114, params: [1], on: activeCmdSock)
+        let eventRes = try? await sendOperation(opCode: 0x9115, params: [1], on: activeCmdSock)
+        _ = try? await sendOperation(opCode: 0x9116, params: [], on: activeCmdSock)
         // Enable LiveView (Evf_Mode 0xD1B1 = 1, Evf_OutputDevice 0xD1B0 = 3 TFT+PC)
-        _ = try? await sendSetDevicePropValueEx(propCode: 0xD1B1, value: 1, on: activeCmdSock)
-        _ = try? await sendSetDevicePropValueEx(propCode: 0xD1B0, value: 3, on: activeCmdSock)
-        onLog?("PTP/IP 已开启 EVF 实时取景输出")
+        let evfModeRes = try? await sendSetDevicePropValueEx(propCode: 0xD1B1, value: 1, on: activeCmdSock)
+        let evfOutRes = try? await sendSetDevicePropValueEx(propCode: 0xD1B0, value: 3, on: activeCmdSock)
+        _ = try? await sendOperation(opCode: 0x9116, params: [], on: activeCmdSock)
+        onLog?(String(
+            format: "PTP/IP EVF 初始化: Remote=0x%04X Event=0x%04X Mode=0x%04X Out=0x%04X",
+            remoteRes?.responseCode ?? 0,
+            eventRes?.responseCode ?? 0,
+            evfModeRes ?? 0,
+            evfOutRes ?? 0
+        ))
 
         return CameraDeviceInfo(
             productName: cameraName,
@@ -1101,14 +1109,28 @@ public actor CanonPTPIPClient {
         )
     }
 
-    public func fetchLiveViewFrame() async throws -> Data {
+    public func pollCameraEvents() async {
+        guard let socket = commandSocket, sessionOpen else { return }
+        _ = try? await sendOperation(opCode: 0x9116, params: [], on: socket)
+    }
+
+    public func enableLiveViewOutput() async {
+        guard let socket = commandSocket, sessionOpen else { return }
+        _ = try? await sendSetDevicePropValueEx(propCode: 0xD1B1, value: 1, on: socket)
+        _ = try? await sendSetDevicePropValueEx(propCode: 0xD1B0, value: 3, on: socket)
+        _ = try? await sendOperation(opCode: 0x9116, params: [], on: socket)
+    }
+
+    public func fetchLiveViewFrame(onDiagnostic: (@Sendable (String) -> Void)? = nil) async throws -> Data {
         guard let socket = commandSocket, sessionOpen else {
             throw CanonMonitorServiceError.ptpipFailed("未建立 PTP/IP 会话")
         }
-        let result = try await sendOperation(opCode: 0x9153, params: [0x0010_0000], on: socket)
+        // Canon EOS Utility sends 3 UInt32 parameters: [0x00200000, 0x0, 0x0] (30-byte packet)
+        let result = try await sendOperation(opCode: 0x9153, params: [0x0020_0000, 0, 0], on: socket)
         if let jpeg = extractJPEG(from: result.data) {
             return jpeg
         }
+        onDiagnostic?(String(format: "PTP/IP 0x9153 resp=0x%04X data=%dB", result.responseCode, result.data.count))
         throw CanonMonitorServiceError.liveViewUnavailable
     }
 

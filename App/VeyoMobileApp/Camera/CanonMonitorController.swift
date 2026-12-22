@@ -585,13 +585,25 @@ public final class CanonMonitorController {
 
     private func runPTPIPLiveViewLoop() async {
         var frameCount = 0
+        var totalFrames = 0
         var lastFPSMark = ContinuousClock.now
-        var consecutiveErrors = 0
+        var consecutiveWarmupMisses = 0
+        var consecutiveSocketErrors = 0
+
+        // Give the camera ~350ms to finish exiting the Wi-Fi pairing screen before first 0x9153 pull
+        try? await Task.sleep(for: .milliseconds(350))
 
         while !Task.isCancelled {
             do {
-                let jpegData = try await ptpipClient.fetchLiveViewFrame()
-                consecutiveErrors = 0
+                let shouldLogDiag = (consecutiveWarmupMisses == 0 || consecutiveWarmupMisses == 5)
+                let jpegData = try await ptpipClient.fetchLiveViewFrame { [weak self] diag in
+                    guard shouldLogDiag else { return }
+                    Task { @MainActor [weak self] in
+                        self?.bluetoothClient.appendLog(diag)
+                    }
+                }
+                consecutiveWarmupMisses = 0
+                consecutiveSocketErrors = 0
                 if let uiImg = UIImage(data: jpegData), let cg = uiImg.cgImage {
                     let config = overlayConfig
                     let rendered = await processor.process(sourceCGImage: cg, config: config)
@@ -601,6 +613,10 @@ public final class CanonMonitorController {
                     }
                 }
                 frameCount += 1
+                totalFrames += 1
+                if totalFrames % 12 == 0 {
+                    await ptpipClient.pollCameraEvents()
+                }
                 let now = ContinuousClock.now
                 let elapsed = lastFPSMark.duration(to: now)
                 let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
@@ -609,16 +625,24 @@ public final class CanonMonitorController {
                     frameCount = 0
                     lastFPSMark = now
                 }
-                try? await Task.sleep(for: .milliseconds(35))
+                try? await Task.sleep(for: .milliseconds(45))
             } catch is CancellationError {
                 return
+            } catch CanonMonitorServiceError.liveViewUnavailable {
+                consecutiveWarmupMisses += 1
+                if consecutiveWarmupMisses == 3 || consecutiveWarmupMisses == 10 || consecutiveWarmupMisses % 20 == 0 {
+                    await ptpipClient.enableLiveViewOutput()
+                } else {
+                    await ptpipClient.pollCameraEvents()
+                }
+                try? await Task.sleep(for: .milliseconds(250))
             } catch {
-                consecutiveErrors += 1
-                if consecutiveErrors >= 10 {
+                consecutiveSocketErrors += 1
+                if consecutiveSocketErrors >= 4 {
                     connectionState = .error("PTP/IP 取景中断：\(error.localizedDescription)")
                     return
                 }
-                try? await Task.sleep(for: .milliseconds(200))
+                try? await Task.sleep(for: .milliseconds(250))
             }
         }
     }

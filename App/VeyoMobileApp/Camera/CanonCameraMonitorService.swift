@@ -1130,17 +1130,128 @@ public actor CanonPTPIPClient {
         _ = try? await sendOperation(opCode: 0x9116, params: [], on: socket)
     }
 
+    public struct PTPIPLiveViewPacket: Sendable {
+        public let jpegData: Data
+        public let afFrames: [CameraAFFrame]
+        public let diagnosticSummary: String?
+    }
+
     public func fetchLiveViewFrame(onDiagnostic: (@Sendable (String) -> Void)? = nil) async throws -> Data {
+        try await fetchLiveViewPacket(onDiagnostic: onDiagnostic).jpegData
+    }
+
+    public func fetchLiveViewPacket(onDiagnostic: (@Sendable (String) -> Void)? = nil) async throws -> PTPIPLiveViewPacket {
         guard let socket = commandSocket, sessionOpen else {
             throw CanonMonitorServiceError.ptpipFailed("未建立 PTP/IP 会话")
         }
         // Canon EOS Utility sends 3 UInt32 parameters: [0x00200000, 0x0, 0x0] (30-byte packet)
         let result = try await sendOperation(opCode: 0x9153, params: [0x0020_0000, 0, 0], on: socket)
-        if let jpeg = extractJPEG(from: result.data) {
-            return jpeg
+        let parsed = parseLiveViewPayload(result.data)
+        if let jpeg = parsed.jpegData {
+            return PTPIPLiveViewPacket(
+                jpegData: jpeg,
+                afFrames: parsed.afFrames,
+                diagnosticSummary: parsed.diagnosticSummary
+            )
         }
         onDiagnostic?(String(format: "PTP/IP 0x9153 resp=0x%04X data=%dB", result.responseCode, result.data.count))
         throw CanonMonitorServiceError.liveViewUnavailable
+    }
+
+    private func parseLiveViewPayload(_ data: Data) -> (jpegData: Data?, afFrames: [CameraAFFrame], diagnosticSummary: String?) {
+        var jpegSegment: Data?
+        var sensorWidth: UInt32 = 0
+        var sensorHeight: UInt32 = 0
+        var visibleWidth: UInt32 = 0
+        var visibleHeight: UInt32 = 0
+        var afSegments: [Data] = []
+        var seenSegmentIDs: [String] = []
+
+        var offset = 0
+        while offset + 8 <= data.count {
+            let segLen = Int(data.readUInt32LE(at: offset))
+            let segID = data.readUInt32LE(at: offset + 4)
+            guard segLen >= 8, offset + segLen <= data.count else { break }
+
+            if segID != 0x01 {
+                seenSegmentIDs.append(String(format: "0x%X(%dB)", segID, segLen))
+            }
+
+            switch segID {
+            case 0x01:
+                if segLen > 8 {
+                    let slice = data.subdata(in: (offset + 8)..<(offset + segLen))
+                    jpegSegment = extractJPEG(from: slice) ?? slice
+                }
+            case 0x0E:
+                if segLen >= 16 {
+                    sensorWidth = data.readUInt32LE(at: offset + 8)
+                    sensorHeight = data.readUInt32LE(at: offset + 12)
+                }
+            case 0x05:
+                if segLen >= 16 {
+                    visibleWidth = data.readUInt32LE(at: offset + 8)
+                    visibleHeight = data.readUInt32LE(at: offset + 12)
+                }
+            case 0x08:
+                if segLen >= 36 {
+                    afSegments.append(data.subdata(in: offset..<(offset + segLen)))
+                }
+            default:
+                break
+            }
+
+            offset += segLen
+        }
+
+        let resolvedJPEG = jpegSegment ?? extractJPEG(from: data)
+        let refW = Double(sensorWidth > 0 ? sensorWidth : visibleWidth)
+        let refH = Double(sensorHeight > 0 ? sensorHeight : visibleHeight)
+
+        var frames: [CameraAFFrame] = []
+        var afDiagParts: [String] = []
+        for seg in afSegments {
+            let statusRaw = seg.readUInt32LE(at: 12)
+            let declaredCount = Int(seg.readUInt32LE(at: 16))
+            let maxRects = max(0, (seg.count - 20) / 16)
+            let rectCount = min(max(declaredCount, 1), maxRects)
+            let mappedStatus = mapCanonAFStatus(statusRaw)
+            afDiagParts.append(String(format: "AF[0x%X,n=%d]", statusRaw, rectCount))
+
+            guard refW > 0, refH > 0 else { continue }
+            for i in 0..<rectCount {
+                let base = 20 + i * 16
+                let rx = Double(seg.readUInt32LE(at: base))
+                let ry = Double(seg.readUInt32LE(at: base + 4))
+                let rw = Double(seg.readUInt32LE(at: base + 8))
+                let rh = Double(seg.readUInt32LE(at: base + 12))
+                guard rw > 0, rh > 0, rx <= refW, ry <= refH else { continue }
+                let norm = CGRect(
+                    x: min(max(rx / refW, 0), 1),
+                    y: min(max(ry / refH, 0), 1),
+                    width: min(max(rw / refW, 0.02), 1),
+                    height: min(max(rh / refH, 0.02), 1)
+                )
+                frames.append(CameraAFFrame(
+                    normalizedRect: norm,
+                    status: mappedStatus,
+                    rawStatusCode: statusRaw,
+                    isPrimary: i == 0
+                ))
+            }
+        }
+
+        let summary: String? = seenSegmentIDs.isEmpty
+            ? nil
+            : "LV段: \(seenSegmentIDs.joined(separator: ","))" + (afDiagParts.isEmpty ? "" : " · \(afDiagParts.joined(separator: ","))")
+        return (resolvedJPEG, frames, summary)
+    }
+
+    private func mapCanonAFStatus(_ raw: UInt32) -> CameraAFStatus {
+        if raw == 0x00 { return .standby }
+        if raw == 0x02 || raw == 0xFF { return .failed }
+        if (raw & 0x01) != 0 || raw == 0x10 || raw == 0x11 { return .locked }
+        return .tracking
     }
 
     public func triggerShutter() async throws {

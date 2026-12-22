@@ -274,6 +274,8 @@ public final class CanonMonitorController {
 
     public var liveFrameImage: UIImage?
     public var isCameraFramePortrait: Bool = false
+    public var afFrames: [CameraAFFrame] = []
+    public var primaryAFStatus: CameraAFStatus = .inactive
     public var rgbHistogram: MonitorRGBHistogram = .empty
 
     public var storageItems: [CameraStorageItem] = []
@@ -563,6 +565,8 @@ public final class CanonMonitorController {
             connectionState = .disconnected
             liveFrameImage = nil
             isCameraFramePortrait = false
+            afFrames = []
+            primaryAFStatus = .inactive
             rgbHistogram = .empty
             telemetry.liveFPS = 0
             telemetry.isRecording = false
@@ -615,6 +619,15 @@ public final class CanonMonitorController {
                     self.liveFrameImage = img
                     self.isCameraFramePortrait = img.size.height > img.size.width
                 }
+                let mockLocked = Int(phase * 0.5) % 2 == 1
+                let mockStatus: CameraAFStatus = mockLocked ? .locked : .tracking
+                let mockCX = 0.30 + 0.40 * (0.5 + 0.5 * sin(phase * 0.6))
+                self.afFrames = [CameraAFFrame(
+                    normalizedRect: CGRect(x: max(0.05, mockCX - 0.08), y: 0.24, width: 0.16, height: 0.22),
+                    status: mockStatus,
+                    isPrimary: true
+                )]
+                self.primaryAFStatus = mockStatus
                 self.rgbHistogram = rendered.histogram
                 self.telemetry.liveFPS = 24.0
                 phase += 0.08
@@ -671,6 +684,9 @@ public final class CanonMonitorController {
         var lastFPSMark = ContinuousClock.now
         var consecutiveWarmupMisses = 0
         var consecutiveSocketErrors = 0
+        var loggedInitialLVSegments = false
+        var lastLoggedAFStatus: CameraAFStatus = .inactive
+        let focusLockHaptic = UIImpactFeedbackGenerator(style: .light)
 
         // Give the camera ~350ms to finish exiting the Wi-Fi pairing screen before first 0x9153 pull
         try? await Task.sleep(for: .milliseconds(350))
@@ -678,7 +694,7 @@ public final class CanonMonitorController {
         while !Task.isCancelled {
             do {
                 let shouldLogDiag = (consecutiveWarmupMisses == 0 || consecutiveWarmupMisses == 5)
-                let jpegData = try await ptpipClient.fetchLiveViewFrame { [weak self] diag in
+                let packet = try await ptpipClient.fetchLiveViewPacket { [weak self] diag in
                     guard shouldLogDiag else { return }
                     Task { @MainActor [weak self] in
                         self?.bluetoothClient.appendLog(diag)
@@ -687,10 +703,23 @@ public final class CanonMonitorController {
                 consecutiveWarmupMisses = 0
                 consecutiveSocketErrors = 0
                 let config = overlayConfig
-                let rendered = await processor.process(jpegData: jpegData, config: config)
+                let rendered = await processor.process(jpegData: packet.jpegData, config: config)
                 if !Task.isCancelled, let img = rendered.image {
                     self.liveFrameImage = img
                     self.isCameraFramePortrait = img.size.height > img.size.width
+                    self.afFrames = packet.afFrames
+                    let nextAFStatus = packet.afFrames.first?.status ?? .inactive
+                    if nextAFStatus == .locked && self.primaryAFStatus != .locked {
+                        focusLockHaptic.impactOccurred()
+                    }
+                    self.primaryAFStatus = nextAFStatus
+                    if !loggedInitialLVSegments || nextAFStatus != lastLoggedAFStatus {
+                        if let summary = packet.diagnosticSummary {
+                            self.bluetoothClient.appendLog(summary)
+                        }
+                        loggedInitialLVSegments = true
+                        lastLoggedAFStatus = nextAFStatus
+                    }
                     self.rgbHistogram = rendered.histogram
                 }
                 frameCount += 1

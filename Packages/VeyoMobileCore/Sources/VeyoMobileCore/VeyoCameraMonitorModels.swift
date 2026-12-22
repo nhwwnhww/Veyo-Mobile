@@ -231,6 +231,44 @@ public enum MonitorLUTSelection: Equatable, Hashable, Sendable {
     }
 }
 
+public enum CameraAFStatus: String, Equatable, Sendable {
+    case inactive
+    case standby
+    case tracking
+    case locked
+    case failed
+
+    public var badgeLabel: String? {
+        switch self {
+        case .inactive: nil
+        case .standby: nil
+        case .tracking: "AF 追焦"
+        case .locked: "AF 合焦"
+        case .failed: "未合焦"
+        }
+    }
+}
+
+public struct CameraAFFrame: Equatable, Sendable {
+    /// Normalized coordinates in [0, 1] relative to the raw sensor LiveView frame.
+    public let normalizedRect: CGRect
+    public let status: CameraAFStatus
+    public let rawStatusCode: UInt32
+    public let isPrimary: Bool
+
+    public init(
+        normalizedRect: CGRect,
+        status: CameraAFStatus,
+        rawStatusCode: UInt32 = 0,
+        isPrimary: Bool = true
+    ) {
+        self.normalizedRect = normalizedRect
+        self.status = status
+        self.rawStatusCode = rawStatusCode
+        self.isPrimary = isPrimary
+    }
+}
+
 public struct MonitorOverlayConfig: Equatable, Sendable {
     public var showGrid: Bool = true
     public var showHistogram: Bool = true
@@ -241,6 +279,8 @@ public struct MonitorOverlayConfig: Equatable, Sendable {
     public var lutSelection: MonitorLUTSelection = .none
     public var lutIntensity: Double = 1.0
     public var isHoldingOriginal: Bool = false
+    /// Show live camera AF focus/tracking box and focus-lock indicator.
+    public var showAFOverlay: Bool = true
     /// Manual extra rotation in 90-degree clockwise steps (0, 1, 2, 3) on top of EXIF orientation.
     public var rotationQuarterTurns: Int = 0
     /// When phone is landscape and camera feed is portrait, center-crop fill by default.

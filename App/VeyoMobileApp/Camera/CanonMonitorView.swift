@@ -270,7 +270,20 @@ struct CanonMonitorView: View {
                             .allowsHitTesting(false)
                     }
 
-                    // Top-Left Active LUT / Orientation / Zoom Badge
+                    // Live Camera AF Focus / Tracking Reticle Overlay
+                    if controller.overlayConfig.showAFOverlay && !controller.afFrames.isEmpty {
+                        monitorAFOverlay(
+                            imageSize: image.size,
+                            viewportSize: size,
+                            shouldCropFill: shouldCropFill
+                        )
+                        .scaleEffect(zoomScale)
+                        .frame(width: size.width, height: size.height)
+                        .clipped()
+                        .allowsHitTesting(false)
+                    }
+
+                    // Top-Left Active AF Lock / LUT / Orientation / Zoom Badge
                     VStack {
                         HStack(alignment: .top) {
                             HStack(spacing: 6) {
@@ -284,6 +297,20 @@ struct CanonMonitorView: View {
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 3)
                                     .background(Color.red.opacity(0.82), in: Capsule())
+                                }
+
+                                if controller.overlayConfig.showAFOverlay, let afLabel = controller.primaryAFStatus.badgeLabel {
+                                    let afColor = afStatusColor(controller.primaryAFStatus)
+                                    HStack(spacing: 4) {
+                                        Circle().fill(afColor).frame(width: 6, height: 6)
+                                        Text(afLabel)
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundStyle(.white)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(afColor.opacity(controller.primaryAFStatus == .locked ? 0.34 : 0.22), in: Capsule())
+                                    .overlay(Capsule().stroke(afColor.opacity(0.9), lineWidth: 0.9))
                                 }
 
                                 if isCameraPortrait {
@@ -771,6 +798,82 @@ struct CanonMonitorView: View {
         }
     }
 
+    private func afStatusColor(_ status: CameraAFStatus) -> Color {
+        switch status {
+        case .locked: Color(red: 0.16, green: 0.88, blue: 0.42)
+        case .tracking: VeyoTheme.accent
+        case .failed: Color.red
+        case .standby: Color.white.opacity(0.85)
+        case .inactive: Color.clear
+        }
+    }
+
+    private func rotatedNormalizedRect(_ rect: CGRect, quarterTurns: Int) -> CGRect {
+        let turns = ((quarterTurns % 4) + 4) % 4
+        switch turns {
+        case 1: // 90° CW
+            return CGRect(x: 1.0 - rect.maxY, y: rect.minX, width: rect.height, height: rect.width)
+        case 2: // 180°
+            return CGRect(x: 1.0 - rect.maxX, y: 1.0 - rect.maxY, width: rect.width, height: rect.height)
+        case 3: // 270° CW
+            return CGRect(x: rect.minY, y: 1.0 - rect.maxX, width: rect.height, height: rect.width)
+        default:
+            return rect
+        }
+    }
+
+    private func monitorAFOverlay(imageSize: CGSize, viewportSize: CGSize, shouldCropFill: Bool) -> some View {
+        let imgW = max(1, imageSize.width)
+        let imgH = max(1, imageSize.height)
+        let scale = shouldCropFill
+            ? max(viewportSize.width / imgW, viewportSize.height / imgH)
+            : min(viewportSize.width / imgW, viewportSize.height / imgH)
+        let drawnW = imgW * scale
+        let drawnH = imgH * scale
+        let originX = (viewportSize.width - drawnW) * 0.5
+        let originY = (viewportSize.height - drawnH) * 0.5
+        let turns = controller.overlayConfig.rotationQuarterTurns
+
+        return Canvas { ctx, _ in
+            for frame in controller.afFrames {
+                let norm = rotatedNormalizedRect(frame.normalizedRect, quarterTurns: turns)
+                let box = CGRect(
+                    x: originX + norm.minX * drawnW,
+                    y: originY + norm.minY * drawnH,
+                    width: max(22, norm.width * drawnW),
+                    height: max(22, norm.height * drawnH)
+                )
+                let color = afStatusColor(frame.status)
+                let corner = min(14, min(box.width, box.height) * 0.28)
+                let lineW: CGFloat = frame.status == .locked ? 2.4 : (frame.isPrimary ? 2.0 : 1.3)
+
+                var brackets = Path()
+                // Top-left
+                brackets.move(to: CGPoint(x: box.minX, y: box.minY + corner))
+                brackets.addLine(to: CGPoint(x: box.minX, y: box.minY))
+                brackets.addLine(to: CGPoint(x: box.minX + corner, y: box.minY))
+                // Top-right
+                brackets.move(to: CGPoint(x: box.maxX - corner, y: box.minY))
+                brackets.addLine(to: CGPoint(x: box.maxX, y: box.minY))
+                brackets.addLine(to: CGPoint(x: box.maxX, y: box.minY + corner))
+                // Bottom-right
+                brackets.move(to: CGPoint(x: box.maxX, y: box.maxY - corner))
+                brackets.addLine(to: CGPoint(x: box.maxX, y: box.maxY))
+                brackets.addLine(to: CGPoint(x: box.maxX - corner, y: box.maxY))
+                // Bottom-left
+                brackets.move(to: CGPoint(x: box.minX + corner, y: box.maxY))
+                brackets.addLine(to: CGPoint(x: box.minX, y: box.maxY))
+                brackets.addLine(to: CGPoint(x: box.minX, y: box.maxY - corner))
+
+                if frame.status == .locked {
+                    ctx.fill(Path(roundedRect: box, cornerRadius: 3), with: .color(color.opacity(0.10)))
+                }
+                ctx.stroke(brackets, with: .color(Color.black.opacity(0.55)), lineWidth: lineW + 1.5)
+                ctx.stroke(brackets, with: .color(color), lineWidth: lineW)
+            }
+        }
+    }
+
     private var monitorGridOverlay: some View {
         GeometryReader { proxy in
             let w = proxy.size.width
@@ -861,6 +964,15 @@ struct CanonMonitorView: View {
                         isActive: controller.overlayConfig.rotationQuarterTurns != 0
                     ) {
                         controller.overlayConfig.rotationQuarterTurns = (controller.overlayConfig.rotationQuarterTurns + 1) % 4
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
+
+                    monitorToolChip(
+                        icon: "viewfinder",
+                        label: "对焦框",
+                        isActive: controller.overlayConfig.showAFOverlay
+                    ) {
+                        controller.overlayConfig.showAFOverlay.toggle()
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     }
 

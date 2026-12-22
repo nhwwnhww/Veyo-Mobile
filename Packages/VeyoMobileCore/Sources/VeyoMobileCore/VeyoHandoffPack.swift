@@ -342,6 +342,7 @@ public struct HandoffPhotoGrade: Codable, Equatable, Sendable {
     public var colorMixer: HandoffColorMixer?
     public var pointColor: HandoffPointColor?
     public var maskCount: Int
+    public var liquify: PhotoLiquifySettings? = nil
 
     public static func from(_ settings: PhotoGradeSettings) -> HandoffPhotoGrade {
         let activeMaskCount = settings.masks.filter { $0.isEnabled && !$0.adjustments.isDefault }.count
@@ -371,7 +372,8 @@ public struct HandoffPhotoGrade: Codable, Equatable, Sendable {
             toneCurve: settings.toneCurve.isDefault ? nil : .from(settings.toneCurve),
             colorMixer: settings.colorMixer.isDefault ? nil : .from(settings.colorMixer),
             pointColor: settings.pointColor.isDefault ? nil : .from(settings.pointColor),
-            maskCount: activeMaskCount
+            maskCount: activeMaskCount,
+            liquify: settings.liquify.isDefault ? nil : settings.liquify
         )
     }
 
@@ -425,6 +427,9 @@ public struct HandoffPhotoGrade: Codable, Equatable, Sendable {
             : .full
         settings.cropAspect = PhotoCropAspectRatio(rawValue: cropAspect) ?? .free
         settings.rotationQuarterTurns = ((rotationQuarterTurns % 4) + 4) % 4
+        if let syncedLiquify = liquify {
+            settings.liquify = syncedLiquify
+        }
         return settings
     }
 }

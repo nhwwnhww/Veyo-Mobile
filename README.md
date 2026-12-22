@@ -23,7 +23,7 @@
 - **Project-First 相册主页**：照片暗房 / 视频工作流双模式筛选、零拷贝 USB-C 外置盘 / 读卡器（`Security-Scoped Bookmark`）与系统相册（`PHAsset`）直读、快速评星、新建相册一键插入今日日期与封面缩略图缓存（`ProjectStore`）。
 - **RAW 照片暗房与自定义预设**：基于原生 `CIRAWFilter` 与 `Vision`，支持基础光影（白平衡 / 色调 / 偏好）、白平衡吸管、4 通道 Tone Curve、8 色相 HSL 混色器、Point Color、AI 蒙版与双模式画笔、自动镜头畸变/色差校正、可拖拽缩放实时 RGB 直方图与溢出警告、人像智能增强及自定义预设库（`PhotoPresetStore`）。
 - **10-bit 视频实时调色**：Metal 实时管线（`MobileVideoMetalRenderer`）、Canon C-Log3 / C-Log2 / Apple Log 色彩空间转换、3D `.cube` LUT 与内置电影 Look、单片段裁剪与多片段缩略图缩放时间线（`Workspace`）、20 套 GPU 实时转场预览、`.CRM` 容器元数据与伴随代理适配及 Rec.709 硬件导出（`MobileVideoExporter`）。
-- **多端局域网协同同步（VSP v3 / `_veyo-sync._tcp`）**：与 macOS Veyo、Windows Veyo 字节级互通的多设备同步中心（静默 Bonjour 发现、持久化流式传输与字段级合并、一键推送 `.veyopack` 编辑包、向桌面端直传原片、从桌面端拉取 2048px 轻量预览图及自定义预设双向合并）。
+- **多端局域网协同同步（VSP v3 / `_veyo-sync._tcp`）**：与 macOS Veyo、Windows Veyo 字节级互通的多设备同步中心（静默 Bonjour 发现、持久化流式传输与字段级合并、一键推送 `.veyopack` 编辑包——含非破坏性液化 `liquify` 参数双向同步、向桌面端直传原片、从桌面端拉取 2048px 轻量预览图及自定义预设双向合并）。
 
 ## Veyo 三端生态
 

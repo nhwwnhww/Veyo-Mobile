@@ -570,6 +570,19 @@ struct CanonMonitorView: View {
                     VStack(spacing: 10) {
                         ProgressView()
                             .tint(VeyoTheme.accent)
+                        if controller.transportMode != .ptpip {
+                            Button {
+                                controller.connectPTPIPAfterWiFiJoin(host: "192.168.1.2", port: 15740)
+                            } label: {
+                                Label("已连相机 Wi-Fi (EOS Utility) → 立即 PTP/IP 取景", systemImage: "wifi")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(VeyoTheme.onAccent)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 9)
+                                    .background(VeyoTheme.accent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
                         if controller.bluetoothClient.connectedDeviceID != nil {
                             Button {
                                 controller.bluetoothClient.requestWiFiCredentialsRefresh()
@@ -585,29 +598,44 @@ struct CanonMonitorView: View {
                         }
                     }
                 } else {
-                    HStack(spacing: 10) {
-                        Button {
-                            isShowingConnectionSheet = true
-                        } label: {
-                            Label("蓝牙 / Wi-Fi 连接相机", systemImage: "dot.radiowaves.left.and.right")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(VeyoTheme.onAccent)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 10)
-                                .background(VeyoTheme.accent, in: Capsule())
+                    VStack(spacing: 10) {
+                        HStack(spacing: 10) {
+                            Button {
+                                isShowingConnectionSheet = true
+                            } label: {
+                                Label("蓝牙 / Wi-Fi 连接相机", systemImage: "dot.radiowaves.left.and.right")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(VeyoTheme.onAccent)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 10)
+                                    .background(VeyoTheme.accent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                controller.applyPreset(CameraMonitorPresetProfile.defaults.last!)
+                                controller.connect()
+                            } label: {
+                                Label("模拟 C-Log3 信号", systemImage: "wand.and.rays")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .background(Color.white.opacity(0.14), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
 
                         Button {
-                            controller.applyPreset(CameraMonitorPresetProfile.defaults.last!)
-                            controller.connect()
+                            controller.connectPTPIPAfterWiFiJoin(host: "192.168.1.2", port: 15740)
                         } label: {
-                            Label("模拟 C-Log3 信号", systemImage: "wand.and.rays")
-                                .font(.subheadline.weight(.semibold))
+                            Label("已连 EOS Utility Wi-Fi → 立即 PTP/IP 取景", systemImage: "antenna.radiowaves.left.and.right")
+                                .font(.caption.weight(.semibold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                .background(Color.white.opacity(0.14), in: Capsule())
+                                .padding(.vertical, 8)
+                                .background(Color.white.opacity(0.10), in: Capsule())
+                                .overlay(Capsule().stroke(VeyoTheme.accent.opacity(0.55), lineWidth: 0.9))
                         }
                         .buttonStyle(.plain)
                     }

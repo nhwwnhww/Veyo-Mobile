@@ -276,7 +276,8 @@ public final class CanonMonitorController {
         self.authUsername = UserDefaults.standard.string(forKey: Self.savedAuthUserKey) ?? ""
 
         self.bluetoothClient.onConnectionStateChange = { [weak self] state in
-            self?.connectionState = state
+            guard let self, self.transportMode == .bluetooth else { return }
+            self.connectionState = state
         }
         self.bluetoothClient.onStatusToast = { [weak self] message in
             self?.showToast(message)
@@ -304,11 +305,16 @@ public final class CanonMonitorController {
         UserDefaults.standard.set(authUsername, forKey: Self.savedAuthUserKey)
     }
 
-    /// Called automatically when entering Monitor: requests Bluetooth permission if needed
-    /// and silently reconnects to the last paired Canon camera.
+    /// Called automatically when entering Monitor: if already on Canon camera Wi-Fi (192.168.1.x,
+    /// e.g. EOS Utility mode), immediately connect via PTP/IP instead of blocking on BLE.
     public func startAutoConnectIfPossible() {
         guard !connectionState.isConnected, !connectionState.isConnecting else { return }
-        if bluetoothClient.hasSavedDevice || transportMode == .bluetooth {
+        if CanonPTPIPClient.isOnCameraWiFiSubnet() {
+            showToast("检测到已连入相机 Wi-Fi，自动启动 PTP/IP 取景…")
+            connectPTPIPAfterWiFiJoin(host: "192.168.1.2", port: 15740)
+            return
+        }
+        if transportMode == .bluetooth || (bluetoothClient.hasSavedDevice && transportMode != .ptpip && transportMode != .ccapi) {
             transportMode = .bluetooth
             bluetoothClient.autoReconnectOnAppear()
         }
@@ -322,12 +328,22 @@ public final class CanonMonitorController {
     }
 
     public func handleAppBecameActive() {
-        guard awaitingWiFiReturnForPTPIP else { return }
-        awaitingWiFiReturnForPTPIP = false
-        showToast("已返回微影，正在等待 Wi-Fi 路由并建立 PTP/IP 取景…")
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(900))
-            self?.connectPTPIPAfterWiFiJoin()
+        if awaitingWiFiReturnForPTPIP {
+            awaitingWiFiReturnForPTPIP = false
+            showToast("已返回微影，正在等待 Wi-Fi 路由并建立 PTP/IP 取景…")
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(900))
+                self?.connectPTPIPAfterWiFiJoin()
+            }
+            return
+        }
+        let isSpinningBLE = (transportMode == .bluetooth && connectionState.isConnecting)
+        if (!connectionState.isConnected && !connectionState.isConnecting) || isSpinningBLE {
+            if CanonPTPIPClient.isOnCameraWiFiSubnet() {
+                bluetoothClient.stopScanning()
+                showToast("检测到相机 Wi-Fi (192.168.1.x)，正在直连 PTP/IP…")
+                connectPTPIPAfterWiFiJoin(host: "192.168.1.2", port: 15740)
+            }
         }
     }
 
@@ -450,6 +466,7 @@ public final class CanonMonitorController {
     }
 
     public func connectPTPIPAfterWiFiJoin(host: String? = nil, port: Int = 15740) {
+        bluetoothClient.stopScanning()
         transportMode = .ptpip
         hostAddress = host ?? bluetoothClient.discoveredCameraIP
         portNumber = port

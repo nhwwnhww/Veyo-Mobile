@@ -897,6 +897,11 @@ public actor CanonPTPIPClient {
 
     public init() {}
 
+    public static func isOnCameraWiFiSubnet() -> Bool {
+        guard let ip = NetworkInterfaceHelper.localWiFiIPv4Address() else { return false }
+        return ip.hasPrefix("192.168.1.")
+    }
+
     private func runSocketIO<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
             ioQueue.async {

@@ -51,6 +51,7 @@ struct PhotoDevelopView: View {
     @State private var boxSelectStartPoint: CGPoint?
     @State private var boxSelectCurrentPoint: CGPoint?
     @State private var isShowingSavePresetAlert: Bool = false
+    @State private var isShowingLiquifyStudio: Bool = false
     @State private var newPresetName: String = ""
     @State private var renamingMaskID: UUID?
     @State private var renamingMaskText: String = ""
@@ -102,6 +103,9 @@ struct PhotoDevelopView: View {
                 boxSelectStartPoint = nil
                 boxSelectCurrentPoint = nil
             }
+        }
+        .fullScreenCover(isPresented: $isShowingLiquifyStudio) {
+            PhotoLiquifyView(viewModel: viewModel)
         }
         .onChange(of: viewModel.brushStyle) { _, _ in
             brushCursorPoint = nil
@@ -896,6 +900,11 @@ struct PhotoDevelopView: View {
                 DevelopCollapsedToolbar(
                     items: photoToolbarItems(isEditingAvailable: isEditingAvailable),
                     onSelect: { id in
+                        if id == "liquify" {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            isShowingLiquifyStudio = true
+                            return
+                        }
                         guard let mode = PhotoDeckMode(rawValue: id) else { return }
                         selectPhotoDeckMode(mode)
                         withAnimation(.developPanelSpring) {
@@ -962,6 +971,13 @@ struct PhotoDevelopView: View {
                 title: "遮罩",
                 icon: "wand.and.stars",
                 isModified: !viewModel.photoGrade.masks.isEmpty,
+                isDisabled: !isEditingAvailable
+            ),
+            DevelopToolbarItem(
+                id: "liquify",
+                title: "液化",
+                icon: "waveform.path",
+                isModified: viewModel.photoGrade.hasLiquifyAdjustments,
                 isDisabled: !isEditingAvailable
             ),
             DevelopToolbarItem(

@@ -124,6 +124,7 @@ public final class PhotoEngine: @unchecked Sendable {
     private let autoEnhancer = PhotoAutoEnhancer()
     private let portraitAnalyzer = PhotoPortraitAnalyzer()
     private let lensCorrectionProcessor = PhotoLensCorrectionProcessor()
+    private let liquifyProcessor = PhotoLiquifyProcessor()
     private let clippingOverlayProcessor = PhotoClippingOverlayProcessor()
     private let whiteBalanceSolver = PhotoWhiteBalanceSolver()
 
@@ -1001,6 +1002,11 @@ public final class PhotoEngine: @unchecked Sendable {
             if !cropRect.isNull && cropRect.width >= 2 && cropRect.height >= 2 {
                 image = normalizeOrigin(image.cropped(to: cropRect))
             }
+        }
+
+        // 6. Non-destructive GPU Liquify (operates in final display space so preview & full-res export match 1:1)
+        if applyColorAdjustments && !grade.liquify.isDefault {
+            image = normalizeOrigin(liquifyProcessor.apply(to: image, settings: grade.liquify))
         }
 
         return image

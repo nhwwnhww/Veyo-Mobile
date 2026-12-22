@@ -4083,6 +4083,38 @@ public final class DarkroomViewModel {
         schedulePersistActiveProject()
     }
 
+    public func applyPhotoLiquify(_ settings: PhotoLiquifySettings) {
+        photoGrade.liquify = settings
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    /// Renders the currently developed photo WITHOUT existing liquify strokes so the Liquify Studio
+    /// can apply draft strokes live at 60-120fps without double-warping.
+    public func renderBasePhotoForLiquify() -> UIImage? {
+        guard let proxy = activePhotoProxy else {
+            return activePhotoPreviewImage
+        }
+        var baseGrade = photoGrade
+        baseGrade.liquify = .default
+        if let cg = photoEngine.renderPreviewCGImage(
+            proxy: proxy,
+            grade: baseGrade,
+            showOriginal: false,
+            applyCrop: true,
+            maskImages: activeMaskImages,
+            overlayMaskLayerID: nil,
+            visualizeRangeSwatchID: nil,
+            refineSmartBrushEdges: true
+        ) {
+            return UIImage(cgImage: cg)
+        }
+        return activePhotoPreviewImage
+    }
+
     // MARK: - Photo Presets & Smart Auto-Enhance
 
     private func resolvePresetRecipe(for presetID: String?) -> PhotoPresetRecipe? {

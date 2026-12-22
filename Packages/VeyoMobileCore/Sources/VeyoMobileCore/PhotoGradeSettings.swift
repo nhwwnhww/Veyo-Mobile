@@ -835,6 +835,7 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
     public var activePresetID: String?
     public var presetIntensity: Double
     public var lensCorrection: PhotoLensCorrectionSettings
+    public var liquify: PhotoLiquifySettings
 
     public static let `default` = PhotoGradeSettings()
 
@@ -864,7 +865,8 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         isMonochrome: Bool = false,
         activePresetID: String? = nil,
         presetIntensity: Double = 1.0,
-        lensCorrection: PhotoLensCorrectionSettings = .default
+        lensCorrection: PhotoLensCorrectionSettings = .default,
+        liquify: PhotoLiquifySettings = .default
     ) {
         self.exposure = exposure
         self.contrast = contrast
@@ -892,6 +894,7 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         self.activePresetID = activePresetID
         self.presetIntensity = min(max(presetIntensity, 0.0), 1.0)
         self.lensCorrection = lensCorrection
+        self.liquify = liquify
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -921,6 +924,7 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         case activePresetID
         case presetIntensity
         case lensCorrection
+        case liquify
     }
 
     public init(from decoder: Decoder) throws {
@@ -955,6 +959,7 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         let rawIntensity = try container.decodeIfPresent(Double.self, forKey: .presetIntensity) ?? 1.0
         self.presetIntensity = min(max(rawIntensity, 0.0), 1.0)
         self.lensCorrection = try container.decodeIfPresent(PhotoLensCorrectionSettings.self, forKey: .lensCorrection) ?? .default
+        self.liquify = try container.decodeIfPresent(PhotoLiquifySettings.self, forKey: .liquify) ?? .default
     }
 
     public var hasBasicAdjustments: Bool {
@@ -1001,6 +1006,10 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         !lensCorrection.isDefault
     }
 
+    public var hasLiquifyAdjustments: Bool {
+        !liquify.isDefault
+    }
+
     public var isDefault: Bool {
         !hasBasicAdjustments &&
         !hasCropOrRotation &&
@@ -1009,7 +1018,8 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         colorMixer.isDefault &&
         pointColor.isDefault &&
         !hasAtmosphereAdjustments &&
-        !hasLensCorrectionAdjustments
+        !hasLensCorrectionAdjustments &&
+        !hasLiquifyAdjustments
     }
 
     public var isEdited: Bool {
@@ -1108,11 +1118,109 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         lensCorrection.reset()
     }
 
+    public mutating func resetLiquify() {
+        liquify.reset()
+    }
+
     public mutating func resetAll() {
         resetColorAndAtmosphere()
         resetCrop()
         resetMasks()
         resetLensCorrection()
+        resetLiquify()
+    }
+}
+
+// MARK: - Non-Destructive Liquify Settings (Manual Brush + Forward-Compatible Auto Face/Body)
+
+public enum PhotoLiquifyToolKind: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case push
+    case pinch
+    case bloat
+    case restore
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .push: return "推拉"
+        case .pinch: return "收缩"
+        case .bloat: return "膨胀"
+        case .restore: return "还原"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .push: return "hand.draw"
+        case .pinch: return "arrow.down.right.and.arrow.up.left"
+        case .bloat: return "arrow.up.left.and.arrow.down.right"
+        case .restore: return "eraser"
+        }
+    }
+}
+
+public struct PhotoLiquifyPoint: Codable, Hashable, Sendable {
+    /// Normalized `[0, 1]` X coordinate in top-left display space.
+    public var x: Double
+    /// Normalized `[0, 1]` Y coordinate in top-left display space.
+    public var y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = min(max(x, 0.0), 1.0)
+        self.y = min(max(y, 0.0), 1.0)
+    }
+}
+
+public struct PhotoLiquifyStroke: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var tool: PhotoLiquifyToolKind
+    public var points: [PhotoLiquifyPoint]
+    /// Brush radius normalized to the shorter image dimension (`0.02...0.30`).
+    public var radius: Double
+    /// Brush intensity (`0.05...1.0`).
+    public var strength: Double
+
+    public init(
+        id: UUID = UUID(),
+        tool: PhotoLiquifyToolKind,
+        points: [PhotoLiquifyPoint],
+        radius: Double = 0.10,
+        strength: Double = 0.55
+    ) {
+        self.id = id
+        self.tool = tool
+        self.points = points
+        self.radius = min(max(radius, 0.02), 0.30)
+        self.strength = min(max(strength, 0.05), 1.0)
+    }
+}
+
+public struct PhotoLiquifySettings: Codable, Hashable, Sendable {
+    public var isEnabled: Bool
+    public var strokes: [PhotoLiquifyStroke]
+    /// Reserved for Phase 3 background-line protection via person segmentation.
+    public var protectBackground: Bool
+
+    public static let `default` = PhotoLiquifySettings()
+
+    public init(
+        isEnabled: Bool = true,
+        strokes: [PhotoLiquifyStroke] = [],
+        protectBackground: Bool = false
+    ) {
+        self.isEnabled = isEnabled
+        self.strokes = strokes
+        self.protectBackground = protectBackground
+    }
+
+    public var isDefault: Bool {
+        !isEnabled || strokes.isEmpty
+    }
+
+    public mutating func reset() {
+        strokes.removeAll()
+        isEnabled = true
     }
 }
 

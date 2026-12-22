@@ -7,8 +7,18 @@ import UniformTypeIdentifiers
 import VeyoMobileCore
 import Vision
 
+private struct LiquifyMetalUniforms {
+    var fullOrigin: SIMD2<Float>
+    var fullSize: SIMD2<Float>
+    var inputOrigin: SIMD2<Float>
+    var inputSize: SIMD2<Float>
+    var outputOrigin: SIMD2<Float>
+    var outputSize: SIMD2<Float>
+}
+
 /// GPU-accelerated single-pass Metal `CIImageProcessorKernel` that warps an input image
 /// using a pre-composed 2D normalized source-UV lookup field (`RG32Float`).
+/// Handles arbitrary CoreImage sub-region tiles and Metal texture-pool padding with exact 1:1 coordinate fidelity.
 private final class LiquifyMetalProcessorKernel: CIImageProcessorKernel {
     private static let lock = NSLock()
     private static nonisolated(unsafe) var cachedPipeline: MTLComputePipelineState?
@@ -18,25 +28,62 @@ private final class LiquifyMetalProcessorKernel: CIImageProcessorKernel {
     #include <metal_stdlib>
     using namespace metal;
 
+    struct LiquifyMetalUniforms {
+        float2 fullOrigin;
+        float2 fullSize;
+        float2 inputOrigin;
+        float2 inputSize;
+        float2 outputOrigin;
+        float2 outputSize;
+    };
+
     kernel void liquify_warp(
         texture2d<float, access::sample> inTex [[texture(0)]],
         texture2d<float, access::sample> fieldTex [[texture(1)]],
         texture2d<float, access::write> outTex [[texture(2)]],
+        constant LiquifyMetalUniforms &u [[buffer(0)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
-        uint outW = outTex.get_width();
-        uint outH = outTex.get_height();
+        uint outW = min(outTex.get_width(), uint(ceil(u.outputSize.x)));
+        uint outH = min(outTex.get_height(), uint(ceil(u.outputSize.y)));
         if (gid.x >= outW || gid.y >= outH) {
+            return;
+        }
+
+        // Metal textures backing CIImageProcessorInput/Output have row 0 at CoreImage maxY.
+        float px = u.outputOrigin.x + float(gid.x) + 0.5f;
+        float py = u.outputOrigin.y + u.outputSize.y - float(gid.y) - 0.5f;
+        if (px < u.fullOrigin.x || px >= u.fullOrigin.x + u.fullSize.x ||
+            py < u.fullOrigin.y || py >= u.fullOrigin.y + u.fullSize.y) {
+            outTex.write(float4(0.0f), gid);
             return;
         }
 
         constexpr sampler linearSampler(coord::normalized, filter::linear, address::clamp_to_edge);
 
-        float2 uv = (float2(gid) + 0.5f) / float2(float(outW), float(outH));
-        float2 srcUV = fieldTex.sample(linearSampler, uv).rg;
+        // Top-left Y-down normalized UV in full image space (matching fieldTex & SwiftUI/Vision).
+        float2 fullUV = float2(
+            (px - u.fullOrigin.x) / max(1.0f, u.fullSize.x),
+            (u.fullOrigin.y + u.fullSize.y - py) / max(1.0f, u.fullSize.y)
+        );
+        fullUV = clamp(fullUV, float2(0.0f), float2(1.0f));
+
+        float2 srcUV = fieldTex.sample(linearSampler, fullUV).rg;
         srcUV = clamp(srcUV, float2(0.0f), float2(1.0f));
 
-        float4 color = inTex.sample(linearSampler, srcUV);
+        // Map top-left normalized srcUV back to CoreImage coordinates, then into inTex local pixels.
+        float srcCIX = u.fullOrigin.x + srcUV.x * u.fullSize.x;
+        float srcCIY = u.fullOrigin.y + (1.0f - srcUV.y) * u.fullSize.y;
+        float inLocalX = clamp(srcCIX - u.inputOrigin.x, 0.5f, max(0.5f, u.inputSize.x - 0.5f));
+        float inLocalY = clamp(u.inputOrigin.y + u.inputSize.y - srcCIY, 0.5f, max(0.5f, u.inputSize.y - 0.5f));
+
+        float2 inTexDims = float2(float(inTex.get_width()), float(inTex.get_height()));
+        float2 inTexCoord = float2(
+            inLocalX / max(1.0f, inTexDims.x),
+            inLocalY / max(1.0f, inTexDims.y)
+        );
+
+        float4 color = inTex.sample(linearSampler, inTexCoord);
         outTex.write(color, gid);
     }
     """
@@ -68,6 +115,9 @@ private final class LiquifyMetalProcessorKernel: CIImageProcessorKernel {
         arguments: [String: Any]?,
         outputRect: CGRect
     ) -> CGRect {
+        if let fullExtentVec = arguments?["fullExtent"] as? CIVector {
+            return fullExtentVec.cgRectValue
+        }
         if let fullExtent = arguments?["extent"] as? CGRect {
             return fullExtent
         }
@@ -89,6 +139,15 @@ private final class LiquifyMetalProcessorKernel: CIImageProcessorKernel {
               gridW >= 2, gridH >= 2,
               fieldData.count == gridW * gridH * 2 * MemoryLayout<Float>.size else {
             return
+        }
+
+        let fullRect: CGRect
+        if let vec = arguments?["fullExtent"] as? CIVector {
+            fullRect = vec.cgRectValue
+        } else if let rect = arguments?["extent"] as? CGRect {
+            fullRect = rect
+        } else {
+            fullRect = output.region
         }
 
         let device = cmdBuf.device
@@ -114,15 +173,27 @@ private final class LiquifyMetalProcessorKernel: CIImageProcessorKernel {
             }
         }
 
+        var uniforms = LiquifyMetalUniforms(
+            fullOrigin: SIMD2<Float>(Float(fullRect.origin.x), Float(fullRect.origin.y)),
+            fullSize: SIMD2<Float>(Float(max(1.0, fullRect.width)), Float(max(1.0, fullRect.height))),
+            inputOrigin: SIMD2<Float>(Float(input.region.origin.x), Float(input.region.origin.y)),
+            inputSize: SIMD2<Float>(Float(max(1.0, input.region.width)), Float(max(1.0, input.region.height))),
+            outputOrigin: SIMD2<Float>(Float(output.region.origin.x), Float(output.region.origin.y)),
+            outputSize: SIMD2<Float>(Float(max(1.0, output.region.width)), Float(max(1.0, output.region.height)))
+        )
+
         let pipelineState = try pipeline(for: device)
         guard let encoder = cmdBuf.makeComputeCommandEncoder() else { return }
         encoder.setComputePipelineState(pipelineState)
         encoder.setTexture(inTex, index: 0)
         encoder.setTexture(fieldTex, index: 1)
         encoder.setTexture(outTex, index: 2)
+        encoder.setBytes(&uniforms, length: MemoryLayout<LiquifyMetalUniforms>.stride, index: 0)
 
+        let dispatchW = max(1, min(outTex.width, Int(ceil(output.region.width))))
+        let dispatchH = max(1, min(outTex.height, Int(ceil(output.region.height))))
         let threadsPerGroup = MTLSize(width: 16, height: 16, depth: 1)
-        let threadsPerGrid = MTLSize(width: outTex.width, height: outTex.height, depth: 1)
+        let threadsPerGrid = MTLSize(width: dispatchW, height: dispatchH, depth: 1)
         encoder.dispatchThreads(threadsPerGrid, threadsPerThreadgroup: threadsPerGroup)
         encoder.endEncoding()
     }
@@ -135,7 +206,25 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
     private let gridSize: Int
 
     public init(gridSize: Int = 224) {
-        self.gridSize = max(64, min(gridSize, 320))
+        self.gridSize = max(64, min(gridSize, 512))
+    }
+
+    /// Choose a high-enough UV warp grid resolution so even small faces in wide group photos
+    /// receive crisp, undamped sub-feature warps (eyes, nose wings, jawline) matching macOS 1:1.
+    private func resolvedGridSize(for settings: PhotoLiquifySettings) -> Int {
+        var effective = gridSize
+        let activeFaces = settings.faceAdjustments.filter { !$0.isDefault }
+        if !activeFaces.isEmpty {
+            let minFaceDim = activeFaces.map { min($0.boxWidth, $0.boxHeight) }.min() ?? 0.25
+            if minFaceDim < 0.12 {
+                effective = max(effective, 512)
+            } else if minFaceDim < 0.22 {
+                effective = max(effective, 384)
+            } else {
+                effective = max(effective, 320)
+            }
+        }
+        return max(64, min(effective, 512))
     }
 
     public func apply(
@@ -149,13 +238,14 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
             return inputImage
         }
 
+        let effectiveGridSize = resolvedGridSize(for: settings)
         let needsPersonMask = settings.protectBackground || settings.bodyAdjustments.contains { $0.hasLegs && $0.elongateLegs > 0.01 }
         let resolvedMask: [Float]?
         if needsPersonMask {
-            if let provided = personMask, provided.count == gridSize * gridSize {
+            if let provided = personMask, provided.count == effectiveGridSize * effectiveGridSize {
                 resolvedMask = provided
             } else {
-                resolvedMask = PhotoLiquifyPersonMaskGenerator().generateMask(from: inputImage, gridSize: gridSize)
+                resolvedMask = PhotoLiquifyPersonMaskGenerator().generateMask(from: inputImage, gridSize: effectiveGridSize)
             }
         } else {
             resolvedMask = nil
@@ -165,11 +255,12 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
         let (fieldData, gridW, gridH) = buildWarpField(
             settings: settings,
             aspectRatio: aspect,
-            personMask: resolvedMask
+            personMask: resolvedMask,
+            gridSize: effectiveGridSize
         )
 
         let args: [String: Any] = [
-            "extent": extent,
+            "fullExtent": CIVector(cgRect: extent),
             "fieldData": fieldData,
             "gridW": gridW,
             "gridH": gridH
@@ -190,10 +281,11 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
     private func buildWarpField(
         settings: PhotoLiquifySettings,
         aspectRatio: Double,
-        personMask: [Float]?
+        personMask: [Float]?,
+        gridSize effectiveGridSize: Int
     ) -> (Data, Int, Int) {
-        let gW = gridSize
-        let gH = gridSize
+        let gW = effectiveGridSize
+        let gH = effectiveGridSize
         let count = gW * gH
 
         // Aspect scaling so brush circles are geometrically round in pixel space
@@ -590,7 +682,7 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
         let cV = face.faceCenter.y
         let fR = max(0.015, face.faceRadius)
 
-        // 1. Small Face (subtle head-to-shoulder proportion refinement)
+        // 1. Small Face (head-to-shoulder proportion refinement, visible from slider 10+ yet clean at 100)
         if face.smallFace > 0.01 {
             let curve = aestheticCurve(face.smallFace)
             applyRadialStamp(
@@ -600,8 +692,8 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
                 gH: gH,
                 centerU: cU,
                 centerV: cV,
-                radius: fR * 1.18,
-                strength: curve * 0.24,
+                radius: fR * 1.20,
+                strength: curve * 0.56,
                 isPinch: true,
                 scaleX: scaleX,
                 scaleY: scaleY
@@ -611,8 +703,8 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
         // 2. Slim Face (anatomical lower-cheek & masseter contour inward, preserving cheekbones/ears)
         if face.slimFace > 0.01 {
             let curve = aestheticCurve(face.slimFace)
-            let cheekRadius = max(0.015, fR * 0.58)
-            let midRadius = max(0.013, fR * 0.48)
+            let cheekRadius = max(0.012, fR * 0.62)
+            let midRadius = max(0.010, fR * 0.52)
             let pairs: [(PhotoLiquifyPoint, PhotoLiquifyPoint)] = [
                 (face.leftCheek, face.leftJaw),
                 (face.rightCheek, face.rightJaw)
@@ -627,8 +719,8 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
                     gH: gH,
                     centerU: ku,
                     centerV: kv,
-                    deltaU: (cU - ku) * 0.088 * curve,
-                    deltaV: (cV - kv) * 0.088 * curve * 0.18,
+                    deltaU: (cU - ku) * 0.21 * curve,
+                    deltaV: (cV - kv) * 0.21 * curve * 0.20,
                     radius: cheekRadius,
                     strength: 1.0,
                     scaleX: scaleX,
@@ -644,8 +736,8 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
                     gH: gH,
                     centerU: mu,
                     centerV: mv,
-                    deltaU: (cU - mu) * 0.055 * curve,
-                    deltaV: (cV - mv) * 0.055 * curve * 0.16,
+                    deltaU: (cU - mu) * 0.135 * curve,
+                    deltaV: (cV - mv) * 0.135 * curve * 0.18,
                     radius: midRadius,
                     strength: 1.0,
                     scaleX: scaleX,
@@ -657,8 +749,8 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
         // 3. Jawline / V-Chin (refined jaw-angle taper + gentle chin lift without sharp cone chin)
         if face.jawline > 0.01 {
             let curve = aestheticCurve(face.jawline)
-            let jawRadius = max(0.014, fR * 0.50)
-            let pullFactor = 0.082 * curve
+            let jawRadius = max(0.011, fR * 0.54)
+            let pullFactor = 0.195 * curve
             for jaw in [face.leftJaw, face.rightJaw] {
                 let ju = jaw.x
                 let jv = jaw.y
@@ -686,19 +778,19 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
                 gH: gH,
                 centerU: chU,
                 centerV: chV,
-                deltaU: (cU - chU) * 0.024 * curve,
-                deltaV: (cV - chV) * 0.030 * curve,
-                radius: max(0.012, fR * 0.40),
+                deltaU: (cU - chU) * 0.062 * curve,
+                deltaV: (cV - chV) * 0.075 * curve,
+                radius: max(0.010, fR * 0.44),
                 strength: 1.0,
                 scaleX: scaleX,
                 scaleY: scaleY
             )
         }
 
-        // 4. Enlarge Eyes (aesthetic subtle +3%...+11% brightening without warping eyebrows/bridge)
+        // 4. Enlarge Eyes (clearly visible brightening from 10+, anatomically smooth up to 100)
         if face.eyeEnlarge > 0.01 {
             let curve = aestheticCurve(face.eyeEnlarge)
-            let eR = max(0.008, face.eyeRadius * 1.38)
+            let eR = max(0.009, face.eyeRadius * 1.48)
             for eye in [face.leftEye, face.rightEye] {
                 applyRadialStamp(
                     field: &field,
@@ -708,7 +800,7 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
                     centerU: eye.x,
                     centerV: eye.y,
                     radius: eR,
-                    strength: curve * 0.34,
+                    strength: curve * 0.86,
                     isPinch: false,
                     scaleX: scaleX,
                     scaleY: scaleY
@@ -721,8 +813,8 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
             let curve = aestheticCurve(face.slimNose)
             let nCenterU = face.noseCenter.x
             let nCenterV = face.noseCenter.y
-            let nR = max(0.008, fR * 0.19)
-            let pull = 0.125 * curve
+            let nR = max(0.009, fR * 0.24)
+            let pull = 0.26 * curve
             for wing in [face.leftNose, face.rightNose] {
                 let wu = wing.x
                 let wv = wing.y

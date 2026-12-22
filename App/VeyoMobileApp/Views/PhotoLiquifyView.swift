@@ -129,12 +129,13 @@ struct PhotoLiquifyView: View {
     @State private var isAdjustingBrushSize = false
     @State private var isComparingOriginal = false
 
-    // Zoom & pan state (1x...6x) for precision face/detail work
+    // Zoom & pan state (1x...7.5x) for precision face/detail work
     @State private var zoomScale: CGFloat = 1.0
     @State private var lastZoomScale: CGFloat = 1.0
     @State private var panOffset: CGSize = .zero
     @State private var lastPanOffset: CGSize = .zero
     @State private var isPanningMode = false
+    @State private var isFocusZoomActive = false
 
     private let gridSize = 224
     private let processor = PhotoLiquifyProcessor(gridSize: 224)
@@ -612,6 +613,36 @@ struct PhotoLiquifyView: View {
                     .padding(.horizontal, 10)
                     .padding(.bottom, 10)
                 }
+            }
+            .onChange(of: selectedFaceID) { _, newID in
+                guard isFocusZoomActive, activeTab == .autoFace, zoomScale > 1.05 else { return }
+                guard let newID,
+                      let face = draftSettings.faceAdjustments.first(where: { $0.id == newID }) else {
+                    return
+                }
+                focusOnNormalizedRect(
+                    centerX: face.faceCenter.x,
+                    centerY: face.faceCenter.y,
+                    boxWidth: face.boxWidth,
+                    targetFill: 0.42,
+                    stageSize: stageSize,
+                    fitRect: fitRect
+                )
+            }
+            .onChange(of: selectedBodyID) { _, newID in
+                guard isFocusZoomActive, activeTab == .autoBody, zoomScale > 1.05 else { return }
+                guard let newID,
+                      let body = draftSettings.bodyAdjustments.first(where: { $0.id == newID }) else {
+                    return
+                }
+                focusOnNormalizedRect(
+                    centerX: body.torsoCenter.x,
+                    centerY: body.boxY + body.boxHeight * 0.5,
+                    boxWidth: body.boxWidth,
+                    targetFill: 0.55,
+                    stageSize: stageSize,
+                    fitRect: fitRect
+                )
             }
             .contentShape(Rectangle())
             .gesture(
@@ -1333,13 +1364,14 @@ struct PhotoLiquifyView: View {
         stageSize: CGSize,
         fitRect: CGRect
     ) {
-        let boxPxW = max(24, CGFloat(boxWidth) * fitRect.width)
-        let targetZoom = min(max((stageSize.width * targetFill) / boxPxW, 1.8), 5.5)
+        let boxPxW = max(16, CGFloat(boxWidth) * fitRect.width)
+        let targetZoom = min(max((stageSize.width * targetFill) / boxPxW, 1.8), 7.5)
         let stageX = fitRect.minX + CGFloat(centerX) * fitRect.width
         let stageY = fitRect.minY + CGFloat(centerY) * fitRect.height
         let dx = (stageSize.width * 0.5 - stageX) * targetZoom
         let dy = (stageSize.height * 0.5 - stageY) * targetZoom
 
+        isFocusZoomActive = true
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
             zoomScale = targetZoom
@@ -1350,6 +1382,7 @@ struct PhotoLiquifyView: View {
     }
 
     private func resetViewport() {
+        isFocusZoomActive = false
         withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
             zoomScale = 1.0
             lastZoomScale = 1.0

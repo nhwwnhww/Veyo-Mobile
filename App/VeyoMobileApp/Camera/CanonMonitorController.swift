@@ -49,28 +49,48 @@ private actor MonitorImageProcessor {
 
     func process(
         jpegData: Data,
-        config: MonitorOverlayConfig
+        config: MonitorOverlayConfig,
+        computeHistogram shouldComputeHistogram: Bool = true
     ) -> MonitorFrameRenderOutput {
+        let needsGPUFilters = (!config.isHoldingOriginal && config.lutSelection.isActive)
+            || config.showFocusPeaking
+            || config.showZebra
+            || (config.rotationQuarterTurns % 4 != 0)
+
+        // Fast path: when no GPU LUT/peaking/zebra/rotation filters are active, decode directly via hardware ImageIO
+        if !needsGPUFilters, let directImage = UIImage(data: jpegData) {
+            let histogram: MonitorRGBHistogram
+            if config.showHistogram && shouldComputeHistogram,
+               let ci = CIImage(data: jpegData, options: [.applyOrientationProperty: true]) {
+                histogram = computeHistogram(from: ci, bins: 48)
+            } else {
+                histogram = .empty
+            }
+            return MonitorFrameRenderOutput(image: directImage, histogram: histogram)
+        }
+
         if let orientedCI = CIImage(data: jpegData, options: [.applyOrientationProperty: true]) {
-            return process(ciImage: orientedCI, fallbackCGImage: nil, config: config)
+            return process(ciImage: orientedCI, fallbackCGImage: nil, config: config, computeHistogram: shouldComputeHistogram)
         }
         if let uiImg = UIImage(data: jpegData), let cg = uiImg.cgImage {
-            return process(sourceCGImage: cg, config: config)
+            return process(sourceCGImage: cg, config: config, computeHistogram: shouldComputeHistogram)
         }
         return MonitorFrameRenderOutput(image: nil, histogram: .empty)
     }
 
     func process(
         sourceCGImage: CGImage,
-        config: MonitorOverlayConfig
+        config: MonitorOverlayConfig,
+        computeHistogram shouldComputeHistogram: Bool = true
     ) -> MonitorFrameRenderOutput {
-        process(ciImage: CIImage(cgImage: sourceCGImage), fallbackCGImage: sourceCGImage, config: config)
+        process(ciImage: CIImage(cgImage: sourceCGImage), fallbackCGImage: sourceCGImage, config: config, computeHistogram: shouldComputeHistogram)
     }
 
     private func process(
         ciImage inputImage: CIImage,
         fallbackCGImage: CGImage?,
-        config: MonitorOverlayConfig
+        config: MonitorOverlayConfig,
+        computeHistogram shouldComputeHistogram: Bool
     ) -> MonitorFrameRenderOutput {
         var ciImage = inputImage
 
@@ -98,8 +118,8 @@ private actor MonitorImageProcessor {
             }
         }
 
-        // 2. Compute RGB Histogram on the color-graded image (before peaking/zebra overlays)
-        let histogram: MonitorRGBHistogram = config.showHistogram
+        // 2. Compute RGB Histogram on the color-graded image (throttled by caller for high FPS)
+        let histogram: MonitorRGBHistogram = (config.showHistogram && shouldComputeHistogram)
             ? computeHistogram(from: ciImage, bins: 48)
             : .empty
 
@@ -297,6 +317,10 @@ public final class CanonMonitorController {
     @ObservationIgnored private let ptpipClient = CanonPTPIPClient()
     @ObservationIgnored private let processor = MonitorImageProcessor()
     @ObservationIgnored private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private var renderTask: Task<Void, Never>?
+    @ObservationIgnored private var isLiveRenderInFlight = false
+    @ObservationIgnored private var liveRenderedFrames = 0
+    @ObservationIgnored private var liveFPSMark = ContinuousClock.now
     @ObservationIgnored private var settingsPollTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
 
@@ -543,6 +567,9 @@ public final class CanonMonitorController {
     public func disconnect(resetState: Bool = true, disconnectBluetooth: Bool = true) {
         streamTask?.cancel()
         streamTask = nil
+        renderTask?.cancel()
+        renderTask = nil
+        isLiveRenderInFlight = false
         settingsPollTask?.cancel()
         settingsPollTask = nil
         if disconnectBluetooth {
@@ -679,19 +706,22 @@ public final class CanonMonitorController {
     }
 
     private func runPTPIPLiveViewLoop() async {
-        var frameCount = 0
-        var totalFrames = 0
-        var lastFPSMark = ContinuousClock.now
+        var totalPackets = 0
         var consecutiveWarmupMisses = 0
         var consecutiveSocketErrors = 0
         var loggedInitialLVSegments = false
         var lastLoggedAFStatus: CameraAFStatus = .inactive
         let focusLockHaptic = UIImpactFeedbackGenerator(style: .light)
 
-        // Give the camera ~350ms to finish exiting the Wi-Fi pairing screen before first 0x9153 pull
-        try? await Task.sleep(for: .milliseconds(350))
+        self.isLiveRenderInFlight = false
+        self.liveRenderedFrames = 0
+        self.liveFPSMark = ContinuousClock.now
+
+        // Give the camera ~250ms to finish exiting the Wi-Fi pairing screen before first 0x9153 pull
+        try? await Task.sleep(for: .milliseconds(250))
 
         while !Task.isCancelled {
+            let fetchStart = ContinuousClock.now
             do {
                 let shouldLogDiag = (consecutiveWarmupMisses == 0 || consecutiveWarmupMisses == 5)
                 let packet = try await ptpipClient.fetchLiveViewPacket { [weak self] diag in
@@ -702,41 +732,73 @@ public final class CanonMonitorController {
                 }
                 consecutiveWarmupMisses = 0
                 consecutiveSocketErrors = 0
-                let config = overlayConfig
-                let rendered = await processor.process(jpegData: packet.jpegData, config: config)
-                if !Task.isCancelled, let img = rendered.image {
-                    self.liveFrameImage = img
-                    self.isCameraFramePortrait = img.size.height > img.size.width
-                    self.afFrames = packet.afFrames
-                    let nextAFStatus = packet.afFrames.first?.status ?? .inactive
-                    if nextAFStatus == .locked && self.primaryAFStatus != .locked {
-                        focusLockHaptic.impactOccurred()
-                    }
-                    self.primaryAFStatus = nextAFStatus
-                    if !loggedInitialLVSegments || nextAFStatus != lastLoggedAFStatus {
-                        if let summary = packet.diagnosticSummary {
-                            self.bluetoothClient.appendLog(summary)
-                        }
-                        loggedInitialLVSegments = true
-                        lastLoggedAFStatus = nextAFStatus
-                    }
-                    self.rgbHistogram = rendered.histogram
+                totalPackets += 1
+
+                // Update AF overlay & focus-lock haptic immediately without waiting for image render
+                self.afFrames = packet.afFrames
+                let nextAFStatus = packet.afFrames.first?.status ?? .inactive
+                if nextAFStatus == .locked && self.primaryAFStatus != .locked {
+                    focusLockHaptic.impactOccurred()
                 }
-                frameCount += 1
-                totalFrames += 1
-                if totalFrames % 12 == 0 {
+                self.primaryAFStatus = nextAFStatus
+                if !loggedInitialLVSegments || nextAFStatus != lastLoggedAFStatus {
+                    if let summary = packet.diagnosticSummary {
+                        self.bluetoothClient.appendLog(summary)
+                    }
+                    loggedInitialLVSegments = true
+                    lastLoggedAFStatus = nextAFStatus
+                }
+
+                // Overlap network fetch with GPU/ImageIO rendering (drop stale frame if render is busy)
+                if !self.isLiveRenderInFlight {
+                    self.isLiveRenderInFlight = true
+                    let config = overlayConfig
+                    let updateHistogram = (totalPackets % 3 == 1)
+                    let jpegData = packet.jpegData
+                    renderTask = Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        let rendered = await self.processor.process(
+                            jpegData: jpegData,
+                            config: config,
+                            computeHistogram: updateHistogram
+                        )
+                        self.isLiveRenderInFlight = false
+                        guard !Task.isCancelled, let img = rendered.image else { return }
+                        self.liveFrameImage = img
+                        self.isCameraFramePortrait = img.size.height > img.size.width
+                        if !config.showHistogram {
+                            self.rgbHistogram = .empty
+                        } else if !rendered.histogram.isEmpty {
+                            self.rgbHistogram = rendered.histogram
+                        }
+                        self.liveRenderedFrames += 1
+                        let now = ContinuousClock.now
+                        let elapsed = self.liveFPSMark.duration(to: now)
+                        let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+                        if seconds >= 1.0 {
+                            self.telemetry.liveFPS = Double(self.liveRenderedFrames) / seconds
+                            self.liveRenderedFrames = 0
+                            self.liveFPSMark = now
+                        }
+                    }
+                }
+
+                if totalPackets % 30 == 0 {
                     await ptpipClient.pollCameraEvents()
                 }
-                let now = ContinuousClock.now
-                let elapsed = lastFPSMark.duration(to: now)
-                let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
-                if seconds >= 1.0 {
-                    self.telemetry.liveFPS = Double(frameCount) / seconds
-                    frameCount = 0
-                    lastFPSMark = now
+
+                // Adaptive pacing: zero sleep if network took >=12ms, tiny 4ms breath only on ultra-fast replies
+                let fetchDuration = fetchStart.duration(to: .now)
+                let fetchMs = Double(fetchDuration.components.seconds) * 1000.0 + Double(fetchDuration.components.attoseconds) / 1e15
+                if fetchMs < 12.0 {
+                    try? await Task.sleep(for: .milliseconds(4))
+                } else {
+                    await Task.yield()
                 }
-                try? await Task.sleep(for: .milliseconds(45))
             } catch is CancellationError {
+                renderTask?.cancel()
+                renderTask = nil
+                self.isLiveRenderInFlight = false
                 return
             } catch CanonMonitorServiceError.liveViewUnavailable {
                 consecutiveWarmupMisses += 1
@@ -745,14 +807,17 @@ public final class CanonMonitorController {
                 } else {
                     await ptpipClient.pollCameraEvents()
                 }
-                try? await Task.sleep(for: .milliseconds(250))
+                try? await Task.sleep(for: .milliseconds(200))
             } catch {
                 consecutiveSocketErrors += 1
                 if consecutiveSocketErrors >= 4 {
+                    renderTask?.cancel()
+                    renderTask = nil
+                    self.isLiveRenderInFlight = false
                     connectionState = .error("PTP/IP 取景中断：\(error.localizedDescription)")
                     return
                 }
-                try? await Task.sleep(for: .milliseconds(250))
+                try? await Task.sleep(for: .milliseconds(200))
             }
         }
     }

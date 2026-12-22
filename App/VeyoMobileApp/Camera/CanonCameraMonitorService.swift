@@ -795,8 +795,10 @@ private final class POSIXTCPSocket: @unchecked Sendable {
             }
         }
 
-        // Restore blocking mode with 5s send/recv timeouts
+        // Restore blocking mode with 5s send/recv timeouts and 256KB receive buffer for bursty LiveView JPEGs
         _ = fcntl(sock, F_SETFL, origFlags & ~O_NONBLOCK)
+        var rcvBuf: Int32 = 262_144
+        _ = setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
         var tv = timeval(tv_sec: 5, tv_usec: 0)
         _ = setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         _ = setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
@@ -1365,6 +1367,12 @@ public actor CanonPTPIPClient {
                 let code = resp.count >= 10 ? UInt16(resp.readUInt32LE(at: 8) & 0xFFFF) : 0x2001
                 return (code, accumulatedData)
             case 0x0000_0009:
+                if resp.count >= 16 {
+                    let expected = Int(resp.readUInt32LE(at: 12))
+                    if expected > 0 && expected <= 8 * 1024 * 1024 {
+                        accumulatedData.reserveCapacity(expected)
+                    }
+                }
                 continue
             case 0x0000_000A, 0x0000_000C:
                 if resp.count > 12 {

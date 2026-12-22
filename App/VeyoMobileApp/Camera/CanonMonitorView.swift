@@ -488,17 +488,11 @@ struct CanonMonitorView: View {
 
                 Button {
                     controller.markOpeningWiFiSettings()
-                    if let wifiURL = URL(string: "App-Prefs:root=WIFI") {
-                        UIApplication.shared.open(wifiURL, options: [:]) { opened in
-                            if !opened, let fallback = URL(string: UIApplication.openSettingsURLString) {
-                                UIApplication.shared.open(fallback)
-                            }
-                        }
-                    } else if let fallback = URL(string: UIApplication.openSettingsURLString) {
-                        UIApplication.shared.open(fallback)
+                    if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(settingsURL)
                     }
                 } label: {
-                    Label("去连 Wi-Fi", systemImage: "wifi")
+                    Label("本地网络权限", systemImage: "gearshape")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 12)
@@ -507,6 +501,10 @@ struct CanonMonitorView: View {
                 }
                 .buttonStyle(.plain)
             }
+
+            Text("提示：iOS 26 已禁用 App 直跳系统 Wi-Fi。请从右上角下拉「控制中心」→ 长按 Wi-Fi → 选相机热点并粘贴密码，再点下方建连。")
+                .font(.system(size: 10))
+                .foregroundStyle(.white.opacity(0.62))
 
             Button {
                 controller.connectPTPIPAfterWiFiJoin()

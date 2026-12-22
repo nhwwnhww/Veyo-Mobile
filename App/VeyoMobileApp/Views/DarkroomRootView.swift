@@ -12,6 +12,7 @@ struct DarkroomRootView: View {
     @State private var isRelinkingFolder = false
     @State private var isImportingCubeLUT = false
     @State private var isShowingPhotosPicker = false
+    @State private var isShowingSmartFilter = false
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var videoPagingOffset: CGFloat = 0
     @State private var isAnimatingVideoPageCommit: Bool = false
@@ -183,6 +184,9 @@ struct DarkroomRootView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
+        .fullScreenCover(isPresented: $isShowingSmartFilter) {
+            PhotoSmartFilterView(viewModel: viewModel)
+        }
         .alert("提示", isPresented: Binding(
             get: { viewModel.importErrorMessage != nil || viewModel.engineStartupError != nil },
             set: { if !$0 { viewModel.importErrorMessage = nil; viewModel.engineStartupError = nil } }
@@ -204,6 +208,8 @@ struct DarkroomRootView: View {
                 availableTabs: viewModel.availableWorkspaceTabs,
                 itemCount: viewModel.mediaItems.count,
                 canExport: viewModel.canExport,
+                showSmartFilter: viewModel.activeTab == .mediaBin
+                    && (viewModel.activeProjectWorkflowMode == .photo || viewModel.mediaItems.contains { $0.assetType == .photo }),
                 onBackToProjects: {
                     viewModel.closeActiveProject()
                 },
@@ -215,6 +221,9 @@ struct DarkroomRootView: View {
                 },
                 onImportPhotos: {
                     isShowingPhotosPicker = true
+                },
+                onOpenSmartFilter: {
+                    isShowingSmartFilter = true
                 },
                 onExport: {
                     viewModel.prepareExportSheet()

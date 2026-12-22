@@ -7,16 +7,18 @@ struct TopBarInfoView: View {
     let availableTabs: [WorkspaceTab]
     let itemCount: Int
     let canExport: Bool
+    let showSmartFilter: Bool
     let onBackToProjects: () -> Void
     let onImportFiles: () -> Void
     let onImportPhotos: () -> Void
+    let onOpenSmartFilter: () -> Void
     let onExport: () -> Void
 
     @Namespace private var workspaceTabNamespace
 
     var body: some View {
         VStack(spacing: 8) {
-            // Row 1: ← 相册 + Project Name | 导入 + 导出
+            // Row 1: ← 相册 + Project Name | 智能筛选 + 导入 + 导出
             HStack(spacing: 8) {
                 Button(action: onBackToProjects) {
                     HStack(spacing: 4) {
@@ -39,6 +41,22 @@ struct TopBarInfoView: View {
                     .truncationMode(.middle)
 
                 Spacer(minLength: 4)
+
+                if showSmartFilter {
+                    Button(action: onOpenSmartFilter) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "sparkles")
+                                .font(.caption2.weight(.bold))
+                            Text("智能筛选")
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.onAccent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(VeyoTheme.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
 
                 Menu {
                     Button(action: onImportFiles) {

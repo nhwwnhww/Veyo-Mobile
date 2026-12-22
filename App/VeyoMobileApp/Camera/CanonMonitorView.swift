@@ -583,6 +583,29 @@ struct CanonMonitorView: View {
                     .buttonStyle(.plain)
                 }
             }
+
+            if !controller.bluetoothClient.debugLogs.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("蓝牙握手诊断日志")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(VeyoTheme.accent)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(Array(controller.bluetoothClient.debugLogs.suffix(10).enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.75))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 130)
+                }
+                .padding(10)
+                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.white.opacity(0.12), lineWidth: 0.7))
+                .padding(.top, 4)
+            }
         }
         .padding(24)
     }

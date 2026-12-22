@@ -42,20 +42,18 @@ public struct DiscoveredCanonBLEDevice: Identifiable, Equatable, Sendable {
 
 /// Dual-protocol Canon BLE client supporting:
 /// 1) **Camera Connect mode** (`连接至智能手机` / `连接到 Camera Connect`):
-///    - Handshake Service: `00010000-0000-1000-0000-d8492fffa821`
-///      - `00010006-...` (`0xf108`): write `0x01` + deviceName; notifies `0x02` (OK) / `0x03` (Cancel)
-///      - `0001000a-...` (`0xf104`): write `0x03` + 16-byte ID, `0x04` + name, `0x05 0x01` (iOS), `0x01` (finish)
-///    - Wi-Fi AP Handover Service: `00020000-0000-1000-0000-d8492fffa821`
-///      - `00020002-...` (`0xf204`): write `0x0a` (populate SSID/password), write `0x01` (start camera Wi-Fi AP)
-///      - `00020003-...` (`0xf207`): notifies `0x0103` when AP started
-///      - `00020004-...` (`0xf20a`): read Wi-Fi AP SSID
-///      - `00020006-...` (`0xf20e`): read Wi-Fi AP 8-digit password
-///    - Core Shooting Service: `00030000-0000-1000-0000-d8492fffa821`
-///      - `00030030-...` (`0xf311`): shutter `0001`/`0002`, video start `0010` / stop `0011`
+///    - Strict sequential GATT handshake:
+///      a. Enable notifications on `00010006-...` (`0xf108`), `00020002-...` (`0xf204`), `00020003-...` (`0xf207`).
+///      b. Wait for `didUpdateNotificationStateFor` (which triggers iOS BLE bonding if needed).
+///      c. Write `0x01` + deviceName to `00010006-...` (`0xf108`) with response; wait for `0x02` (user OK on camera).
+///      d. Sequentially write to `0001000a-...` (`0xf104`), waiting for each `didWriteValueFor` ack:
+///         `0x03` + 16B persistent ID -> `0x04` + deviceName -> `0x05 0x01` (iOS).
+///      e. Write `0x0A` to `00020002-...` (`0xf204`) -> read SSID (`00020004-...`) & 8-digit Password (`00020006-...`).
+///      f. Write `0x01` (finish handshake) to `0001000a-...` (`0xf104`).
+///      g. When user taps wake-up: copy password and write `0x01` to `00020002-...` (`0xf204`) to start camera Wi-Fi AP.
 /// 2) **BR-E1 Wireless Remote mode** (`连接无线遥控器`):
 ///    - Service: `00050000-0000-1000-0000-d8492fffa821`
-///    - Pairing: `00050002-...` (write `0x03`)
-///    - Command: `00050003-...` (1-byte bitmask: button | mode)
+///    - Pairing: `00050002-...` (write `0x03`), Command: `00050003-...` (1-byte bitmask).
 @MainActor
 @Observable
 public final class CanonBluetoothRemoteClient: NSObject {
@@ -94,11 +92,18 @@ public final class CanonBluetoothRemoteClient: NSObject {
 
     private enum HandshakePhase: Sendable {
         case idle
+        case enablingNotifications
         case awaitingUserConfirmation
         case sendingDeviceInfo
         case waitingForWiFiInfo
         case ready
         case startingWiFiAP
+    }
+
+    private struct QueuedWrite {
+        let characteristic: CBCharacteristic
+        let payload: Data
+        let label: String
     }
 
     public var bluetoothState: CBManagerState = .unknown
@@ -110,6 +115,7 @@ public final class CanonBluetoothRemoteClient: NSObject {
     public var activeProtocol: CanonBLEProtocolKind = .unknown
     public var isReadyForCommands: Bool = false
     public var lastStatusMessage: String = "点击扫描以查找附近的佳能相机"
+    public var debugLogs: [String] = []
 
     // Camera Connect Wi-Fi AP handover state
     public var wifiSSID: String = ""
@@ -146,6 +152,9 @@ public final class CanonBluetoothRemoteClient: NSObject {
     @ObservationIgnored private var handshakePhase: HandshakePhase = .idle
     @ObservationIgnored private var expectedServiceDiscoveryCount: Int = 0
     @ObservationIgnored private var completedServiceDiscoveryCount: Int = 0
+    @ObservationIgnored private var pendingNotifyUUIDs: Set<String> = []
+    @ObservationIgnored private var writeQueue: [QueuedWrite] = []
+    @ObservationIgnored private var isWritingQueuedItem: Bool = false
     @ObservationIgnored private var pendingScanAfterPowerOn: Bool = false
     @ObservationIgnored private var movieRecordingFlag: Bool = false
 
@@ -155,6 +164,16 @@ public final class CanonBluetoothRemoteClient: NSObject {
 
     public override init() {
         super.init()
+    }
+
+    private func appendLog(_ message: String) {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        let line = "[\(formatter.string(from: Date()))] \(message)"
+        debugLogs.append(line)
+        if debugLogs.count > 24 {
+            debugLogs.removeFirst(debugLogs.count - 24)
+        }
     }
 
     public func ensureInitialized() {
@@ -195,6 +214,7 @@ public final class CanonBluetoothRemoteClient: NSObject {
 
         isScanning = true
         lastStatusMessage = "正在扫描附近的佳能相机（支持 Camera Connect / BR-E1）…"
+        appendLog("开始扫描 BLE")
         central.scanForPeripherals(
             withServices: nil,
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
@@ -219,10 +239,12 @@ public final class CanonBluetoothRemoteClient: NSObject {
         }
 
         resetCharacteristics()
+        debugLogs.removeAll()
         activePeripheral = peripheral
         peripheral.delegate = self
 
         let name = peripheral.name ?? "Canon EOS"
+        appendLog("连接目标: \(name)")
         lastStatusMessage = "正在与 \(name) 建立蓝牙连接…"
         onConnectionStateChange?(.connecting("正在通过蓝牙连接 \(name)…"))
         central.connect(peripheral, options: nil)
@@ -268,24 +290,50 @@ public final class CanonBluetoothRemoteClient: NSObject {
         handshakePhase = .idle
         expectedServiceDiscoveryCount = 0
         completedServiceDiscoveryCount = 0
+        pendingNotifyUUIDs.removeAll()
+        writeQueue.removeAll()
+        isWritingQueuedItem = false
         isReadyForCommands = false
+    }
+
+    // MARK: - Sequential Write Queue (Prevents Canon EOS out-of-order disconnect)
+
+    private func enqueueWrite(_ payload: Data, to char: CBCharacteristic, label: String) {
+        writeQueue.append(QueuedWrite(characteristic: char, payload: payload, label: label))
+        drainWriteQueue()
+    }
+
+    private func drainWriteQueue() {
+        guard !isWritingQueuedItem, let peripheral = activePeripheral, !writeQueue.isEmpty else { return }
+        let next = writeQueue.removeFirst()
+        isWritingQueuedItem = true
+        let hex = next.payload.prefix(8).map { String(format: "%02x", $0) }.joined()
+        appendLog("写入 \(next.label) [\(hex)… (\(next.payload.count)B)]")
+        let writeType: CBCharacteristicWriteType = next.characteristic.properties.contains(.write) ? .withResponse : .withoutResponse
+        peripheral.writeValue(next.payload, for: next.characteristic, type: writeType)
+        if writeType == .withoutResponse {
+            isWritingQueuedItem = false
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(120))
+                self?.drainWriteQueue()
+            }
+        }
     }
 
     // MARK: - Camera Connect Wi-Fi AP Handover
 
     public func requestWiFiCredentialsRefresh() {
-        guard let peripheral = activePeripheral, let ctrl = wifiControlChar else {
+        guard let ctrl = wifiControlChar else {
             onStatusToast?("相机 Wi-Fi 交接服务尚未就绪")
             return
         }
         handshakePhase = .waitingForWiFiInfo
         lastStatusMessage = "正在读取相机 Wi-Fi 名称与密码…"
-        let writeType: CBCharacteristicWriteType = ctrl.properties.contains(.write) ? .withResponse : .withoutResponse
-        peripheral.writeValue(Data([0x0A]), for: ctrl, type: writeType)
+        enqueueWrite(Data([0x0A]), to: ctrl, label: "WiFi初始化(0x0A)")
     }
 
     public func wakeUpCameraWiFiAP() {
-        guard let peripheral = activePeripheral, let ctrl = wifiControlChar else {
+        guard let ctrl = wifiControlChar else {
             onStatusToast?("请先在「连接到 Camera Connect」模式下完成蓝牙连接")
             return
         }
@@ -299,8 +347,7 @@ public final class CanonBluetoothRemoteClient: NSObject {
         wifiAPStarted = false
         handshakePhase = .startingWiFiAP
         lastStatusMessage = "正在唤醒相机 Wi-Fi 热点…"
-        let writeType: CBCharacteristicWriteType = ctrl.properties.contains(.write) ? .withResponse : .withoutResponse
-        peripheral.writeValue(Data([0x01]), for: ctrl, type: writeType)
+        enqueueWrite(Data([0x01]), to: ctrl, label: "唤醒WiFi热点(0x01)")
         onStatusToast?(wifiPassword.isEmpty ? "已发送唤醒相机 Wi-Fi 指令" : "已唤醒相机 Wi-Fi，密码已复制到剪贴板")
     }
 
@@ -314,13 +361,12 @@ public final class CanonBluetoothRemoteClient: NSObject {
     // MARK: - Unified Shutter / Record / AF / Zoom Commands
 
     public func sendShutter(delay2s: Bool = false) {
-        if activeProtocol == .cameraConnect, let peripheral = activePeripheral, let shootChar = coreShootingChar {
-            let writeType: CBCharacteristicWriteType = shootChar.properties.contains(.write) ? .withResponse : .withoutResponse
-            peripheral.writeValue(Data([0x00, 0x01]), for: shootChar, type: writeType)
+        if activeProtocol == .cameraConnect, let shootChar = coreShootingChar {
+            enqueueWrite(Data([0x00, 0x01]), to: shootChar, label: "快门按下")
             Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(160))
-                guard let self, let active = self.activePeripheral, let ch = self.coreShootingChar else { return }
-                active.writeValue(Data([0x00, 0x02]), for: ch, type: writeType)
+                try? await Task.sleep(for: .milliseconds(180))
+                guard let self, let ch = self.coreShootingChar else { return }
+                self.enqueueWrite(Data([0x00, 0x02]), to: ch, label: "快门松开")
             }
             onStatusToast?("Camera Connect 蓝牙已触发快门")
             return
@@ -337,11 +383,10 @@ public final class CanonBluetoothRemoteClient: NSObject {
     }
 
     public func sendMovieRecordToggle() {
-        if activeProtocol == .cameraConnect, let peripheral = activePeripheral, let shootChar = coreShootingChar {
-            let writeType: CBCharacteristicWriteType = shootChar.properties.contains(.write) ? .withResponse : .withoutResponse
+        if activeProtocol == .cameraConnect, let shootChar = coreShootingChar {
             movieRecordingFlag.toggle()
             let payload: [UInt8] = movieRecordingFlag ? [0x00, 0x10] : [0x00, 0x11]
-            peripheral.writeValue(Data(payload), for: shootChar, type: writeType)
+            enqueueWrite(Data(payload), to: shootChar, label: movieRecordingFlag ? "开始录像" : "停止录像")
             return
         }
         sendMomentaryCommand(button: .shutter, mode: .movie, holdMs: 160)
@@ -375,83 +420,70 @@ public final class CanonBluetoothRemoteClient: NSObject {
         }
     }
 
-    // MARK: - Camera Connect Handshake Sequence
+    // MARK: - Camera Connect Strict Handshake Sequence
 
-    private func beginCameraConnectHandshakeIfReady() {
+    private func enableCameraConnectNotifications() {
         guard let peripheral = activePeripheral else { return }
-        guard handshakeStartChar != nil || wifiControlChar != nil else { return }
-
-        let name = peripheral.name ?? "Canon EOS"
         activeProtocol = .cameraConnect
+        handshakePhase = .enablingNotifications
+        pendingNotifyUUIDs.removeAll()
+
+        let notifyTargets: [CBCharacteristic] = [handshakeStartChar, wifiControlChar, wifiStatusChar]
+            .compactMap { $0 }
+            .filter { $0.properties.contains(.notify) || $0.properties.contains(.indicate) }
+
+        if notifyTargets.isEmpty {
+            appendLog("无可订阅特征，直接开始握手")
+            sendHandshakeStartPacket()
+            return
+        }
+
+        lastStatusMessage = "正在开启蓝牙配对加密与通知，如弹出系统「配对」请点击配对…"
+        for ch in notifyTargets {
+            pendingNotifyUUIDs.insert(ch.uuid.uuidString)
+            appendLog("订阅通知: \(ch.uuid.uuidString.prefix(8))")
+            peripheral.setNotifyValue(true, for: ch)
+        }
+    }
+
+    private func sendHandshakeStartPacket() {
+        guard let peripheral = activePeripheral else { return }
+        let name = peripheral.name ?? "Canon EOS"
         UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: Self.lastPairedUUIDKey)
 
         if let startChar = handshakeStartChar {
             handshakePhase = .awaitingUserConfirmation
-            lastStatusMessage = "正在与 \(name) 握手，若机身弹出确认框请按 OK…"
+            lastStatusMessage = "等待相机确认：请在相机屏幕按 OK（\(Self.deviceNameForCamera)）…"
+            onConnectionStateChange?(.connecting("请在相机屏幕按 OK 确认配对 \(Self.deviceNameForCamera)…"))
             var payload = Data([0x01])
             payload.append(contentsOf: Self.deviceNameForCamera.utf8)
-            let writeType: CBCharacteristicWriteType = startChar.properties.contains(.write) ? .withResponse : .withoutResponse
-            peripheral.writeValue(payload, for: startChar, type: writeType)
-
-            // Fallback: if camera is already paired and skips notification, query Wi-Fi info after a short delay
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(2.8))
-                guard let self, self.handshakePhase == .awaitingUserConfirmation else { return }
-                if self.wifiControlChar != nil {
-                    self.sendDeviceInfoAndRequestWiFi()
-                }
-            }
+            enqueueWrite(payload, to: startChar, label: "握手启动(0x01+名称)")
         } else if wifiControlChar != nil {
             requestWiFiCredentialsRefresh()
         }
     }
 
     private func sendDeviceInfoAndRequestWiFi() {
-        guard let peripheral = activePeripheral else { return }
         handshakePhase = .sendingDeviceInfo
-        lastStatusMessage = "正在同步设备配对信息…"
+        lastStatusMessage = "相机已确认，正在写入设备信息并读取 Wi-Fi…"
 
         if let infoChar = handshakeInfoChar {
-            let writeType: CBCharacteristicWriteType = infoChar.properties.contains(.write) ? .withResponse : .withoutResponse
-
-            // 0x03 + 16-byte persistent device ID
             var idPacket = Data([0x03])
             idPacket.append(persistentClientDeviceID())
-            peripheral.writeValue(idPacket, for: infoChar, type: writeType)
+            enqueueWrite(idPacket, to: infoChar, label: "设备ID(0x03)")
 
-            // 0x04 + device name
             var namePacket = Data([0x04])
             namePacket.append(contentsOf: Self.deviceNameForCamera.utf8)
-            peripheral.writeValue(namePacket, for: infoChar, type: writeType)
+            enqueueWrite(namePacket, to: infoChar, label: "设备名(0x04)")
 
-            // 0x05 + 0x01 (iOS device type)
-            peripheral.writeValue(Data([0x05, 0x01]), for: infoChar, type: writeType)
+            enqueueWrite(Data([0x05, 0x01]), to: infoChar, label: "设备类型iOS(0x0501)")
         }
 
-        // Request Wi-Fi AP credentials before sending finish marker (per Canon BLE protocol)
         if let ctrl = wifiControlChar {
             handshakePhase = .waitingForWiFiInfo
-            let writeType: CBCharacteristicWriteType = ctrl.properties.contains(.write) ? .withResponse : .withoutResponse
-            peripheral.writeValue(Data([0x0A]), for: ctrl, type: writeType)
-
-            // Also schedule reading SSID/Password directly in case firmware omits notify
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(900))
-                guard let self, let active = self.activePeripheral else { return }
-                if self.wifiSSID.isEmpty, let ssidChar = self.wifiSSIDChar {
-                    active.readValue(for: ssidChar)
-                }
-                if self.wifiPassword.isEmpty, let pwdChar = self.wifiPasswordChar {
-                    active.readValue(for: pwdChar)
-                }
-                if let infoChar = self.handshakeInfoChar {
-                    let wt: CBCharacteristicWriteType = infoChar.properties.contains(.write) ? .withResponse : .withoutResponse
-                    active.writeValue(Data([0x01]), for: infoChar, type: wt)
-                }
-            }
+            enqueueWrite(Data([0x0A]), to: ctrl, label: "WiFi初始化(0x0A)")
         } else if let infoChar = handshakeInfoChar {
-            let writeType: CBCharacteristicWriteType = infoChar.properties.contains(.write) ? .withResponse : .withoutResponse
-            peripheral.writeValue(Data([0x01]), for: infoChar, type: writeType)
+            enqueueWrite(Data([0x01]), to: infoChar, label: "握手结束(0x01)")
             markCameraConnectConnected()
         }
     }
@@ -483,6 +515,15 @@ public final class CanonBluetoothRemoteClient: NSObject {
     private func parseNullTerminatedString(_ data: Data) -> String {
         let trimmed = data.prefix(while: { $0 != 0x00 })
         return String(decoding: trimmed, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func friendlyBLEError(_ error: Error?) -> String {
+        guard let error else { return "蓝牙连接失败" }
+        let ns = error as NSError
+        if ns.domain == CBErrorDomain, ns.code == CBError.peerRemovedPairingInformation.rawValue {
+            return "旧蓝牙密钥冲突：请先在 iPhone「设置 → 蓝牙」中忽略相机设备，再回到这里重新配对。"
+        }
+        return error.localizedDescription
     }
 
     private func upsertDiscovered(
@@ -599,13 +640,10 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
         MainActor.assumeIsolated {
             self.connectedDeviceID = connectedPeripheral.identifier
             self.connectedDeviceName = connectedPeripheral.name ?? "Canon EOS"
-            self.lastStatusMessage = "已连接蓝牙，正在识别佳能协议服务…"
-            connectedPeripheral.discoverServices([
-                Self.handshakeServiceUUID,
-                Self.wifiServiceUUID,
-                Self.coreServiceUUID,
-                Self.canonServiceUUID
-            ])
+            self.appendLog("BLE 已连接，发现全部服务…")
+            self.lastStatusMessage = "已连接蓝牙，正在发现相机 GATT 服务…"
+            // Discover ALL services so we can log exact UUIDs on EOS R6 V / R6 Mark II
+            connectedPeripheral.discoverServices(nil)
         }
     }
 
@@ -614,12 +652,13 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
         didFailToConnect peripheral: CBPeripheral,
         error: Error?
     ) {
-        let detail = error?.localizedDescription ?? "蓝牙连接失败"
         MainActor.assumeIsolated {
+            let detail = self.friendlyBLEError(error)
+            self.appendLog("连接失败: \(detail)")
             self.lastStatusMessage = detail
             self.isReadyForCommands = false
             self.isStartingWiFiAP = false
-            self.onConnectionStateChange?(.error("蓝牙连接失败：\(detail)"))
+            self.onConnectionStateChange?(.error(detail))
         }
     }
 
@@ -628,11 +667,12 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
         didDisconnectPeripheral peripheral: CBPeripheral,
         error: Error?
     ) {
-        let errorText = error?.localizedDescription
         MainActor.assumeIsolated {
             let wasStartingWiFi = self.isStartingWiFiAP || self.handshakePhase == .startingWiFiAP
             self.isReadyForCommands = false
             self.isStartingWiFiAP = false
+            self.writeQueue.removeAll()
+            self.isWritingQueuedItem = false
             self.commandCharacteristic = nil
             self.pairingCharacteristic = nil
             self.handshakeStartChar = nil
@@ -646,17 +686,20 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
             self.connectedDeviceName = nil
 
             if wasStartingWiFi {
-                // Expected! Canon cameras intentionally drop BLE once Wi-Fi AP boots up.
                 self.wifiAPStarted = true
+                self.appendLog("相机已按预期断开 BLE 并启动 Wi-Fi 热点")
                 self.lastStatusMessage = "相机 Wi-Fi 热点已启动（密码已复制），请切入 Wi-Fi 后连接 PTP/IP"
                 self.onStatusToast?("相机热点已唤醒，请去系统 Wi-Fi 连接 \(self.wifiSSID)")
                 return
             }
 
-            if let errorText {
-                self.lastStatusMessage = "蓝牙已断开：\(errorText)"
-                self.onConnectionStateChange?(.error("蓝牙连接断开：\(errorText)"))
+            if let error {
+                let detail = self.friendlyBLEError(error)
+                self.appendLog("蓝牙断开: \(detail)")
+                self.lastStatusMessage = "蓝牙已断开：\(detail)"
+                self.onConnectionStateChange?(.error("蓝牙连接断开：\(detail)"))
             } else {
+                self.appendLog("蓝牙主动断开")
                 self.lastStatusMessage = "蓝牙已断开"
                 self.onConnectionStateChange?(.disconnected)
             }
@@ -668,36 +711,32 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
         nonisolated(unsafe) let active = peripheral
         MainActor.assumeIsolated {
             if let errorText {
+                self.appendLog("发现服务失败: \(errorText)")
                 self.onConnectionStateChange?(.error("发现蓝牙服务失败：\(errorText)"))
                 return
             }
             guard let services = active.services, !services.isEmpty else {
-                self.onConnectionStateChange?(.error("未发现佳能蓝牙服务（请保持相机在「连接到 Camera Connect」或「无线遥控器配对」界面）"))
+                self.appendLog("未发现任何蓝牙服务")
+                self.onConnectionStateChange?(.error("未发现佳能蓝牙服务（请保持相机在「连接到 Camera Connect」界面）"))
                 return
             }
 
+            let allUUIDs = services.map { String($0.uuid.uuidString.prefix(8)) }.joined(separator: ", ")
+            self.appendLog("发现服务(\(services.count)): \(allUUIDs)")
+
             var targetServices: [CBService] = []
             for service in services {
-                if service.uuid == Self.handshakeServiceUUID {
+                if service.uuid == Self.handshakeServiceUUID
+                    || service.uuid == Self.wifiServiceUUID
+                    || service.uuid == Self.coreServiceUUID
+                    || service.uuid == Self.canonServiceUUID {
                     targetServices.append(service)
-                    active.discoverCharacteristics([Self.handshakeStartCharUUID, Self.handshakeInfoCharUUID], for: service)
-                } else if service.uuid == Self.wifiServiceUUID {
-                    targetServices.append(service)
-                    active.discoverCharacteristics(
-                        [Self.wifiControlCharUUID, Self.wifiStatusCharUUID, Self.wifiSSIDCharUUID, Self.wifiPasswordCharUUID],
-                        for: service
-                    )
-                } else if service.uuid == Self.coreServiceUUID {
-                    targetServices.append(service)
-                    active.discoverCharacteristics([Self.coreShootingCharUUID], for: service)
-                } else if service.uuid == Self.canonServiceUUID {
-                    targetServices.append(service)
-                    active.discoverCharacteristics([Self.pairingCharUUID, Self.commandCharUUID], for: service)
+                    active.discoverCharacteristics(nil, for: service)
                 }
             }
 
             if targetServices.isEmpty {
-                self.onConnectionStateChange?(.error("未发现支持的佳能服务（请确认相机在「连接到 Camera Connect」界面）"))
+                self.onConnectionStateChange?(.error("未发现支持的佳能服务（发现: \(allUUIDs)）"))
                 return
             }
             self.expectedServiceDiscoveryCount = targetServices.count
@@ -715,22 +754,22 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
         nonisolated(unsafe) let targetService = service
         MainActor.assumeIsolated {
             if let errorText {
+                self.appendLog("特征发现错误: \(errorText)")
                 self.lastStatusMessage = "读取蓝牙特征失败：\(errorText)"
             }
             if let characteristics = targetService.characteristics {
+                let charList = characteristics.map { String($0.uuid.uuidString.prefix(8)) }.joined(separator: ",")
+                self.appendLog("服务 \(targetService.uuid.uuidString.prefix(8)) 特征: \(charList)")
                 for char in characteristics {
                     switch char.uuid {
                     case Self.handshakeStartCharUUID:
                         self.handshakeStartChar = char
-                        if char.properties.contains(.notify) { active.setNotifyValue(true, for: char) }
                     case Self.handshakeInfoCharUUID:
                         self.handshakeInfoChar = char
                     case Self.wifiControlCharUUID:
                         self.wifiControlChar = char
-                        if char.properties.contains(.notify) { active.setNotifyValue(true, for: char) }
                     case Self.wifiStatusCharUUID:
                         self.wifiStatusChar = char
-                        if char.properties.contains(.notify) { active.setNotifyValue(true, for: char) }
                     case Self.wifiSSIDCharUUID:
                         self.wifiSSIDChar = char
                     case Self.wifiPasswordCharUUID:
@@ -750,13 +789,11 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
             self.completedServiceDiscoveryCount += 1
             guard self.completedServiceDiscoveryCount >= self.expectedServiceDiscoveryCount else { return }
 
-            // Prefer Camera Connect protocol if available
             if self.handshakeStartChar != nil || self.wifiControlChar != nil {
-                self.beginCameraConnectHandshakeIfReady()
+                self.enableCameraConnectNotifications()
                 return
             }
 
-            // Fallback: Legacy BR-E1 wireless remote protocol
             if let pairChar = self.pairingCharacteristic {
                 let writeType: CBCharacteristicWriteType = pairChar.properties.contains(.write) ? .withResponse : .withoutResponse
                 active.writeValue(Data([0x03]), for: pairChar, type: writeType)
@@ -787,6 +824,28 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
 
     public nonisolated func peripheral(
         _ peripheral: CBPeripheral,
+        didUpdateNotificationStateFor characteristic: CBCharacteristic,
+        error: Error?
+    ) {
+        let errorText = error?.localizedDescription
+        nonisolated(unsafe) let targetChar = characteristic
+        MainActor.assumeIsolated {
+            let shortID = String(targetChar.uuid.uuidString.prefix(8))
+            if let errorText {
+                self.appendLog("订阅 \(shortID) 失败: \(errorText)")
+            } else {
+                self.appendLog("订阅 \(shortID) 成功 (notify=\(targetChar.isNotifying))")
+            }
+
+            self.pendingNotifyUUIDs.remove(targetChar.uuid.uuidString)
+            if self.handshakePhase == .enablingNotifications && self.pendingNotifyUUIDs.isEmpty {
+                self.sendHandshakeStartPacket()
+            }
+        }
+    }
+
+    public nonisolated func peripheral(
+        _ peripheral: CBPeripheral,
         didUpdateValueFor characteristic: CBCharacteristic,
         error: Error?
     ) {
@@ -795,15 +854,21 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
         nonisolated(unsafe) let active = peripheral
         nonisolated(unsafe) let targetChar = characteristic
         MainActor.assumeIsolated {
+            let shortID = String(targetChar.uuid.uuidString.prefix(8))
             if let errorText {
+                self.appendLog("读取 \(shortID) 失败: \(errorText)")
                 self.lastStatusMessage = "读取特征失败：\(errorText)"
                 return
             }
+
+            let hex = value.prefix(12).map { String(format: "%02x", $0) }.joined()
+            self.appendLog("收到 \(shortID): \(hex) (\(value.count)B)")
 
             switch targetChar.uuid {
             case Self.handshakeStartCharUUID:
                 guard let first = value.first else { return }
                 if first == 0x02 {
+                    self.appendLog("机身已按 OK 确认配对")
                     self.sendDeviceInfoAndRequestWiFi()
                 } else if first == 0x03 {
                     self.handshakePhase = .idle
@@ -812,12 +877,10 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
                 }
 
             case Self.wifiControlCharUUID:
-                // 19-byte response after writing 0x0a: SSID & password characteristics are now populated
                 if let ssidChar = self.wifiSSIDChar { active.readValue(for: ssidChar) }
                 if let pwdChar = self.wifiPasswordChar { active.readValue(for: pwdChar) }
                 if let infoChar = self.handshakeInfoChar {
-                    let wt: CBCharacteristicWriteType = infoChar.properties.contains(.write) ? .withResponse : .withoutResponse
-                    active.writeValue(Data([0x01]), for: infoChar, type: wt)
+                    self.enqueueWrite(Data([0x01]), to: infoChar, label: "握手结束(0x01)")
                 }
 
             case Self.wifiStatusCharUUID:
@@ -830,6 +893,7 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
 
             case Self.wifiSSIDCharUUID:
                 let ssid = self.parseNullTerminatedString(value)
+                self.appendLog("解析 SSID: \(ssid)")
                 if !ssid.isEmpty {
                     self.wifiSSID = ssid
                 }
@@ -840,6 +904,7 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
 
             case Self.wifiPasswordCharUUID:
                 let pwd = self.parseNullTerminatedString(value)
+                self.appendLog("解析密码: \(pwd.isEmpty ? "<空>" : "已获取(\(pwd.count)位)")")
                 if !pwd.isEmpty {
                     self.wifiPassword = pwd
                     UIPasteboard.general.string = pwd
@@ -862,10 +927,17 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
         error: Error?
     ) {
         let errorText = error?.localizedDescription
+        nonisolated(unsafe) let targetChar = characteristic
         MainActor.assumeIsolated {
+            let shortID = String(targetChar.uuid.uuidString.prefix(8))
             if let errorText {
+                self.appendLog("写入 \(shortID) 失败: \(errorText)")
                 self.lastStatusMessage = "蓝牙写入提示：\(errorText)"
+            } else {
+                self.appendLog("写入 \(shortID) 确认 OK")
             }
+            self.isWritingQueuedItem = false
+            self.drainWriteQueue()
         }
     }
 }

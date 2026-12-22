@@ -494,18 +494,22 @@ public final class CanonBluetoothRemoteClient: NSObject {
     }
 
     /// Already-paired cameras can skip the 0x01 OK prompt and jump straight to 0x0A Wi-Fi info (~1s silent reconnect).
-    /// If the camera was reset or doesn't respond within 2.5s, fall back to full initial handshake.
+    /// If the camera was reset or doesn't respond within 2.0s, fall back to full initial handshake.
     private func beginCameraConnectHandshakeOrFastReconnect() {
         guard let peripheral = activePeripheral else { return }
-        if isPairedCameraConnect(peripheral.identifier), wifiControlChar != nil {
-            appendLog("已配对机身，执行静默快速重连 (0x0A)")
+        let lastUUID = UserDefaults.standard.string(forKey: Self.lastPairedUUIDKey)
+        let alreadyKnown = isPairedCameraConnect(peripheral.identifier) || lastUUID == peripheral.identifier.uuidString
+
+        if alreadyKnown, wifiControlChar != nil {
+            appendLog("检测到已配对机身，执行静默快速重连 (0x0A)")
+            onConnectionStateChange?(.connecting("正在静默重连已配对相机…"))
             requestWiFiCredentialsRefresh()
             fastReconnectFallbackTask?.cancel()
             fastReconnectFallbackTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(2.5))
+                try? await Task.sleep(for: .seconds(2.0))
                 guard let self, !Task.isCancelled else { return }
                 if self.handshakePhase == .waitingForWiFiInfo {
-                    self.appendLog("静默重连超时，回退完整配对握手")
+                    self.appendLog("静默重连未收到响应，回退完整配对握手")
                     self.sendHandshakeStartPacket()
                 }
             }
@@ -525,6 +529,19 @@ public final class CanonBluetoothRemoteClient: NSObject {
             var payload = Data([0x01])
             payload.append(contentsOf: Self.deviceNameForCamera.utf8)
             enqueueWrite(payload, to: startChar, label: "握手启动(0x01+名称)")
+
+            // If camera is already paired (e.g. after app reinstall) it ignores 0x01; probe 0x0A after 3.5s.
+            if wifiControlChar != nil {
+                fastReconnectFallbackTask?.cancel()
+                fastReconnectFallbackTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(3.5))
+                    guard let self, !Task.isCancelled else { return }
+                    if self.handshakePhase == .awaitingUserConfirmation {
+                        self.appendLog("未收到 OK 确认，自动尝试静默读取 Wi-Fi (0x0A)")
+                        self.requestWiFiCredentialsRefresh()
+                    }
+                }
+            }
         } else if wifiControlChar != nil {
             requestWiFiCredentialsRefresh()
         }

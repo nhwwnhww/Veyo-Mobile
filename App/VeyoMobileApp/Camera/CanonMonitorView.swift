@@ -563,8 +563,23 @@ struct CanonMonitorView: View {
                 }
 
                 if controller.connectionState.isConnecting {
-                    ProgressView()
-                        .tint(VeyoTheme.accent)
+                    VStack(spacing: 10) {
+                        ProgressView()
+                            .tint(VeyoTheme.accent)
+                        if controller.bluetoothClient.connectedDeviceID != nil {
+                            Button {
+                                controller.bluetoothClient.requestWiFiCredentialsRefresh()
+                            } label: {
+                                Text("相机已配对？跳过等待直接读取 Wi-Fi")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(VeyoTheme.accent)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(VeyoTheme.accent.opacity(0.14), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 } else {
                     HStack(spacing: 10) {
                         Button {
@@ -601,12 +616,12 @@ struct CanonMonitorView: View {
 
                 if !controller.bluetoothClient.debugLogs.isEmpty {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("蓝牙握手诊断日志")
+                        Text("蓝牙握手诊断日志（最新在上）")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(VeyoTheme.accent)
                         ScrollView {
                             VStack(alignment: .leading, spacing: 2) {
-                                ForEach(Array(controller.bluetoothClient.debugLogs.suffix(10).enumerated()), id: \.offset) { _, line in
+                                ForEach(Array(controller.bluetoothClient.debugLogs.suffix(12).reversed().enumerated()), id: \.offset) { _, line in
                                     Text(line)
                                         .font(.system(size: 10, design: .monospaced))
                                         .foregroundStyle(.white.opacity(0.75))

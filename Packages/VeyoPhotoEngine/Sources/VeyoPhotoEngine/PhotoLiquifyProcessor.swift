@@ -221,11 +221,11 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
                 for i in 1..<stroke.points.count {
                     let p0 = stroke.points[i - 1]
                     let p1 = stroke.points[i]
-                    // Convert SwiftUI top-left Y-down to CoreImage/Metal Y-up
+                    // Both SwiftUI and CIImageProcessorKernel's Metal textures use top-left Y-down UV [0, 1]
                     let u0 = p0.x
-                    let v0 = 1.0 - p0.y
+                    let v0 = p0.y
                     let u1 = p1.x
-                    let v1 = 1.0 - p1.y
+                    let v1 = p1.y
 
                     let du = u1 - u0
                     let dv = v1 - v0
@@ -266,7 +266,7 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
                 let spacing = max(0.012, radius * 0.35)
                 for pt in stroke.points {
                     let cu = pt.x
-                    let cv = 1.0 - pt.y
+                    let cv = pt.y
                     if let lu = lastU, let lv = lastV {
                         if hypot((cu - lu) * scaleX, (cv - lv) * scaleY) < spacing {
                             continue
@@ -296,7 +296,7 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
                         gW: gW,
                         gH: gH,
                         centerU: pt.x,
-                        centerV: 1.0 - pt.y,
+                        centerV: pt.y,
                         radius: radius,
                         strength: strength,
                         scaleX: scaleX,
@@ -518,7 +518,7 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
         scaleY: Double
     ) {
         let cU = face.faceCenter.x
-        let cV = 1.0 - face.faceCenter.y
+        let cV = face.faceCenter.y
         let fR = max(0.015, face.faceRadius)
 
         // 1. Small Face (gentle radial pinch around face center)
@@ -546,7 +546,7 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
             let pullFactor = 0.16 * t
             for cheek in [face.leftCheek, face.rightCheek] {
                 let ku = cheek.x
-                let kv = 1.0 - cheek.y
+                let kv = cheek.y
                 let du = (cU - ku) * pullFactor
                 let dv = (cV - kv) * pullFactor * 0.45
                 applyPushStamp(
@@ -573,7 +573,7 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
             let pullFactor = 0.15 * t
             for jaw in [face.leftJaw, face.rightJaw] {
                 let ju = jaw.x
-                let jv = 1.0 - jaw.y
+                let jv = jaw.y
                 let du = (cU - ju) * pullFactor
                 let dv = (cV - jv) * pullFactor * 0.35
                 applyPushStamp(
@@ -592,7 +592,7 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
                 )
             }
             let chU = face.chin.x
-            let chV = 1.0 - face.chin.y
+            let chV = face.chin.y
             applyPushStamp(
                 field: &field,
                 scratch: &scratch,
@@ -620,7 +620,7 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
                     gW: gW,
                     gH: gH,
                     centerU: eye.x,
-                    centerV: 1.0 - eye.y,
+                    centerV: eye.y,
                     radius: eR,
                     strength: t * 0.65,
                     isPinch: false,
@@ -634,12 +634,12 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
         if face.slimNose > 0.01 {
             let t = face.slimNose / 100.0
             let nCenterU = face.noseCenter.x
-            let nCenterV = 1.0 - face.noseCenter.y
+            let nCenterV = face.noseCenter.y
             let nR = max(0.008, face.noseRadius * 1.25)
             let pull = 0.22 * t
             for wing in [face.leftNose, face.rightNose] {
                 let wu = wing.x
-                let wv = 1.0 - wing.y
+                let wv = wing.y
                 applyPushStamp(
                     field: &field,
                     scratch: &scratch,

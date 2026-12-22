@@ -446,14 +446,7 @@ struct PhotoLiquifyView: View {
                         if activeTab == .autoFace, let selID = selectedFaceID,
                            let face = draftSettings.faceAdjustments.first(where: { $0.id == selID }) {
                             Button {
-                                focusOnNormalizedRect(
-                                    centerX: face.faceCenter.x,
-                                    centerY: face.faceCenter.y,
-                                    boxWidth: face.boxWidth,
-                                    targetFill: 0.42,
-                                    stageSize: stageSize,
-                                    fitRect: fitRect
-                                )
+                                focusOnFace(face, stageSize: stageSize, fitRect: fitRect)
                             } label: {
                                 HStack(spacing: 4) {
                                     Image(systemName: "scope")
@@ -469,14 +462,7 @@ struct PhotoLiquifyView: View {
                         } else if activeTab == .autoBody, let selID = selectedBodyID,
                                   let body = draftSettings.bodyAdjustments.first(where: { $0.id == selID }) {
                             Button {
-                                focusOnNormalizedRect(
-                                    centerX: body.torsoCenter.x,
-                                    centerY: body.boxY + body.boxHeight * 0.5,
-                                    boxWidth: body.boxWidth,
-                                    targetFill: 0.55,
-                                    stageSize: stageSize,
-                                    fitRect: fitRect
-                                )
+                                focusOnBody(body, stageSize: stageSize, fitRect: fitRect)
                             } label: {
                                 HStack(spacing: 4) {
                                     Image(systemName: "scope")
@@ -614,20 +600,16 @@ struct PhotoLiquifyView: View {
                     .padding(.bottom, 10)
                 }
             }
+            .onChange(of: activeTab) { oldTab, newTab in
+                handleTabChanged(from: oldTab, to: newTab, stageSize: stageSize, fitRect: fitRect)
+            }
             .onChange(of: selectedFaceID) { _, newID in
                 guard isFocusZoomActive, activeTab == .autoFace, zoomScale > 1.05 else { return }
                 guard let newID,
                       let face = draftSettings.faceAdjustments.first(where: { $0.id == newID }) else {
                     return
                 }
-                focusOnNormalizedRect(
-                    centerX: face.faceCenter.x,
-                    centerY: face.faceCenter.y,
-                    boxWidth: face.boxWidth,
-                    targetFill: 0.42,
-                    stageSize: stageSize,
-                    fitRect: fitRect
-                )
+                focusOnFace(face, stageSize: stageSize, fitRect: fitRect)
             }
             .onChange(of: selectedBodyID) { _, newID in
                 guard isFocusZoomActive, activeTab == .autoBody, zoomScale > 1.05 else { return }
@@ -635,14 +617,7 @@ struct PhotoLiquifyView: View {
                       let body = draftSettings.bodyAdjustments.first(where: { $0.id == newID }) else {
                     return
                 }
-                focusOnNormalizedRect(
-                    centerX: body.torsoCenter.x,
-                    centerY: body.boxY + body.boxHeight * 0.5,
-                    boxWidth: body.boxWidth,
-                    targetFill: 0.55,
-                    stageSize: stageSize,
-                    fitRect: fitRect
-                )
+                focusOnBody(body, stageSize: stageSize, fitRect: fitRect)
             }
             .contentShape(Rectangle())
             .gesture(
@@ -708,6 +683,7 @@ struct PhotoLiquifyView: View {
                             panOffset = .zero
                             lastPanOffset = .zero
                             isPanningMode = false
+                            isFocusZoomActive = false
                         }
                     }
                     .onEnded { _ in
@@ -1356,16 +1332,153 @@ struct PhotoLiquifyView: View {
 
     // MARK: - Viewport Focus & Reset
 
+    private func focusOnFace(_ face: PhotoLiquifyFaceAdjustment, stageSize: CGSize, fitRect: CGRect) {
+        focusOnNormalizedRect(
+            centerX: face.faceCenter.x,
+            centerY: face.faceCenter.y,
+            boxWidth: face.boxWidth,
+            boxHeight: face.boxHeight,
+            targetFill: 0.42,
+            minZoom: 1.8,
+            stageSize: stageSize,
+            fitRect: fitRect
+        )
+    }
+
+    private func focusOnBody(_ body: PhotoLiquifyBodyAdjustment, stageSize: CGSize, fitRect: CGRect) {
+        focusOnNormalizedRect(
+            centerX: body.torsoCenter.x,
+            centerY: body.boxY + body.boxHeight * 0.5,
+            boxWidth: body.boxWidth,
+            boxHeight: body.boxHeight,
+            targetFill: 0.68,
+            minZoom: 1.35,
+            stageSize: stageSize,
+            fitRect: fitRect
+        )
+    }
+
+    private func handleTabChanged(
+        from oldTab: LiquifyStudioTab,
+        to newTab: LiquifyStudioTab,
+        stageSize: CGSize,
+        fitRect: CGRect
+    ) {
+        let shouldFollowFocus = isFocusZoomActive && zoomScale > 1.05
+
+        switch (oldTab, newTab) {
+        case (.autoFace, .autoBody):
+            guard let faceID = selectedFaceID,
+                  let face = draftSettings.faceAdjustments.first(where: { $0.id == faceID }) else {
+                return
+            }
+            if let matchedBodyID = matchingLiquifyBodyID(for: face, in: draftSettings.bodyAdjustments) {
+                if selectedBodyID != matchedBodyID {
+                    selectedBodyID = matchedBodyID
+                } else if shouldFollowFocus,
+                          let body = draftSettings.bodyAdjustments.first(where: { $0.id == matchedBodyID }) {
+                    focusOnBody(body, stageSize: stageSize, fitRect: fitRect)
+                }
+            } else if shouldFollowFocus,
+                      let selID = selectedBodyID,
+                      let body = draftSettings.bodyAdjustments.first(where: { $0.id == selID }) {
+                focusOnBody(body, stageSize: stageSize, fitRect: fitRect)
+            }
+
+        case (.autoBody, .autoFace):
+            guard let bodyID = selectedBodyID,
+                  let body = draftSettings.bodyAdjustments.first(where: { $0.id == bodyID }) else {
+                return
+            }
+            if let matchedFaceID = matchingLiquifyFaceID(for: body, in: draftSettings.faceAdjustments) {
+                if selectedFaceID != matchedFaceID {
+                    selectedFaceID = matchedFaceID
+                } else if shouldFollowFocus,
+                          let face = draftSettings.faceAdjustments.first(where: { $0.id == matchedFaceID }) {
+                    focusOnFace(face, stageSize: stageSize, fitRect: fitRect)
+                }
+            } else if shouldFollowFocus,
+                      let selID = selectedFaceID,
+                      let face = draftSettings.faceAdjustments.first(where: { $0.id == selID }) {
+                focusOnFace(face, stageSize: stageSize, fitRect: fitRect)
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func matchingLiquifyBodyID(
+        for face: PhotoLiquifyFaceAdjustment,
+        in bodies: [PhotoLiquifyBodyAdjustment]
+    ) -> UUID? {
+        var bestID: UUID? = nil
+        var bestScore: Double = .greatestFiniteMagnitude
+        for body in bodies {
+            guard let score = liquifyFaceBodyMatchScore(face: face, body: body) else { continue }
+            if score < bestScore {
+                bestScore = score
+                bestID = body.id
+            }
+        }
+        return bestID
+    }
+
+    private func matchingLiquifyFaceID(
+        for body: PhotoLiquifyBodyAdjustment,
+        in faces: [PhotoLiquifyFaceAdjustment]
+    ) -> UUID? {
+        var bestID: UUID? = nil
+        var bestScore: Double = .greatestFiniteMagnitude
+        for face in faces {
+            guard let score = liquifyFaceBodyMatchScore(face: face, body: body) else { continue }
+            if score < bestScore {
+                bestScore = score
+                bestID = face.id
+            }
+        }
+        return bestID
+    }
+
+    private func liquifyFaceBodyMatchScore(
+        face: PhotoLiquifyFaceAdjustment,
+        body: PhotoLiquifyBodyAdjustment
+    ) -> Double? {
+        let dx = face.faceCenter.x - body.headCenter.x
+        let dy = face.faceCenter.y - body.headCenter.y
+        let dist = hypot(dx, dy)
+
+        let refRadius = max(face.faceRadius, body.headRadius, 0.03)
+        let padX = max(body.boxWidth * 0.15, refRadius * 0.8)
+        let padY = max(body.boxHeight * 0.12, refRadius * 1.2)
+        let inUpperBodyBounds =
+            face.faceCenter.x >= (body.boxX - padX) &&
+            face.faceCenter.x <= (body.boxX + body.boxWidth + padX) &&
+            face.faceCenter.y >= (body.boxY - padY) &&
+            face.faceCenter.y <= (body.boxY + body.boxHeight * 0.55 + padY)
+
+        let maxAllowedDist = max(0.18, refRadius * 4.5)
+        guard dist <= maxAllowedDist || inUpperBodyBounds else {
+            return nil
+        }
+        return inUpperBodyBounds ? dist * 0.75 : dist
+    }
+
     private func focusOnNormalizedRect(
         centerX: Double,
         centerY: Double,
         boxWidth: Double,
+        boxHeight: Double,
         targetFill: CGFloat,
+        minZoom: CGFloat,
         stageSize: CGSize,
         fitRect: CGRect
     ) {
         let boxPxW = max(16, CGFloat(boxWidth) * fitRect.width)
-        let targetZoom = min(max((stageSize.width * targetFill) / boxPxW, 1.8), 7.5)
+        let boxPxH = max(16, CGFloat(boxHeight) * fitRect.height)
+        let scaleForW = (stageSize.width * targetFill) / boxPxW
+        let scaleForH = (stageSize.height * targetFill) / boxPxH
+        let targetZoom = min(max(min(scaleForW, scaleForH), minZoom), 7.5)
         let stageX = fitRect.minX + CGFloat(centerX) * fitRect.width
         let stageY = fitRect.minY + CGFloat(centerY) * fitRect.height
         let dx = (stageSize.width * 0.5 - stageX) * targetZoom

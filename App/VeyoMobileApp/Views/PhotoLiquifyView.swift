@@ -7,14 +7,16 @@ import VeyoPhotoEngine
 
 private enum LiquifyStudioTab: String, CaseIterable, Identifiable {
     case autoFace
+    case autoBody
     case manual
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .autoFace: return "自动美型"
-        case .manual: return "手动液化"
+        case .autoFace: return "美颜"
+        case .autoBody: return "瘦身"
+        case .manual: return "手动"
         }
     }
 }
@@ -49,13 +51,45 @@ private enum AutoFaceParam: String, CaseIterable, Identifiable {
     }
 }
 
+private enum AutoBodyParam: String, CaseIterable, Identifiable {
+    case slimWaist
+    case slimLegs
+    case elongateLegs
+    case smallHead
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .slimWaist: return "瘦腰"
+        case .slimLegs: return "瘦腿"
+        case .elongateLegs: return "长腿"
+        case .smallHead: return "小头"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .slimWaist: return "figure.stand"
+        case .slimLegs: return "figure.walk"
+        case .elongateLegs: return "arrow.up.and.down"
+        case .smallHead: return "person.crop.circle"
+        }
+    }
+
+    var requiresLegs: Bool {
+        self == .slimLegs || self == .elongateLegs
+    }
+}
+
 private struct SendableCGImageForLiquify: @unchecked Sendable {
     let image: CGImage
 }
 
 /// Full-screen interactive GPU Liquify Studio:
 /// - Phase 1: Manual GPU Liquify Brush (Push / Pinch / Bloat / Restore)
-/// - Phase 2: On-device Vision AI Auto Face Liquify (瘦脸 / 收下颌 / 大眼 / 瘦鼻 / 小脸) with multi-person group selection & focus zoom
+/// - Phase 2: On-device Vision AI Auto Face Liquify (aesthetically calibrated curve + multi-face selector)
+/// - Phase 3: On-device Vision AI Auto Body Liquify (瘦腰 / 瘦腿 / 长腿 / 小头) + Background Straight-Line Protection
 struct PhotoLiquifyView: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var viewModel: DarkroomViewModel
@@ -70,12 +104,21 @@ struct PhotoLiquifyView: View {
     @State private var redoStack: [PhotoLiquifyStroke] = []
 
     // Auto Face state
-    @State private var isDetectingFaces = false
+    @State private var isDetectingAI = false
     @State private var detectedFaceAvatars: [UUID: Data] = [:]
-    @State private var selectedFaceID: UUID? // nil = All faces together (全员)
-    @State private var selectedAutoParam: AutoFaceParam = .slimFace
+    @State private var selectedFaceID: UUID? // nil = All faces (全员)
+    @State private var selectedAutoFaceParam: AutoFaceParam = .slimFace
+
+    // Auto Body state (Phase 3)
+    @State private var detectedBodyAvatars: [UUID: Data] = [:]
+    @State private var selectedBodyID: UUID? // nil = All bodies (全员)
+    @State private var selectedAutoBodyParam: AutoBodyParam = .slimWaist
+
+    // Background Straight-Line Protection mask (Phase 3)
+    @State private var personMaskGrid: [Float]?
+
     @State private var isScrubbingAutoSlider = false
-    @State private var showFaceBoxes = true
+    @State private var showSubjectBoxes = true
 
     // Manual Brush state
     @State private var selectedTool: PhotoLiquifyToolKind = .push
@@ -93,6 +136,7 @@ struct PhotoLiquifyView: View {
     @State private var lastPanOffset: CGSize = .zero
     @State private var isPanningMode = false
 
+    private let gridSize = 224
     private let processor = PhotoLiquifyProcessor(gridSize: 224)
     private let ciContext: CIContext = {
         if let device = MTLCreateSystemDefaultDevice() {
@@ -138,7 +182,7 @@ struct PhotoLiquifyView: View {
                 baseImage = base
                 if let cg = base.cgImage {
                     baseCIImage = CIImage(cgImage: cg)
-                    runFaceDetection(on: cg)
+                    runOnDeviceVisionAnalysis(on: cg)
                 }
                 renderPreviewImage()
             }
@@ -158,7 +202,7 @@ struct PhotoLiquifyView: View {
 
             Spacer()
 
-            // Dual-mode switcher: 自动美型 | 手动液化
+            // Tri-mode switcher: 美颜 | 瘦身 | 手动
             HStack(spacing: 2) {
                 ForEach(LiquifyStudioTab.allCases) { tab in
                     let active = activeTab == tab
@@ -166,7 +210,7 @@ struct PhotoLiquifyView: View {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         withAnimation(.easeInOut(duration: 0.16)) {
                             activeTab = tab
-                            if tab == .autoFace {
+                            if tab != .manual {
                                 isPanningMode = false
                             }
                         }
@@ -253,7 +297,7 @@ struct PhotoLiquifyView: View {
 
                         // Interactive Face Selection Overlays in Auto Face mode
                         if activeTab == .autoFace,
-                           showFaceBoxes,
+                           showSubjectBoxes,
                            !isScrubbingAutoSlider,
                            !isComparingOriginal,
                            !draftSettings.faceAdjustments.isEmpty {
@@ -297,6 +341,53 @@ struct PhotoLiquifyView: View {
                                 .position(x: rect.midX, y: rect.midY)
                             }
                         }
+
+                        // Interactive Body Selection Overlays in Auto Body mode (Phase 3)
+                        if activeTab == .autoBody,
+                           showSubjectBoxes,
+                           !isScrubbingAutoSlider,
+                           !isComparingOriginal,
+                           !draftSettings.bodyAdjustments.isEmpty {
+                            ForEach(Array(draftSettings.bodyAdjustments.enumerated()), id: \.element.id) { idx, body in
+                                let isSelected = selectedBodyID == nil || selectedBodyID == body.id
+                                let isPrimarySelected = selectedBodyID == body.id
+                                let rect = CGRect(
+                                    x: fitRect.minX + CGFloat(body.boxX) * fitRect.width,
+                                    y: fitRect.minY + CGFloat(body.boxY) * fitRect.height,
+                                    width: max(22, CGFloat(body.boxWidth) * fitRect.width),
+                                    height: max(30, CGFloat(body.boxHeight) * fitRect.height)
+                                )
+
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    selectedBodyID = (selectedBodyID == body.id) ? nil : body.id
+                                } label: {
+                                    ZStack(alignment: .topLeading) {
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .stroke(
+                                                isPrimarySelected ? VeyoTheme.accent : Color.white.opacity(isSelected ? 0.65 : 0.22),
+                                                style: StrokeStyle(lineWidth: isPrimarySelected ? (2.0 / zoomScale) : (1.1 / zoomScale), dash: [5 / zoomScale, 3 / zoomScale])
+                                            )
+                                            .frame(width: rect.width, height: rect.height)
+
+                                        if draftSettings.bodyAdjustments.count > 1 || !body.isDefault {
+                                            Text("#\(idx + 1)")
+                                                .font(.system(size: max(7, 9 / zoomScale), weight: .bold, design: .monospaced))
+                                                .foregroundStyle(isPrimarySelected ? VeyoTheme.onAccent : .white)
+                                                .padding(.horizontal, 4 / zoomScale)
+                                                .padding(.vertical, 1 / zoomScale)
+                                                .background(
+                                                    isPrimarySelected ? VeyoTheme.accent : Color.black.opacity(0.65),
+                                                    in: Capsule()
+                                                )
+                                                .offset(y: -14 / zoomScale)
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .position(x: rect.midX, y: rect.midY)
+                            }
+                        }
                     }
                     .scaleEffect(zoomScale)
                     .offset(panOffset)
@@ -319,7 +410,7 @@ struct PhotoLiquifyView: View {
                         .allowsHitTesting(false)
                 }
 
-                // Original comparison badge or detecting spinner
+                // Top status pill (Compare / Detecting)
                 VStack {
                     if isComparingOriginal {
                         Text("原图对比中")
@@ -330,10 +421,10 @@ struct PhotoLiquifyView: View {
                             .background(Color.black.opacity(0.72), in: Capsule())
                             .overlay(Capsule().stroke(Color.white.opacity(0.25), lineWidth: 0.8))
                             .padding(.top, 12)
-                    } else if isDetectingFaces && activeTab == .autoFace {
+                    } else if isDetectingAI && activeTab != .manual {
                         HStack(spacing: 6) {
                             ProgressView().scaleEffect(0.65).tint(.white)
-                            Text("正在识别面部关键点…")
+                            Text("正在识别面部与人体关键点…")
                         }
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.white)
@@ -349,12 +440,19 @@ struct PhotoLiquifyView: View {
                 // Bottom floating canvas utilities
                 VStack {
                     Spacer()
-                    HStack(spacing: 7) {
-                        // Focus on selected face (huge win for group photos!)
+                    HStack(spacing: 6) {
+                        // Focus on selected face / body or manual zoom-pan
                         if activeTab == .autoFace, let selID = selectedFaceID,
                            let face = draftSettings.faceAdjustments.first(where: { $0.id == selID }) {
                             Button {
-                                focusOnFace(face, stageSize: stageSize, fitRect: fitRect)
+                                focusOnNormalizedRect(
+                                    centerX: face.faceCenter.x,
+                                    centerY: face.faceCenter.y,
+                                    boxWidth: face.boxWidth,
+                                    targetFill: 0.42,
+                                    stageSize: stageSize,
+                                    fitRect: fitRect
+                                )
                             } label: {
                                 HStack(spacing: 4) {
                                     Image(systemName: "scope")
@@ -362,7 +460,30 @@ struct PhotoLiquifyView: View {
                                 }
                                 .font(.system(size: 11, weight: .bold))
                                 .foregroundStyle(VeyoTheme.onAccent)
-                                .padding(.horizontal, 10)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
+                                .background(VeyoTheme.accent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        } else if activeTab == .autoBody, let selID = selectedBodyID,
+                                  let body = draftSettings.bodyAdjustments.first(where: { $0.id == selID }) {
+                            Button {
+                                focusOnNormalizedRect(
+                                    centerX: body.torsoCenter.x,
+                                    centerY: body.boxY + body.boxHeight * 0.5,
+                                    boxWidth: body.boxWidth,
+                                    targetFill: 0.55,
+                                    stageSize: stageSize,
+                                    fitRect: fitRect
+                                )
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "scope")
+                                    Text("放大看此人")
+                                }
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(VeyoTheme.onAccent)
+                                .padding(.horizontal, 9)
                                 .padding(.vertical, 6)
                                 .background(VeyoTheme.accent, in: Capsule())
                             }
@@ -387,7 +508,7 @@ struct PhotoLiquifyView: View {
                                 }
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(isPanningMode ? VeyoTheme.onAccent : .white)
-                                .padding(.horizontal, 10)
+                                .padding(.horizontal, 9)
                                 .padding(.vertical, 6)
                                 .background(isPanningMode ? VeyoTheme.accent : Color.black.opacity(0.68), in: Capsule())
                                 .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.7))
@@ -399,24 +520,46 @@ struct PhotoLiquifyView: View {
                             Button {
                                 resetViewport()
                             } label: {
-                                Text("复位视图")
+                                Text("复位")
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(.white)
-                                    .padding(.horizontal, 9)
+                                    .padding(.horizontal, 8)
                                     .padding(.vertical, 6)
                                     .background(Color.black.opacity(0.68), in: Capsule())
                             }
                             .buttonStyle(.plain)
                         }
 
-                        if activeTab == .autoFace && !draftSettings.faceAdjustments.isEmpty {
+                        // Phase 3: Background Straight-Line Protection toggle
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            draftSettings.protectBackground.toggle()
+                            renderPreviewImage()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: draftSettings.protectBackground ? "shield.checkered" : "shield")
+                                Text("背景保护")
+                            }
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundStyle(draftSettings.protectBackground ? VeyoTheme.onAccent : .white.opacity(0.9))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(
+                                draftSettings.protectBackground ? VeyoTheme.accent : Color.black.opacity(0.68),
+                                in: Capsule()
+                            )
+                            .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.7))
+                        }
+                        .buttonStyle(.plain)
+
+                        if activeTab != .manual {
                             Button {
-                                showFaceBoxes.toggle()
+                                showSubjectBoxes.toggle()
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             } label: {
-                                Image(systemName: showFaceBoxes ? "viewfinder" : "viewfinder.circle")
+                                Image(systemName: showSubjectBoxes ? "viewfinder" : "viewfinder.circle")
                                     .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(showFaceBoxes ? VeyoTheme.accent : .white.opacity(0.7))
+                                    .foregroundStyle(showSubjectBoxes ? VeyoTheme.accent : .white.opacity(0.7))
                                     .frame(width: 28, height: 28)
                                     .background(Color.black.opacity(0.68), in: Circle())
                             }
@@ -432,10 +575,10 @@ struct PhotoLiquifyView: View {
                                 draftSettings.reset()
                                 renderPreviewImage()
                             } label: {
-                                Text("全部重置")
+                                Text("重置")
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(.white.opacity(0.9))
-                                    .padding(.horizontal, 9)
+                                    .padding(.horizontal, 8)
                                     .padding(.vertical, 6)
                                     .background(Color.black.opacity(0.68), in: Capsule())
                             }
@@ -443,13 +586,13 @@ struct PhotoLiquifyView: View {
                         }
 
                         // Press-and-hold Compare Original pill
-                        HStack(spacing: 4) {
+                        HStack(spacing: 3) {
                             Image(systemName: "rectangle.lefthalf.inset.filled.arrow.left")
                             Text("对比")
                         }
                         .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(isComparingOriginal ? VeyoTheme.onAccent : .white)
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 9)
                         .padding(.vertical, 6)
                         .background(isComparingOriginal ? VeyoTheme.accent : Color.black.opacity(0.68), in: Capsule())
                         .overlay(Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.7))
@@ -466,16 +609,15 @@ struct PhotoLiquifyView: View {
                                 }
                         )
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 10)
                     .padding(.bottom, 10)
                 }
             }
             .contentShape(Rectangle())
             .gesture(
-                DragGesture(minimumDistance: activeTab == .autoFace ? 6 : 0)
+                DragGesture(minimumDistance: activeTab != .manual ? 6 : 0)
                     .onChanged { value in
-                        // In Auto Face mode, dragging directly pans when zoomed in!
-                        if activeTab == .autoFace || isPanningMode {
+                        if activeTab != .manual || isPanningMode {
                             if zoomScale > 1.02 {
                                 panOffset = CGSize(
                                     width: lastPanOffset.width + value.translation.width,
@@ -510,7 +652,7 @@ struct PhotoLiquifyView: View {
                         renderPreviewImage()
                     }
                     .onEnded { _ in
-                        if activeTab == .autoFace || isPanningMode {
+                        if activeTab != .manual || isPanningMode {
                             lastPanOffset = panOffset
                             return
                         }
@@ -557,13 +699,16 @@ struct PhotoLiquifyView: View {
         }
     }
 
-    // MARK: - Bottom Control Deck (Auto Face vs Manual Brush)
+    // MARK: - Bottom Control Deck
 
     private var bottomControlDeck: some View {
         Group {
-            if activeTab == .autoFace {
+            switch activeTab {
+            case .autoFace:
                 autoFaceControlDeck
-            } else {
+            case .autoBody:
+                autoBodyControlDeck
+            case .manual:
                 manualBrushControlDeck
             }
         }
@@ -579,7 +724,7 @@ struct PhotoLiquifyView: View {
 
     private var autoFaceControlDeck: some View {
         VStack(spacing: 10) {
-            if draftSettings.faceAdjustments.isEmpty && !isDetectingFaces {
+            if draftSettings.faceAdjustments.isEmpty && !isDetectingAI {
                 VStack(spacing: 8) {
                     Text("未在当前画面中检测到清晰人脸")
                         .font(.caption.weight(.semibold))
@@ -654,7 +799,6 @@ struct PhotoLiquifyView: View {
                         }
                     }
 
-                    // 1-Tap Natural Retouch Preset
                     Button {
                         applyNaturalFacePreset()
                     } label: {
@@ -674,17 +818,17 @@ struct PhotoLiquifyView: View {
                 .padding(.horizontal, 14)
                 .padding(.top, 10)
 
-                // Row 2: Active Parameter Precision Slider
+                // Row 2: Active Face Parameter Slider
                 HStack(spacing: 10) {
-                    Text(selectedAutoParam.title)
+                    Text(selectedAutoFaceParam.title)
                         .font(.caption.weight(.bold))
                         .foregroundStyle(VeyoTheme.textPrimary)
                         .frame(width: 44, alignment: .leading)
 
                     Slider(
                         value: Binding(
-                            get: { currentAutoParamValue(selectedAutoParam) },
-                            set: { updateAutoParamValue($0, for: selectedAutoParam) }
+                            get: { currentAutoFaceValue(selectedAutoFaceParam) },
+                            set: { updateAutoFaceValue($0, for: selectedAutoFaceParam) }
                         ),
                         in: 0...100,
                         onEditingChanged: { editing in
@@ -693,7 +837,7 @@ struct PhotoLiquifyView: View {
                     )
                     .tint(VeyoTheme.accent)
 
-                    Text("\(Int(currentAutoParamValue(selectedAutoParam).rounded()))")
+                    Text("\(Int(currentAutoFaceValue(selectedAutoFaceParam).rounded()))")
                         .font(.caption.weight(.bold).monospacedDigit())
                         .foregroundStyle(VeyoTheme.accent)
                         .frame(width: 28, alignment: .trailing)
@@ -703,11 +847,11 @@ struct PhotoLiquifyView: View {
                 // Row 3: 5 Auto Face Parameter Pills
                 HStack(spacing: 6) {
                     ForEach(AutoFaceParam.allCases) { param in
-                        let isSel = selectedAutoParam == param
-                        let val = Int(currentAutoParamValue(param).rounded())
+                        let isSel = selectedAutoFaceParam == param
+                        let val = Int(currentAutoFaceValue(param).rounded())
                         Button {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            selectedAutoParam = param
+                            selectedAutoFaceParam = param
                         } label: {
                             VStack(spacing: 3) {
                                 ZStack(alignment: .topTrailing) {
@@ -743,11 +887,198 @@ struct PhotoLiquifyView: View {
         }
     }
 
-    // MARK: - Manual Brush Deck (Polished with Beginner Tips)
+    // MARK: - Phase 3: Auto Body Liquify Deck
+
+    private var selectedBodiesHaveLegs: Bool {
+        targetBodyIndices().contains { draftSettings.bodyAdjustments[$0].hasLegs }
+    }
+
+    private var autoBodyControlDeck: some View {
+        VStack(spacing: 10) {
+            if draftSettings.bodyAdjustments.isEmpty && !isDetectingAI {
+                VStack(spacing: 8) {
+                    Text("未在当前画面中检测到清晰人体骨骼")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            activeTab = .manual
+                        }
+                    } label: {
+                        Text("切换到手动液化画笔")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(VeyoTheme.onAccent)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(VeyoTheme.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
+            } else {
+                // Row 1: Body Picker Strip + 1-Tap Natural Body Preset
+                HStack(spacing: 8) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            if draftSettings.bodyAdjustments.count > 1 {
+                                let allSelected = selectedBodyID == nil
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    selectedBodyID = nil
+                                } label: {
+                                    Text("全员 (\(draftSettings.bodyAdjustments.count))")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(allSelected ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(allSelected ? VeyoTheme.accent : VeyoTheme.controlSurface, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            ForEach(Array(draftSettings.bodyAdjustments.enumerated()), id: \.element.id) { idx, body in
+                                let isSel = selectedBodyID == body.id
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    selectedBodyID = body.id
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if let data = detectedBodyAvatars[body.id], let uiImg = UIImage(data: data) {
+                                            Image(uiImage: uiImg)
+                                                .resizable()
+                                                .scaledToFill()
+                                                .frame(width: 22, height: 22)
+                                                .clipShape(Circle())
+                                        }
+                                        Text("#\(idx + 1)")
+                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                        if !body.isDefault {
+                                            Circle()
+                                                .fill(isSel ? VeyoTheme.onAccent : VeyoTheme.accent)
+                                                .frame(width: 5, height: 5)
+                                        }
+                                    }
+                                    .foregroundStyle(isSel ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                                    .padding(.leading, 3)
+                                    .padding(.trailing, 8)
+                                    .padding(.vertical, 3)
+                                    .background(isSel ? VeyoTheme.accent : VeyoTheme.controlSurface, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    Button {
+                        applyNaturalBodyPreset()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 10, weight: .bold))
+                            Text("自然塑形")
+                                .font(.system(size: 11, weight: .bold))
+                        }
+                        .foregroundStyle(VeyoTheme.accent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(VeyoTheme.accent.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 10)
+
+                // Row 2: Active Body Parameter Slider (or leg-missing hint)
+                let paramUnavailable = selectedAutoBodyParam.requiresLegs && !selectedBodiesHaveLegs
+                if paramUnavailable {
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle")
+                            .font(.caption)
+                            .foregroundStyle(VeyoTheme.textMuted)
+                        Text("当前人物仅识别到上半身，「\(selectedAutoBodyParam.title)」需包含腿部的全身或半身照")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: 30)
+                } else {
+                    HStack(spacing: 10) {
+                        Text(selectedAutoBodyParam.title)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                            .frame(width: 44, alignment: .leading)
+
+                        Slider(
+                            value: Binding(
+                                get: { currentAutoBodyValue(selectedAutoBodyParam) },
+                                set: { updateAutoBodyValue($0, for: selectedAutoBodyParam) }
+                            ),
+                            in: 0...100,
+                            onEditingChanged: { editing in
+                                isScrubbingAutoSlider = editing
+                            }
+                        )
+                        .tint(VeyoTheme.accent)
+
+                        Text("\(Int(currentAutoBodyValue(selectedAutoBodyParam).rounded()))")
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(VeyoTheme.accent)
+                            .frame(width: 28, alignment: .trailing)
+                    }
+                    .padding(.horizontal, 16)
+                }
+
+                // Row 3: 4 Auto Body Parameter Pills
+                HStack(spacing: 8) {
+                    ForEach(AutoBodyParam.allCases) { param in
+                        let isSel = selectedAutoBodyParam == param
+                        let val = Int(currentAutoBodyValue(param).rounded())
+                        let dimmed = param.requiresLegs && !selectedBodiesHaveLegs
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            selectedAutoBodyParam = param
+                        } label: {
+                            VStack(spacing: 3) {
+                                ZStack(alignment: .topTrailing) {
+                                    Image(systemName: param.iconName)
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .frame(width: 28, height: 22)
+                                    if val > 0 {
+                                        Circle()
+                                            .fill(isSel ? VeyoTheme.onAccent : VeyoTheme.accent)
+                                            .frame(width: 5, height: 5)
+                                    }
+                                }
+                                Text(val > 0 ? "\(param.title) \(val)" : param.title)
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .monospacedDigit()
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(isSel ? VeyoTheme.onAccent : (dimmed ? VeyoTheme.textMuted : VeyoTheme.textSecondary))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(
+                                isSel ? VeyoTheme.accent : VeyoTheme.controlSurface,
+                                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            )
+                            .opacity(dimmed && !isSel ? 0.55 : 1.0)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 12)
+            }
+        }
+    }
+
+    // MARK: - Manual Brush Deck
 
     private var manualBrushControlDeck: some View {
         VStack(spacing: 10) {
-            // Beginner-friendly 1-line tip
             HStack(spacing: 6) {
                 Image(systemName: "lightbulb.min")
                     .font(.system(size: 11))
@@ -761,7 +1092,6 @@ struct PhotoLiquifyView: View {
             .padding(.horizontal, 16)
             .padding(.top, 10)
 
-            // Sliders: Brush Size & Strength
             VStack(spacing: 7) {
                 HStack(spacing: 10) {
                     Text("大小")
@@ -801,7 +1131,6 @@ struct PhotoLiquifyView: View {
             }
             .padding(.horizontal, 16)
 
-            // 4 Tool Buttons (Push / Pinch / Bloat / Restore)
             HStack(spacing: 8) {
                 ForEach(PhotoLiquifyToolKind.allCases) { tool in
                     let isSelected = selectedTool == tool && !isPanningMode
@@ -832,37 +1161,50 @@ struct PhotoLiquifyView: View {
         }
     }
 
-    // MARK: - Face Detection & Auto-Param Helpers
+    // MARK: - On-Device Vision Analysis (Faces + Body Pose + Person Mask)
 
-    private func runFaceDetection(on cgImage: CGImage) {
-        isDetectingFaces = true
-        let existing = draftSettings.faceAdjustments
+    private func runOnDeviceVisionAnalysis(on cgImage: CGImage) {
+        isDetectingAI = true
+        let existingFaces = draftSettings.faceAdjustments
+        let existingBodies = draftSettings.bodyAdjustments
+        let maskGrid = gridSize
         let box = SendableCGImageForLiquify(image: cgImage)
+
         Task.detached(priority: .userInitiated) {
-            let detector = PhotoLiquifyFaceAnchorDetector()
-            let detected = detector.detectFaces(in: box.image, existingAdjustments: existing)
+            let faces = PhotoLiquifyFaceAnchorDetector().detectFaces(in: box.image, existingAdjustments: existingFaces)
+            let bodies = PhotoLiquifyBodyAnchorDetector().detectBodies(in: box.image, existingAdjustments: existingBodies)
+            let personMask = PhotoLiquifyPersonMaskGenerator().generateMask(from: box.image, gridSize: maskGrid)
+
             await MainActor.run {
-                isDetectingFaces = false
-                if !detected.isEmpty {
-                    draftSettings.faceAdjustments = detected.map(\.adjustment)
-                    var avatars: [UUID: Data] = [:]
-                    for d in detected {
-                        if let data = d.avatarJPEGData {
-                            avatars[d.id] = data
-                        }
+                isDetectingAI = false
+                personMaskGrid = personMask
+
+                if !faces.isEmpty {
+                    draftSettings.faceAdjustments = faces.map(\.adjustment)
+                    var fAvatars: [UUID: Data] = [:]
+                    for f in faces {
+                        if let data = f.avatarJPEGData { fAvatars[f.id] = data }
                     }
-                    detectedFaceAvatars = avatars
-                    // For solo portrait, auto-select that face; for group photos, default to 全员
-                    if detected.count == 1 {
-                        selectedFaceID = detected[0].id
-                    } else {
-                        selectedFaceID = nil
-                    }
-                    renderPreviewImage()
+                    detectedFaceAvatars = fAvatars
+                    selectedFaceID = (faces.count == 1) ? faces[0].id : nil
                 }
+
+                if !bodies.isEmpty {
+                    draftSettings.bodyAdjustments = bodies.map(\.adjustment)
+                    var bAvatars: [UUID: Data] = [:]
+                    for b in bodies {
+                        if let data = b.avatarJPEGData { bAvatars[b.id] = data }
+                    }
+                    detectedBodyAvatars = bAvatars
+                    selectedBodyID = (bodies.count == 1) ? bodies[0].id : nil
+                }
+
+                renderPreviewImage()
             }
         }
     }
+
+    // MARK: - Auto Face Helpers
 
     private func targetFaceIndices() -> [Int] {
         if let selID = selectedFaceID,
@@ -872,7 +1214,7 @@ struct PhotoLiquifyView: View {
         return Array(draftSettings.faceAdjustments.indices)
     }
 
-    private func currentAutoParamValue(_ param: AutoFaceParam) -> Double {
+    private func currentAutoFaceValue(_ param: AutoFaceParam) -> Double {
         let indices = targetFaceIndices()
         guard !indices.isEmpty else { return 0 }
         let sum = indices.reduce(0.0) { acc, i in
@@ -888,7 +1230,7 @@ struct PhotoLiquifyView: View {
         return sum / Double(indices.count)
     }
 
-    private func updateAutoParamValue(_ value: Double, for param: AutoFaceParam) {
+    private func updateAutoFaceValue(_ value: Double, for param: AutoFaceParam) {
         let indices = targetFaceIndices()
         guard !indices.isEmpty else { return }
         draftSettings.isEnabled = true
@@ -910,22 +1252,88 @@ struct PhotoLiquifyView: View {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         draftSettings.isEnabled = true
         for i in indices {
-            draftSettings.faceAdjustments[i].slimFace = 32
+            draftSettings.faceAdjustments[i].slimFace = 28
             draftSettings.faceAdjustments[i].jawline = 22
             draftSettings.faceAdjustments[i].eyeEnlarge = 18
             draftSettings.faceAdjustments[i].slimNose = 16
-            draftSettings.faceAdjustments[i].smallFace = 12
+            draftSettings.faceAdjustments[i].smallFace = 15
         }
         renderPreviewImage()
     }
 
-    private func focusOnFace(_ face: PhotoLiquifyFaceAdjustment, stageSize: CGSize, fitRect: CGRect) {
-        let facePxW = max(24, CGFloat(face.boxWidth) * fitRect.width)
-        let targetZoom = min(max((stageSize.width * 0.42) / facePxW, 1.8), 5.5)
-        let faceStageX = fitRect.minX + CGFloat(face.faceCenter.x) * fitRect.width
-        let faceStageY = fitRect.minY + CGFloat(face.faceCenter.y) * fitRect.height
-        let dx = (stageSize.width * 0.5 - faceStageX) * targetZoom
-        let dy = (stageSize.height * 0.5 - faceStageY) * targetZoom
+    // MARK: - Auto Body Helpers (Phase 3)
+
+    private func targetBodyIndices() -> [Int] {
+        if let selID = selectedBodyID,
+           let idx = draftSettings.bodyAdjustments.firstIndex(where: { $0.id == selID }) {
+            return [idx]
+        }
+        return Array(draftSettings.bodyAdjustments.indices)
+    }
+
+    private func currentAutoBodyValue(_ param: AutoBodyParam) -> Double {
+        let indices = targetBodyIndices()
+        guard !indices.isEmpty else { return 0 }
+        let sum = indices.reduce(0.0) { acc, i in
+            let b = draftSettings.bodyAdjustments[i]
+            switch param {
+            case .slimWaist: return acc + b.slimWaist
+            case .slimLegs: return acc + b.slimLegs
+            case .elongateLegs: return acc + b.elongateLegs
+            case .smallHead: return acc + b.smallHead
+            }
+        }
+        return sum / Double(indices.count)
+    }
+
+    private func updateAutoBodyValue(_ value: Double, for param: AutoBodyParam) {
+        let indices = targetBodyIndices()
+        guard !indices.isEmpty else { return }
+        draftSettings.isEnabled = true
+        for i in indices {
+            switch param {
+            case .slimWaist: draftSettings.bodyAdjustments[i].slimWaist = value
+            case .slimLegs: draftSettings.bodyAdjustments[i].slimLegs = value
+            case .elongateLegs: draftSettings.bodyAdjustments[i].elongateLegs = value
+            case .smallHead: draftSettings.bodyAdjustments[i].smallHead = value
+            }
+        }
+        renderPreviewImage()
+    }
+
+    private func applyNaturalBodyPreset() {
+        let indices = targetBodyIndices()
+        guard !indices.isEmpty else { return }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        draftSettings.isEnabled = true
+        draftSettings.protectBackground = true
+        for i in indices {
+            draftSettings.bodyAdjustments[i].slimWaist = 28
+            draftSettings.bodyAdjustments[i].smallHead = 18
+            if draftSettings.bodyAdjustments[i].hasLegs {
+                draftSettings.bodyAdjustments[i].slimLegs = 26
+                draftSettings.bodyAdjustments[i].elongateLegs = 24
+            }
+        }
+        renderPreviewImage()
+    }
+
+    // MARK: - Viewport Focus & Reset
+
+    private func focusOnNormalizedRect(
+        centerX: Double,
+        centerY: Double,
+        boxWidth: Double,
+        targetFill: CGFloat,
+        stageSize: CGSize,
+        fitRect: CGRect
+    ) {
+        let boxPxW = max(24, CGFloat(boxWidth) * fitRect.width)
+        let targetZoom = min(max((stageSize.width * targetFill) / boxPxW, 1.8), 5.5)
+        let stageX = fitRect.minX + CGFloat(centerX) * fitRect.width
+        let stageY = fitRect.minY + CGFloat(centerY) * fitRect.height
+        let dx = (stageSize.width * 0.5 - stageX) * targetZoom
+        let dy = (stageSize.height * 0.5 - stageY) * targetZoom
 
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
@@ -959,7 +1367,11 @@ struct PhotoLiquifyView: View {
             displayImage = baseImage
             return
         }
-        let warpedCI = processor.apply(to: baseCIImage, settings: effective)
+        let warpedCI = processor.apply(
+            to: baseCIImage,
+            settings: effective,
+            personMask: personMaskGrid
+        )
         if let cg = ciContext.createCGImage(
             warpedCI,
             from: warpedCI.extent,

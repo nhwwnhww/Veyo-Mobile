@@ -1298,11 +1298,122 @@ public struct PhotoLiquifyFaceAdjustment: Identifiable, Codable, Hashable, Senda
     }
 }
 
+/// Non-destructive AI Auto Body Liquify parameters bound to Vision-detected human body pose joints.
+/// All coordinates are normalized `[0, 1]` in top-left display space so preview and full-resolution export match 1:1.
+public struct PhotoLiquifyBodyAdjustment: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    /// Normalized body bounding box (`x, y, width, height` in top-left display space) for tap selection & focus zoom.
+    public var boxX: Double
+    public var boxY: Double
+    public var boxWidth: Double
+    public var boxHeight: Double
+
+    // Body pose anchors (top-left normalized `[0, 1]`)
+    public var headCenter: PhotoLiquifyPoint
+    public var headRadius: Double
+    public var torsoCenter: PhotoLiquifyPoint
+    public var torsoWidth: Double
+    public var leftWaist: PhotoLiquifyPoint
+    public var rightWaist: PhotoLiquifyPoint
+
+    public var hasLegs: Bool
+    public var hipY: Double
+    public var ankleY: Double
+    public var leftThighOuter: PhotoLiquifyPoint
+    public var rightThighOuter: PhotoLiquifyPoint
+    public var leftThighCenter: PhotoLiquifyPoint
+    public var rightThighCenter: PhotoLiquifyPoint
+    public var leftCalfOuter: PhotoLiquifyPoint
+    public var rightCalfOuter: PhotoLiquifyPoint
+    public var leftCalfCenter: PhotoLiquifyPoint
+    public var rightCalfCenter: PhotoLiquifyPoint
+    public var legRadius: Double
+
+    // User-adjustable sliders (`0...100`)
+    public var slimWaist: Double
+    public var slimLegs: Double
+    public var elongateLegs: Double
+    public var smallHead: Double
+
+    public init(
+        id: UUID = UUID(),
+        boxX: Double,
+        boxY: Double,
+        boxWidth: Double,
+        boxHeight: Double,
+        headCenter: PhotoLiquifyPoint,
+        headRadius: Double,
+        torsoCenter: PhotoLiquifyPoint,
+        torsoWidth: Double,
+        leftWaist: PhotoLiquifyPoint,
+        rightWaist: PhotoLiquifyPoint,
+        hasLegs: Bool,
+        hipY: Double,
+        ankleY: Double,
+        leftThighOuter: PhotoLiquifyPoint,
+        rightThighOuter: PhotoLiquifyPoint,
+        leftThighCenter: PhotoLiquifyPoint,
+        rightThighCenter: PhotoLiquifyPoint,
+        leftCalfOuter: PhotoLiquifyPoint,
+        rightCalfOuter: PhotoLiquifyPoint,
+        leftCalfCenter: PhotoLiquifyPoint,
+        rightCalfCenter: PhotoLiquifyPoint,
+        legRadius: Double,
+        slimWaist: Double = 0,
+        slimLegs: Double = 0,
+        elongateLegs: Double = 0,
+        smallHead: Double = 0
+    ) {
+        self.id = id
+        self.boxX = boxX
+        self.boxY = boxY
+        self.boxWidth = boxWidth
+        self.boxHeight = boxHeight
+        self.headCenter = headCenter
+        self.headRadius = max(0.015, headRadius)
+        self.torsoCenter = torsoCenter
+        self.torsoWidth = max(0.02, torsoWidth)
+        self.leftWaist = leftWaist
+        self.rightWaist = rightWaist
+        self.hasLegs = hasLegs
+        self.hipY = min(max(hipY, 0.0), 1.0)
+        self.ankleY = min(max(ankleY, 0.0), 1.0)
+        self.leftThighOuter = leftThighOuter
+        self.rightThighOuter = rightThighOuter
+        self.leftThighCenter = leftThighCenter
+        self.rightThighCenter = rightThighCenter
+        self.leftCalfOuter = leftCalfOuter
+        self.rightCalfOuter = rightCalfOuter
+        self.leftCalfCenter = leftCalfCenter
+        self.rightCalfCenter = rightCalfCenter
+        self.legRadius = max(0.012, legRadius)
+        self.slimWaist = min(max(slimWaist, 0), 100)
+        self.slimLegs = min(max(slimLegs, 0), 100)
+        self.elongateLegs = min(max(elongateLegs, 0), 100)
+        self.smallHead = min(max(smallHead, 0), 100)
+    }
+
+    public var isDefault: Bool {
+        slimWaist <= 0.01 &&
+        slimLegs <= 0.01 &&
+        elongateLegs <= 0.01 &&
+        smallHead <= 0.01
+    }
+
+    public mutating func resetSliders() {
+        slimWaist = 0
+        slimLegs = 0
+        elongateLegs = 0
+        smallHead = 0
+    }
+}
+
 public struct PhotoLiquifySettings: Codable, Hashable, Sendable {
     public var isEnabled: Bool
     public var strokes: [PhotoLiquifyStroke]
     public var faceAdjustments: [PhotoLiquifyFaceAdjustment]
-    /// Reserved for Phase 3 background-line protection via person segmentation.
+    public var bodyAdjustments: [PhotoLiquifyBodyAdjustment]
+    /// When true, dampens warp displacements outside a soft person segmentation mask to keep background straight lines intact.
     public var protectBackground: Bool
 
     public static let `default` = PhotoLiquifySettings()
@@ -1311,11 +1422,13 @@ public struct PhotoLiquifySettings: Codable, Hashable, Sendable {
         isEnabled: Bool = true,
         strokes: [PhotoLiquifyStroke] = [],
         faceAdjustments: [PhotoLiquifyFaceAdjustment] = [],
+        bodyAdjustments: [PhotoLiquifyBodyAdjustment] = [],
         protectBackground: Bool = false
     ) {
         self.isEnabled = isEnabled
         self.strokes = strokes
         self.faceAdjustments = faceAdjustments
+        self.bodyAdjustments = bodyAdjustments
         self.protectBackground = protectBackground
     }
 
@@ -1323,6 +1436,7 @@ public struct PhotoLiquifySettings: Codable, Hashable, Sendable {
         case isEnabled
         case strokes
         case faceAdjustments
+        case bodyAdjustments
         case protectBackground
     }
 
@@ -1331,6 +1445,7 @@ public struct PhotoLiquifySettings: Codable, Hashable, Sendable {
         self.isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
         self.strokes = try container.decodeIfPresent([PhotoLiquifyStroke].self, forKey: .strokes) ?? []
         self.faceAdjustments = try container.decodeIfPresent([PhotoLiquifyFaceAdjustment].self, forKey: .faceAdjustments) ?? []
+        self.bodyAdjustments = try container.decodeIfPresent([PhotoLiquifyBodyAdjustment].self, forKey: .bodyAdjustments) ?? []
         self.protectBackground = try container.decodeIfPresent(Bool.self, forKey: .protectBackground) ?? false
     }
 
@@ -1338,14 +1453,21 @@ public struct PhotoLiquifySettings: Codable, Hashable, Sendable {
         faceAdjustments.contains { !$0.isDefault }
     }
 
+    public var hasActiveBodyAdjustments: Bool {
+        bodyAdjustments.contains { !$0.isDefault }
+    }
+
     public var isDefault: Bool {
-        !isEnabled || (strokes.isEmpty && !hasActiveFaceAdjustments)
+        !isEnabled || (strokes.isEmpty && !hasActiveFaceAdjustments && !hasActiveBodyAdjustments)
     }
 
     public mutating func reset() {
         strokes.removeAll()
         for idx in faceAdjustments.indices {
             faceAdjustments[idx].resetSliders()
+        }
+        for idx in bodyAdjustments.indices {
+            bodyAdjustments[idx].resetSliders()
         }
         isEnabled = true
     }

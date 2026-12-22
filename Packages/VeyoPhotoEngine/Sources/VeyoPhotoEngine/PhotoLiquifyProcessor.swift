@@ -140,7 +140,8 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
 
     public func apply(
         to inputImage: CIImage,
-        settings: PhotoLiquifySettings
+        settings: PhotoLiquifySettings,
+        personMask: [Float]? = nil
     ) -> CIImage {
         guard !settings.isDefault else { return inputImage }
         let extent = inputImage.extent
@@ -148,8 +149,23 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
             return inputImage
         }
 
+        let resolvedMask: [Float]?
+        if settings.protectBackground {
+            if let provided = personMask, provided.count == gridSize * gridSize {
+                resolvedMask = provided
+            } else {
+                resolvedMask = PhotoLiquifyPersonMaskGenerator().generateMask(from: inputImage, gridSize: gridSize)
+            }
+        } else {
+            resolvedMask = nil
+        }
+
         let aspect = Double(extent.width / extent.height)
-        let (fieldData, gridW, gridH) = buildWarpField(settings: settings, aspectRatio: aspect)
+        let (fieldData, gridW, gridH) = buildWarpField(
+            settings: settings,
+            aspectRatio: aspect,
+            personMask: resolvedMask
+        )
 
         let args: [String: Any] = [
             "extent": extent,
@@ -172,7 +188,8 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
 
     private func buildWarpField(
         settings: PhotoLiquifySettings,
-        aspectRatio: Double
+        aspectRatio: Double,
+        personMask: [Float]?
     ) -> (Data, Int, Int) {
         let gW = gridSize
         let gH = gridSize
@@ -182,7 +199,7 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
         let scaleX = aspectRatio >= 1.0 ? aspectRatio : 1.0
         let scaleY = aspectRatio >= 1.0 ? 1.0 : (1.0 / max(0.01, aspectRatio))
 
-        // Interleaved RG32Float array storing (srcU, srcV) in CoreImage Y-up normalized UV [0, 1]
+        // Interleaved RG32Float array storing (srcU, srcV) in Metal top-left Y-down normalized UV [0, 1]
         var field = [Float](repeating: 0, count: count * 2)
         for y in 0..<gH {
             let v = (Float(y) + 0.5) / Float(gH)
@@ -196,7 +213,7 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
 
         var scratch = field
 
-        // 1. Apply AI Auto Face Liquify adjustments first (non-destructive landmark-guided warps)
+        // 1. Apply AI Auto Face Liquify adjustments (aesthetically calibrated landmark-guided warps)
         for face in settings.faceAdjustments where !face.isDefault {
             applyAutoFaceAdjustment(
                 face,
@@ -209,7 +226,20 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
             )
         }
 
-        // 2. Compose manual brush strokes cleanly on top
+        // 2. Apply AI Auto Body local warps (Small Head, Slim Waist, Slim Legs)
+        for body in settings.bodyAdjustments where !body.isDefault {
+            applyAutoBodyLocalAdjustment(
+                body,
+                field: &field,
+                scratch: &scratch,
+                gW: gW,
+                gH: gH,
+                scaleX: scaleX,
+                scaleY: scaleY
+            )
+        }
+
+        // 3. Compose manual brush strokes cleanly on top
         for stroke in settings.strokes {
             guard !stroke.points.isEmpty else { continue }
             let radius = max(0.015, stroke.radius)
@@ -304,6 +334,36 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
                     )
                 }
             }
+        }
+
+        // 4. Phase 3 Background Straight-Line Protection: dampen local displacements outside soft person mask
+        if settings.protectBackground, let mask = personMask, mask.count == count {
+            for y in 0..<gH {
+                let v = (Float(y) + 0.5) / Float(gH)
+                let rowBase = y * gW * 2
+                let maskRow = y * gW
+                for x in 0..<gW {
+                    let u = (Float(x) + 0.5) / Float(gW)
+                    let m = min(max(mask[maskRow + x] * 1.15, 0.0), 1.0)
+                    let idx = rowBase + x * 2
+                    field[idx] = u + (field[idx] - u) * m
+                    field[idx + 1] = v + (field[idx + 1] - v) * m
+                }
+            }
+        }
+
+        // 5. Phase 3 Photographic Leg Elongation (uniform horizontal-band stretch keeps floor/wall lines straight)
+        let maxLegStretchBody = settings.bodyAdjustments
+            .filter { $0.hasLegs && $0.elongateLegs > 0.01 && ($0.ankleY - $0.hipY) > 0.08 }
+            .max { $0.elongateLegs < $1.elongateLegs }
+        if let legBody = maxLegStretchBody {
+            applyVerticalLegElongation(
+                legBody,
+                field: &field,
+                scratch: &scratch,
+                gW: gW,
+                gH: gH
+            )
         }
 
         let data = field.withUnsafeBytes { Data($0) }
@@ -508,6 +568,16 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
 
     // MARK: - AI Auto Face Liquify Warp Synthesis
 
+    /// Perceptual aesthetic response curve (`0...100` -> `0...1`):
+    /// Gives fine, immediately visible response in the `10...45` natural retouching sweet spot
+    /// while capping the upper range cleanly so even `80...100` remains anatomically plausible.
+    @inline(__always)
+    private func aestheticCurve(_ sliderValue: Double) -> Double {
+        let t = min(max(sliderValue / 100.0, 0.0), 1.0)
+        guard t > 0 else { return 0 }
+        return pow(t, 0.78)
+    }
+
     private func applyAutoFaceAdjustment(
         _ face: PhotoLiquifyFaceAdjustment,
         field: inout [Float],
@@ -521,9 +591,9 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
         let cV = face.faceCenter.y
         let fR = max(0.015, face.faceRadius)
 
-        // 1. Small Face (gentle radial pinch around face center)
+        // 1. Small Face (subtle head-to-shoulder proportion refinement)
         if face.smallFace > 0.01 {
-            let t = face.smallFace / 100.0
+            let curve = aestheticCurve(face.smallFace)
             applyRadialStamp(
                 field: &field,
                 scratch: &scratch,
@@ -531,24 +601,26 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
                 gH: gH,
                 centerU: cU,
                 centerV: cV,
-                radius: fR * 1.25,
-                strength: t * 0.42,
+                radius: fR * 1.18,
+                strength: curve * 0.24,
                 isPinch: true,
                 scaleX: scaleX,
                 scaleY: scaleY
             )
         }
 
-        // 2. Slim Face (pull left & right cheeks smoothly inward toward face center)
+        // 2. Slim Face (anatomical lower-cheek & masseter contour inward, preserving cheekbones/ears)
         if face.slimFace > 0.01 {
-            let t = face.slimFace / 100.0
-            let cheekRadius = max(0.015, fR * 0.68)
-            let pullFactor = 0.16 * t
-            for cheek in [face.leftCheek, face.rightCheek] {
+            let curve = aestheticCurve(face.slimFace)
+            let cheekRadius = max(0.015, fR * 0.58)
+            let midRadius = max(0.013, fR * 0.48)
+            let pairs: [(PhotoLiquifyPoint, PhotoLiquifyPoint)] = [
+                (face.leftCheek, face.leftJaw),
+                (face.rightCheek, face.rightJaw)
+            ]
+            for (cheek, jaw) in pairs {
                 let ku = cheek.x
                 let kv = cheek.y
-                let du = (cU - ku) * pullFactor
-                let dv = (cV - kv) * pullFactor * 0.45
                 applyPushStamp(
                     field: &field,
                     scratch: &scratch,
@@ -556,9 +628,26 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
                     gH: gH,
                     centerU: ku,
                     centerV: kv,
-                    deltaU: du,
-                    deltaV: dv,
+                    deltaU: (cU - ku) * 0.088 * curve,
+                    deltaV: (cV - kv) * 0.088 * curve * 0.18,
                     radius: cheekRadius,
+                    strength: 1.0,
+                    scaleX: scaleX,
+                    scaleY: scaleY
+                )
+                // Smooth masseter transition point midway between cheek and jaw
+                let mu = (cheek.x + jaw.x) * 0.5
+                let mv = (cheek.y + jaw.y) * 0.5
+                applyPushStamp(
+                    field: &field,
+                    scratch: &scratch,
+                    gW: gW,
+                    gH: gH,
+                    centerU: mu,
+                    centerV: mv,
+                    deltaU: (cU - mu) * 0.055 * curve,
+                    deltaV: (cV - mv) * 0.055 * curve * 0.16,
+                    radius: midRadius,
                     strength: 1.0,
                     scaleX: scaleX,
                     scaleY: scaleY
@@ -566,16 +655,14 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
             }
         }
 
-        // 3. Jawline / V-Chin (taper lower jaw inward + subtle chin lift)
+        // 3. Jawline / V-Chin (refined jaw-angle taper + gentle chin lift without sharp cone chin)
         if face.jawline > 0.01 {
-            let t = face.jawline / 100.0
-            let jawRadius = max(0.014, fR * 0.56)
-            let pullFactor = 0.15 * t
+            let curve = aestheticCurve(face.jawline)
+            let jawRadius = max(0.014, fR * 0.50)
+            let pullFactor = 0.082 * curve
             for jaw in [face.leftJaw, face.rightJaw] {
                 let ju = jaw.x
                 let jv = jaw.y
-                let du = (cU - ju) * pullFactor
-                let dv = (cV - jv) * pullFactor * 0.35
                 applyPushStamp(
                     field: &field,
                     scratch: &scratch,
@@ -583,8 +670,8 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
                     gH: gH,
                     centerU: ju,
                     centerV: jv,
-                    deltaU: du,
-                    deltaV: dv,
+                    deltaU: (cU - ju) * pullFactor,
+                    deltaV: (cV - jv) * pullFactor * 0.22,
                     radius: jawRadius,
                     strength: 1.0,
                     scaleX: scaleX,
@@ -600,19 +687,19 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
                 gH: gH,
                 centerU: chU,
                 centerV: chV,
-                deltaU: (cU - chU) * 0.05 * t,
-                deltaV: (cV - chV) * 0.06 * t,
-                radius: max(0.012, fR * 0.46),
+                deltaU: (cU - chU) * 0.024 * curve,
+                deltaV: (cV - chV) * 0.030 * curve,
+                radius: max(0.012, fR * 0.40),
                 strength: 1.0,
                 scaleX: scaleX,
                 scaleY: scaleY
             )
         }
 
-        // 4. Enlarge Eyes (subtle radial bloat centered on left & right pupils)
+        // 4. Enlarge Eyes (aesthetic subtle +3%...+11% brightening without warping eyebrows/bridge)
         if face.eyeEnlarge > 0.01 {
-            let t = face.eyeEnlarge / 100.0
-            let eR = max(0.008, face.eyeRadius * 1.55)
+            let curve = aestheticCurve(face.eyeEnlarge)
+            let eR = max(0.008, face.eyeRadius * 1.38)
             for eye in [face.leftEye, face.rightEye] {
                 applyRadialStamp(
                     field: &field,
@@ -622,7 +709,7 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
                     centerU: eye.x,
                     centerV: eye.y,
                     radius: eR,
-                    strength: t * 0.65,
+                    strength: curve * 0.34,
                     isPinch: false,
                     scaleX: scaleX,
                     scaleY: scaleY
@@ -630,13 +717,13 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
             }
         }
 
-        // 5. Slim Nose (pull left & right nose wings gently toward nose bridge center)
+        // 5. Slim Nose (tight alar-wing inward refinement preserving lip & cheek contours)
         if face.slimNose > 0.01 {
-            let t = face.slimNose / 100.0
+            let curve = aestheticCurve(face.slimNose)
             let nCenterU = face.noseCenter.x
             let nCenterV = face.noseCenter.y
-            let nR = max(0.008, face.noseRadius * 1.25)
-            let pull = 0.22 * t
+            let nR = max(0.008, fR * 0.19)
+            let pull = 0.125 * curve
             for wing in [face.leftNose, face.rightNose] {
                 let wu = wing.x
                 let wv = wing.y
@@ -648,7 +735,7 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
                     centerU: wu,
                     centerV: wv,
                     deltaU: (nCenterU - wu) * pull,
-                    deltaV: (nCenterV - wv) * pull * 0.2,
+                    deltaV: (nCenterV - wv) * pull * 0.12,
                     radius: nR,
                     strength: 1.0,
                     scaleX: scaleX,
@@ -656,6 +743,151 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
                 )
             }
         }
+    }
+
+    // MARK: - Phase 3: AI Auto Body Liquify Warp Synthesis
+
+    private func applyAutoBodyLocalAdjustment(
+        _ body: PhotoLiquifyBodyAdjustment,
+        field: inout [Float],
+        scratch: inout [Float],
+        gW: Int,
+        gH: Int,
+        scaleX: Double,
+        scaleY: Double
+    ) {
+        // 1. Small Head (gentle proportion refinement for head-to-body ratio)
+        if body.smallHead > 0.01 {
+            let curve = aestheticCurve(body.smallHead)
+            applyRadialStamp(
+                field: &field,
+                scratch: &scratch,
+                gW: gW,
+                gH: gH,
+                centerU: body.headCenter.x,
+                centerV: body.headCenter.y,
+                radius: max(0.02, body.headRadius * 1.32),
+                strength: curve * 0.26,
+                isPinch: true,
+                scaleX: scaleX,
+                scaleY: scaleY
+            )
+        }
+
+        // 2. Slim Waist (smooth horizontal pull on left & right waist edges toward torso axis)
+        if body.slimWaist > 0.01 {
+            let curve = aestheticCurve(body.slimWaist)
+            let waistRadius = max(0.024, body.torsoWidth * 0.62)
+            let pull = 0.115 * curve
+            let axisX = body.torsoCenter.x
+            for waistPt in [body.leftWaist, body.rightWaist] {
+                applyPushStamp(
+                    field: &field,
+                    scratch: &scratch,
+                    gW: gW,
+                    gH: gH,
+                    centerU: waistPt.x,
+                    centerV: waistPt.y,
+                    deltaU: (axisX - waistPt.x) * pull,
+                    deltaV: (body.torsoCenter.y - waistPt.y) * pull * 0.08,
+                    radius: waistRadius,
+                    strength: 1.0,
+                    scaleX: scaleX,
+                    scaleY: scaleY
+                )
+            }
+        }
+
+        // 3. Slim Legs (outer thigh & outer calf taper toward each leg's center axis)
+        if body.hasLegs && body.slimLegs > 0.01 {
+            let curve = aestheticCurve(body.slimLegs)
+            let thighR = max(0.016, body.legRadius * 1.05)
+            let calfR = max(0.014, body.legRadius * 0.88)
+
+            let thighPairs: [(PhotoLiquifyPoint, PhotoLiquifyPoint)] = [
+                (body.leftThighOuter, body.leftThighCenter),
+                (body.rightThighOuter, body.rightThighCenter)
+            ]
+            for (outer, center) in thighPairs {
+                applyPushStamp(
+                    field: &field,
+                    scratch: &scratch,
+                    gW: gW,
+                    gH: gH,
+                    centerU: outer.x,
+                    centerV: outer.y,
+                    deltaU: (center.x - outer.x) * 0.105 * curve,
+                    deltaV: 0,
+                    radius: thighR,
+                    strength: 1.0,
+                    scaleX: scaleX,
+                    scaleY: scaleY
+                )
+            }
+
+            let calfPairs: [(PhotoLiquifyPoint, PhotoLiquifyPoint)] = [
+                (body.leftCalfOuter, body.leftCalfCenter),
+                (body.rightCalfOuter, body.rightCalfCenter)
+            ]
+            for (outer, center) in calfPairs {
+                applyPushStamp(
+                    field: &field,
+                    scratch: &scratch,
+                    gW: gW,
+                    gH: gH,
+                    centerU: outer.x,
+                    centerV: outer.y,
+                    deltaU: (center.x - outer.x) * 0.090 * curve,
+                    deltaV: 0,
+                    radius: calfR,
+                    strength: 1.0,
+                    scaleX: scaleX,
+                    scaleY: scaleY
+                )
+            }
+        }
+    }
+
+    /// Photographic horizontal-band leg elongation across `[hipY, ankleY]`.
+    /// Uniform across X so floor lines, baseboards, and vertical edges remain completely straight.
+    private func applyVerticalLegElongation(
+        _ body: PhotoLiquifyBodyAdjustment,
+        field: inout [Float],
+        scratch: inout [Float],
+        gW: Int,
+        gH: Int
+    ) {
+        let curve = aestheticCurve(body.elongateLegs)
+        guard curve > 0.001 else { return }
+
+        let yStart = min(max(body.hipY, 0.20), 0.82)
+        let yEnd = min(0.985, max(yStart + 0.10, body.ankleY + 0.04))
+        let span = yEnd - yStart
+        guard span > 0.08 else { return }
+
+        // Subtle photographic stretch up to ~8.5% of the leg band height
+        let stretchAmp = 0.085 * curve * span
+
+        for y in 0..<gH {
+            let v = (Double(y) + 0.5) / Double(gH)
+            let prevV: Double
+            if v > yStart && v < yEnd {
+                let local = (v - yStart) / span // 0...1
+                let bell = pow(sin(Double.pi * local), 1.35)
+                prevV = min(max(v - stretchAmp * bell, 0.0), 1.0)
+            } else {
+                prevV = v
+            }
+            let rowBase = y * gW * 2
+            for x in 0..<gW {
+                let u = (Double(x) + 0.5) / Double(gW)
+                let (su, sv) = sampleFieldBilinear(field, gW: gW, gH: gH, u: u, v: prevV)
+                let idx = rowBase + x * 2
+                scratch[idx] = su
+                scratch[idx + 1] = sv
+            }
+        }
+        field = scratch
     }
 }
 
@@ -861,5 +1093,341 @@ public struct PhotoLiquifyFaceAnchorDetector: Sendable {
         CGImageDestinationAddImage(dest, resized, [kCGImageDestinationLossyCompressionQuality: 0.78] as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { return nil }
         return data as Data
+    }
+}
+
+// MARK: - Phase 3: On-Device Vision Body Pose Detector (Auto Body Liquify)
+
+public struct PhotoLiquifyDetectedBody: Identifiable, Sendable {
+    public let id: UUID
+    public let index: Int
+    public let adjustment: PhotoLiquifyBodyAdjustment
+    public let avatarJPEGData: Data?
+
+    public init(id: UUID, index: Int, adjustment: PhotoLiquifyBodyAdjustment, avatarJPEGData: Data?) {
+        self.id = id
+        self.index = index
+        self.adjustment = adjustment
+        self.avatarJPEGData = avatarJPEGData
+    }
+}
+
+public struct PhotoLiquifyBodyAnchorDetector: Sendable {
+    public init() {}
+
+    public func detectBodies(
+        in cgImage: CGImage,
+        existingAdjustments: [PhotoLiquifyBodyAdjustment] = []
+    ) -> [PhotoLiquifyDetectedBody] {
+        autoreleasepool {
+            let width = Double(cgImage.width)
+            let height = Double(cgImage.height)
+            guard width >= 16, height >= 16 else { return [] }
+
+            let minSide = min(width, height)
+            let scaleX = width / minSide
+            let scaleY = height / minSide
+
+            let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
+            let req = VNDetectHumanBodyPoseRequest()
+            do {
+                try handler.perform([req])
+            } catch {
+                return []
+            }
+
+            let observations = (req.results ?? []).prefix(16)
+            var rawItems: [(area: Double, adj: PhotoLiquifyBodyAdjustment, cropRectNorm: CGRect)] = []
+            var usedExistingIDs: Set<UUID> = []
+
+            for obs in observations {
+                guard let joints = try? obs.recognizedPoints(.all) else { continue }
+
+                func pt(_ name: VNHumanBodyPoseObservation.JointName, minConf: Float = 0.20) -> PhotoLiquifyPoint? {
+                    guard let j = joints[name], j.confidence >= minConf else { return nil }
+                    // Vision normalized coords are bottom-left -> convert to top-left display space
+                    return PhotoLiquifyPoint(x: Double(j.location.x), y: Double(1.0 - j.location.y))
+                }
+
+                let neck = pt(.neck)
+                let nose = pt(.nose)
+                let lShoulder = pt(.leftShoulder)
+                let rShoulder = pt(.rightShoulder)
+                let lHip = pt(.leftHip)
+                let rHip = pt(.rightHip)
+                let root = pt(.root)
+                let lKnee = pt(.leftKnee)
+                let rKnee = pt(.rightKnee)
+                let lAnkle = pt(.leftAnkle)
+                let rAnkle = pt(.rightAnkle)
+
+                // Need at least shoulders or torso cues to anchor body liquify reliably
+                guard (lShoulder != nil && rShoulder != nil) || (lHip != nil && rHip != nil) || (neck != nil && root != nil) else {
+                    continue
+                }
+
+                let validPts = [neck, nose, lShoulder, rShoulder, lHip, rHip, root, lKnee, rKnee, lAnkle, rAnkle].compactMap { $0 }
+                guard validPts.count >= 3 else { continue }
+
+                let xs = validPts.map(\.x)
+                let ys = validPts.map(\.y)
+                let minX = max(0.0, (xs.min() ?? 0.3) - 0.04)
+                let maxX = min(1.0, (xs.max() ?? 0.7) + 0.04)
+                let minY = max(0.0, (ys.min() ?? 0.1) - 0.05)
+                let maxY = min(1.0, (ys.max() ?? 0.9) + 0.04)
+                let boxW = max(0.04, maxX - minX)
+                let boxH = max(0.08, maxY - minY)
+
+                let shoulderMid = PhotoLiquifyPoint(
+                    x: ((lShoulder?.x ?? neck?.x ?? (minX + boxW * 0.5)) + (rShoulder?.x ?? neck?.x ?? (minX + boxW * 0.5))) * 0.5,
+                    y: ((lShoulder?.y ?? neck?.y ?? (minY + boxH * 0.22)) + (rShoulder?.y ?? neck?.y ?? (minY + boxH * 0.22))) * 0.5
+                )
+                let hipMid = PhotoLiquifyPoint(
+                    x: root?.x ?? (((lHip?.x ?? shoulderMid.x) + (rHip?.x ?? shoulderMid.x)) * 0.5),
+                    y: root?.y ?? (((lHip?.y ?? (shoulderMid.y + boxH * 0.35)) + (rHip?.y ?? (shoulderMid.y + boxH * 0.35))) * 0.5)
+                )
+
+                let shoulderSpanX: Double
+                if let ls = lShoulder, let rs = rShoulder {
+                    shoulderSpanX = abs(ls.x - rs.x)
+                } else if let lh = lHip, let rh = rHip {
+                    shoulderSpanX = abs(lh.x - rh.x) * 1.15
+                } else {
+                    shoulderSpanX = boxW * 0.55
+                }
+                let torsoWidth = max(0.025, shoulderSpanX * scaleX)
+                let torsoH = max(0.04, abs(hipMid.y - shoulderMid.y))
+
+                // Head anchor above neck
+                let headCenter: PhotoLiquifyPoint
+                if let nose {
+                    headCenter = nose
+                } else if let neck {
+                    headCenter = PhotoLiquifyPoint(x: neck.x, y: max(0.03, neck.y - torsoH * 0.28))
+                } else {
+                    headCenter = PhotoLiquifyPoint(x: shoulderMid.x, y: max(0.03, shoulderMid.y - torsoH * 0.34))
+                }
+                let headRadius = max(0.02, min(torsoWidth * 0.52, torsoH * scaleY * 0.34))
+
+                // Waist sits ~56% down from shoulders to hips
+                let waistY = shoulderMid.y + (hipMid.y - shoulderMid.y) * 0.56
+                let waistHalfX = max(0.016, shoulderSpanX * 0.44)
+                let torsoCenter = PhotoLiquifyPoint(x: (shoulderMid.x + hipMid.x) * 0.5, y: waistY)
+                let leftWaist = PhotoLiquifyPoint(x: torsoCenter.x - waistHalfX, y: waistY)
+                let rightWaist = PhotoLiquifyPoint(x: torsoCenter.x + waistHalfX, y: waistY)
+
+                // Legs (thighs & calves)
+                let hasLegs = (lKnee != nil || rKnee != nil) && (lHip != nil || rHip != nil || root != nil)
+                let hipY = hipMid.y
+                let kneeY = ((lKnee?.y ?? rKnee?.y) ?? min(0.95, hipY + torsoH * 0.72))
+                let ankleY = ((lAnkle?.y ?? rAnkle?.y) ?? min(0.97, kneeY + (kneeY - hipY) * 0.85))
+
+                let leftHipX = min(lHip?.x ?? (hipMid.x - waistHalfX * 0.7), rHip?.x ?? (hipMid.x - waistHalfX * 0.7))
+                let rightHipX = max(lHip?.x ?? (hipMid.x + waistHalfX * 0.7), rHip?.x ?? (hipMid.x + waistHalfX * 0.7))
+                let leftKneeX = min(lKnee?.x ?? leftHipX, rKnee?.x ?? leftHipX)
+                let rightKneeX = max(lKnee?.x ?? rightHipX, rKnee?.x ?? rightHipX)
+                let leftAnkleX = min(lAnkle?.x ?? leftKneeX, rAnkle?.x ?? leftKneeX)
+                let rightAnkleX = max(lAnkle?.x ?? rightKneeX, rAnkle?.x ?? rightKneeX)
+
+                let thighY = hipY + (kneeY - hipY) * 0.48
+                let calfY = kneeY + (ankleY - kneeY) * 0.44
+                let legHalfW = max(0.012, shoulderSpanX * 0.24)
+                let legRadius = max(0.015, legHalfW * scaleX * 1.45)
+
+                let lThighCenter = PhotoLiquifyPoint(x: (leftHipX + leftKneeX) * 0.5, y: thighY)
+                let rThighCenter = PhotoLiquifyPoint(x: (rightHipX + rightKneeX) * 0.5, y: thighY)
+                let lThighOuter = PhotoLiquifyPoint(x: lThighCenter.x - legHalfW, y: thighY)
+                let rThighOuter = PhotoLiquifyPoint(x: rThighCenter.x + legHalfW, y: thighY)
+
+                let lCalfCenter = PhotoLiquifyPoint(x: (leftKneeX + leftAnkleX) * 0.5, y: calfY)
+                let rCalfCenter = PhotoLiquifyPoint(x: (rightKneeX + rightAnkleX) * 0.5, y: calfY)
+                let lCalfOuter = PhotoLiquifyPoint(x: lCalfCenter.x - legHalfW * 0.82, y: calfY)
+                let rCalfOuter = PhotoLiquifyPoint(x: rCalfCenter.x + legHalfW * 0.82, y: calfY)
+
+                let matchedExisting = existingAdjustments.first { existing in
+                    guard !usedExistingIDs.contains(existing.id) else { return false }
+                    let dist = hypot(existing.torsoCenter.x - torsoCenter.x, existing.torsoCenter.y - torsoCenter.y)
+                    return dist < max(0.08, boxW * 0.85)
+                }
+                if let matchedExisting {
+                    usedExistingIDs.insert(matchedExisting.id)
+                }
+
+                let adj = PhotoLiquifyBodyAdjustment(
+                    id: matchedExisting?.id ?? UUID(),
+                    boxX: minX,
+                    boxY: minY,
+                    boxWidth: boxW,
+                    boxHeight: boxH,
+                    headCenter: headCenter,
+                    headRadius: headRadius,
+                    torsoCenter: torsoCenter,
+                    torsoWidth: torsoWidth,
+                    leftWaist: leftWaist,
+                    rightWaist: rightWaist,
+                    hasLegs: hasLegs,
+                    hipY: hipY,
+                    ankleY: ankleY,
+                    leftThighOuter: lThighOuter,
+                    rightThighOuter: rThighOuter,
+                    leftThighCenter: lThighCenter,
+                    rightThighCenter: rThighCenter,
+                    leftCalfOuter: lCalfOuter,
+                    rightCalfOuter: rCalfOuter,
+                    leftCalfCenter: lCalfCenter,
+                    rightCalfCenter: rCalfCenter,
+                    legRadius: legRadius,
+                    slimWaist: matchedExisting?.slimWaist ?? 0,
+                    slimLegs: matchedExisting?.slimLegs ?? 0,
+                    elongateLegs: matchedExisting?.elongateLegs ?? 0,
+                    smallHead: matchedExisting?.smallHead ?? 0
+                )
+
+                let upperCrop = CGRect(
+                    x: max(0, headCenter.x - boxW * 0.35),
+                    y: max(0, minY),
+                    width: min(1.0, boxW * 0.70),
+                    height: min(1.0, max(boxW * 0.70, torsoH * 1.1))
+                )
+                rawItems.append((area: boxW * boxH, adj: adj, cropRectNorm: upperCrop))
+            }
+
+            rawItems.sort { $0.area > $1.area }
+            return rawItems.enumerated().map { idx, item in
+                let avatar = makeBodyAvatarJPEG(from: cgImage, topLeftNormRect: item.cropRectNorm, maxSide: 120)
+                return PhotoLiquifyDetectedBody(id: item.adj.id, index: idx + 1, adjustment: item.adj, avatarJPEGData: avatar)
+            }
+        }
+    }
+
+    private func makeBodyAvatarJPEG(from cgImage: CGImage, topLeftNormRect: CGRect, maxSide: Int) -> Data? {
+        let w = CGFloat(cgImage.width)
+        let h = CGFloat(cgImage.height)
+        let pxRect = CGRect(
+            x: topLeftNormRect.minX * w,
+            y: topLeftNormRect.minY * h,
+            width: topLeftNormRect.width * w,
+            height: topLeftNormRect.height * h
+        )
+        let side = max(pxRect.width, pxRect.height)
+        let cropRect = CGRect(
+            x: pxRect.midX - side * 0.5,
+            y: pxRect.minY,
+            width: side,
+            height: side
+        ).intersection(CGRect(x: 0, y: 0, width: w, height: h)).integral
+
+        guard cropRect.width >= 10, cropRect.height >= 10,
+              let cropped = cgImage.cropping(to: cropRect) else { return nil }
+
+        let targetSide = min(maxSide, max(cropped.width, cropped.height))
+        let scale = CGFloat(targetSide) / CGFloat(max(cropped.width, cropped.height))
+        let outW = max(16, Int((CGFloat(cropped.width) * scale).rounded()))
+        let outH = max(16, Int((CGFloat(cropped.height) * scale).rounded()))
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: outW * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: outW, height: outH))
+        guard let resized = ctx.makeImage() else { return nil }
+
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, resized, [kCGImageDestinationLossyCompressionQuality: 0.78] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
+    }
+}
+
+// MARK: - Phase 3: On-Device Person Segmentation Mask for Background Straight-Line Protection
+
+public struct PhotoLiquifyPersonMaskGenerator: Sendable {
+    public init() {}
+
+    public func generateMask(from cgImage: CGImage, gridSize: Int = 224) -> [Float]? {
+        autoreleasepool {
+            let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
+            return runSegmentation(handler: handler, gridSize: gridSize)
+        }
+    }
+
+    public func generateMask(from ciImage: CIImage, gridSize: Int = 224) -> [Float]? {
+        autoreleasepool {
+            let handler = VNImageRequestHandler(ciImage: ciImage, orientation: .up, options: [:])
+            return runSegmentation(handler: handler, gridSize: gridSize)
+        }
+    }
+
+    private func runSegmentation(handler: VNImageRequestHandler, gridSize: Int) -> [Float]? {
+        let req = VNGeneratePersonSegmentationRequest()
+        req.qualityLevel = .balanced
+        req.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        do {
+            try handler.perform([req])
+        } catch {
+            return nil
+        }
+        guard let obs = req.results?.first else { return nil }
+        let pb = obs.pixelBuffer
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+        let srcW = CVPixelBufferGetWidth(pb)
+        let srcH = CVPixelBufferGetHeight(pb)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
+        guard srcW >= 4, srcH >= 4 else { return nil }
+
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        let g = max(32, gridSize)
+        var mask = [Float](repeating: 0, count: g * g)
+
+        for y in 0..<g {
+            let sy = min(srcH - 1, Int((Double(y) + 0.5) / Double(g) * Double(srcH)))
+            let srcRow = sy * bytesPerRow
+            let dstRow = y * g
+            for x in 0..<g {
+                let sx = min(srcW - 1, Int((Double(x) + 0.5) / Double(g) * Double(srcW)))
+                mask[dstRow + x] = Float(ptr[srcRow + sx]) / 255.0
+            }
+        }
+
+        // Dilate slightly (3x3 max) so body contours have room to slim inward cleanly,
+        // then 2-pass 3x3 box blur for a seamless, halo-free silhouette transition.
+        var dilated = mask
+        for y in 1..<(g - 1) {
+            let row = y * g
+            for x in 1..<(g - 1) {
+                var m = mask[row + x]
+                m = max(m, mask[row - g + x - 1], mask[row - g + x], mask[row - g + x + 1])
+                m = max(m, mask[row + x - 1], mask[row + x + 1])
+                m = max(m, mask[row + g + x - 1], mask[row + g + x], mask[row + g + x + 1])
+                dilated[row + x] = m
+            }
+        }
+
+        var blurred = dilated
+        for _ in 0..<2 {
+            for y in 1..<(g - 1) {
+                let row = y * g
+                for x in 1..<(g - 1) {
+                    let sum = dilated[row - g + x - 1] + dilated[row - g + x] + dilated[row - g + x + 1]
+                        + dilated[row + x - 1] + dilated[row + x] + dilated[row + x + 1]
+                        + dilated[row + g + x - 1] + dilated[row + g + x] + dilated[row + g + x + 1]
+                    blurred[row + x] = sum / 9.0
+                }
+            }
+            dilated = blurred
+        }
+        return blurred
     }
 }

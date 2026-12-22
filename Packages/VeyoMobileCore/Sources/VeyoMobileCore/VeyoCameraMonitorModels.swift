@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// Transport protocol used by Veyo's External Camera Field Monitor.

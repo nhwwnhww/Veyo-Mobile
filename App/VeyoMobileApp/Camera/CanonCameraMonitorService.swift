@@ -169,7 +169,7 @@ private enum NetworkInterfaceHelper {
                 if name == "en0" {
                     var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                     if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostBuffer, socklen_t(hostBuffer.count), nil, 0, NI_NUMERICHOST) == 0 {
-                        let ip = String(cString: hostBuffer)
+                        let ip = String(decoding: hostBuffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
                         if !ip.isEmpty {
                             if !ip.hasPrefix("169.254.") {
                                 return ip
@@ -204,7 +204,7 @@ private enum NetworkInterfaceHelper {
                 let name = String(cString: current.pointee.ifa_name)
                 var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                 if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostBuffer, socklen_t(hostBuffer.count), nil, 0, NI_NUMERICHOST) == 0 {
-                    let ip = String(cString: hostBuffer)
+                    let ip = String(decoding: hostBuffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
                     if !ip.isEmpty {
                         entries.append("\(name)=\(ip)")
                     }

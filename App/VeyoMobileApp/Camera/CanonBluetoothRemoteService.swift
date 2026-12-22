@@ -790,17 +790,17 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
         didUpdateValueFor characteristic: CBCharacteristic,
         error: Error?
     ) {
-        let uuid = characteristic.uuid
         let value = characteristic.value ?? Data()
         let errorText = error?.localizedDescription
         nonisolated(unsafe) let active = peripheral
+        nonisolated(unsafe) let targetChar = characteristic
         MainActor.assumeIsolated {
             if let errorText {
                 self.lastStatusMessage = "读取特征失败：\(errorText)"
                 return
             }
 
-            switch uuid {
+            switch targetChar.uuid {
             case Self.handshakeStartCharUUID:
                 guard let first = value.first else { return }
                 if first == 0x02 {

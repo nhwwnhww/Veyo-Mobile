@@ -894,6 +894,30 @@ public actor CanonPTPIPClient {
     private var transactionID: UInt32 = 1
     private var sessionOpen = false
     private var currentQuality: CameraLiveViewQuality = .smooth
+    private var pcSmallSupported: Bool? = nil
+    private var isCommandLocked = false
+    private var commandWaiters: [CheckedContinuation<Void, Never>] = []
+
+    /// Non-reentrant FIFO lock preventing concurrent PTP/IP commands (e.g. 0x9110 quality switch
+    /// or 0x9128 shutter) from interleaving TCP bytes with an in-flight 0x9153 LiveView pull.
+    private func withCommandLock<T: Sendable>(_ body: () async throws -> T) async rethrows -> T {
+        if isCommandLocked {
+            await withCheckedContinuation { continuation in
+                commandWaiters.append(continuation)
+            }
+        } else {
+            isCommandLocked = true
+        }
+        defer {
+            if !commandWaiters.isEmpty {
+                let next = commandWaiters.removeFirst()
+                next.resume()
+            } else {
+                isCommandLocked = false
+            }
+        }
+        return try await body()
+    }
 
     // Must match the 16-byte persistent device ID sent during Canon BLE Camera Connect pairing (0x03)
     private static let persistentGUIDKey = "veyo.canonBLE.persistentDeviceID16"
@@ -929,6 +953,7 @@ public actor CanonPTPIPClient {
     ) async throws -> CameraDeviceInfo {
         disconnect()
         self.currentQuality = quality
+        self.pcSmallSupported = nil
 
         guard port > 0 && port <= 65535 else {
             throw CanonMonitorServiceError.invalidEndpoint
@@ -1124,30 +1149,40 @@ public actor CanonPTPIPClient {
     }
 
     public func pollCameraEvents() async {
-        guard let socket = commandSocket, sessionOpen else { return }
-        _ = try? await sendOperation(opCode: 0x9116, params: [], on: socket)
+        await withCommandLock {
+            guard let socket = commandSocket, sessionOpen else { return }
+            _ = try? await sendOperation(opCode: 0x9116, params: [], on: socket)
+        }
     }
 
     public func enableLiveViewOutput() async {
-        guard let socket = commandSocket, sessionOpen else { return }
-        _ = try? await sendSetDevicePropValueEx(propCode: 0xD1B1, value: 1, on: socket)
-        _ = await applyOutputDevice(for: currentQuality, on: socket, onLog: nil)
+        await withCommandLock {
+            guard let socket = commandSocket, sessionOpen else { return }
+            _ = try? await sendSetDevicePropValueEx(propCode: 0xD1B1, value: 1, on: socket)
+            _ = await applyOutputDevice(for: currentQuality, on: socket, onLog: nil)
+        }
     }
 
-    /// Live-switches between Canon `PC_Small` (low-res high-FPS, 0x09/0x08) and `PC` (high-res, 0x03).
-    /// Returns true if the requested camera-side stream tier was accepted by the body.
+    /// Live-switches between Canon `PC_Small` (low-res high-FPS, 0x09) and `PC` (high-res, 0x03).
+    /// Serialized via `withCommandLock` so it never corrupts an in-flight `0x9153` frame pull.
+    /// Returns true if the camera accepted hardware `PC_Small` for `.smooth` (or `0x03` for `.highQuality`).
     @discardableResult
     public func setLiveViewQuality(
         _ quality: CameraLiveViewQuality,
         onLog: (@Sendable (String) -> Void)? = nil
     ) async -> Bool {
         currentQuality = quality
-        guard let socket = commandSocket, sessionOpen else { return true }
-        let result = await applyOutputDevice(for: quality, on: socket, onLog: onLog)
-        if quality == .smooth {
-            return result.appliedDevice == 0x09 || result.appliedDevice == 0x08
+        return await withCommandLock {
+            guard let socket = commandSocket, sessionOpen else { return true }
+            if quality == .smooth, pcSmallSupported == false {
+                return false
+            }
+            let result = await applyOutputDevice(for: quality, on: socket, onLog: onLog)
+            if quality == .smooth {
+                return result.appliedDevice == 0x09
+            }
+            return result.responseCode == 0x2001
         }
-        return result.responseCode == 0x2001
     }
 
     private func applyOutputDevice(
@@ -1155,30 +1190,29 @@ public actor CanonPTPIPClient {
         on socket: POSIXTCPSocket,
         onLog: (@Sendable (String) -> Void)?
     ) async -> (appliedDevice: UInt32, responseCode: UInt16) {
-        if quality == .smooth {
-            // Try 0x09 (TFT + PC_Small) first so camera LCD stays usable while streaming small high-FPS JPEGs
+        if quality == .smooth && pcSmallSupported != false {
             let res9 = (try? await sendSetDevicePropValueEx(propCode: 0xD1B0, value: 0x09, on: socket)) ?? 0
             if res9 == 0x2001 {
+                pcSmallSupported = true
                 _ = try? await sendOperation(opCode: 0x9116, params: [], on: socket)
-                onLog?("PTP/IP 切换流畅流: Evf_OutputDevice=0x09 (TFT+PC_Small)")
+                let msg = "PTP/IP 切换流畅流: Evf_OutputDevice=0x09 (TFT+PC_Small)"
+                print("[VeyoLV] \(msg)")
+                onLog?(msg)
                 return (0x09, res9)
             }
-            // Fallback 1: 0x08 (PC_Small only)
-            let res8 = (try? await sendSetDevicePropValueEx(propCode: 0xD1B0, value: 0x08, on: socket)) ?? 0
-            if res8 == 0x2001 {
-                _ = try? await sendOperation(opCode: 0x9116, params: [], on: socket)
-                onLog?("PTP/IP 切换流畅流: Evf_OutputDevice=0x08 (PC_Small)")
-                return (0x08, res8)
-            }
-            // Fallback 2: standard 0x03 (TFT + PC)
+            pcSmallSupported = false
             let res3 = (try? await sendSetDevicePropValueEx(propCode: 0xD1B0, value: 0x03, on: socket)) ?? 0
             _ = try? await sendOperation(opCode: 0x9116, params: [], on: socket)
-            onLog?(String(format: "PTP/IP 机身未接受 PC_Small(0x%04X/0x%04X)，回退 0x03", res9, res8))
+            let msg = String(format: "PTP/IP 机身未接受 PC_Small(0x%04X)，保持 0x03 标准流", res9)
+            print("[VeyoLV] \(msg)")
+            onLog?(msg)
             return (0x03, res3)
         } else {
             let res3 = (try? await sendSetDevicePropValueEx(propCode: 0xD1B0, value: 0x03, on: socket)) ?? 0
             _ = try? await sendOperation(opCode: 0x9116, params: [], on: socket)
-            onLog?(String(format: "PTP/IP 切换高清流: Evf_OutputDevice=0x03 (resp=0x%04X)", res3))
+            let msg = String(format: "PTP/IP 高清标准流: Evf_OutputDevice=0x03 (resp=0x%04X)", res3)
+            print("[VeyoLV] \(msg)")
+            onLog?(msg)
             return (0x03, res3)
         }
     }
@@ -1194,21 +1228,23 @@ public actor CanonPTPIPClient {
     }
 
     public func fetchLiveViewPacket(onDiagnostic: (@Sendable (String) -> Void)? = nil) async throws -> PTPIPLiveViewPacket {
-        guard let socket = commandSocket, sessionOpen else {
-            throw CanonMonitorServiceError.ptpipFailed("未建立 PTP/IP 会话")
+        try await withCommandLock {
+            guard let socket = commandSocket, sessionOpen else {
+                throw CanonMonitorServiceError.ptpipFailed("未建立 PTP/IP 会话")
+            }
+            // Canon EOS Utility sends 3 UInt32 parameters: [0x00200000, 0, 0] (30-byte packet)
+            let result = try await sendOperation(opCode: 0x9153, params: [0x0020_0000, 0, 0], on: socket)
+            let parsed = parseLiveViewPayload(result.data)
+            if let jpeg = parsed.jpegData {
+                return PTPIPLiveViewPacket(
+                    jpegData: jpeg,
+                    afFrames: parsed.afFrames,
+                    diagnosticSummary: parsed.diagnosticSummary
+                )
+            }
+            onDiagnostic?(String(format: "PTP/IP 0x9153 resp=0x%04X data=%dB", result.responseCode, result.data.count))
+            throw CanonMonitorServiceError.liveViewUnavailable
         }
-        // Canon EOS Utility sends 3 UInt32 parameters: [0x00200000, 0x0, 0x0] (30-byte packet)
-        let result = try await sendOperation(opCode: 0x9153, params: [0x0020_0000, 0, 0], on: socket)
-        let parsed = parseLiveViewPayload(result.data)
-        if let jpeg = parsed.jpegData {
-            return PTPIPLiveViewPacket(
-                jpegData: jpeg,
-                afFrames: parsed.afFrames,
-                diagnosticSummary: parsed.diagnosticSummary
-            )
-        }
-        onDiagnostic?(String(format: "PTP/IP 0x9153 resp=0x%04X data=%dB", result.responseCode, result.data.count))
-        throw CanonMonitorServiceError.liveViewUnavailable
     }
 
     private func parseLiveViewPayload(_ data: Data) -> (jpegData: Data?, afFrames: [CameraAFFrame], diagnosticSummary: String?) {
@@ -1217,7 +1253,9 @@ public actor CanonPTPIPClient {
         var sensorHeight: UInt32 = 0
         var visibleWidth: UInt32 = 0
         var visibleHeight: UInt32 = 0
-        var afSegments: [Data] = []
+        var fallbackCoordW: UInt32 = 0
+        var fallbackCoordH: UInt32 = 0
+        var afSegments: [(id: UInt32, data: Data)] = []
         var seenSegmentIDs: [String] = []
 
         var offset = 0
@@ -1227,7 +1265,15 @@ public actor CanonPTPIPClient {
             guard segLen >= 8, offset + segLen <= data.count else { break }
 
             if segID != 0x01 {
-                seenSegmentIDs.append(String(format: "0x%X(%dB)", segID, segLen))
+                if segID != 0x03 && segID != 0x11 && segLen >= 16 {
+                    let wordCount = min(6, (segLen - 8) / 4)
+                    let words = (0..<wordCount).map { idx in
+                        String(format: "%X", data.readUInt32LE(at: offset + 8 + idx * 4))
+                    }.joined(separator: "/")
+                    seenSegmentIDs.append(String(format: "0x%X(%dB:%@)", segID, segLen, words))
+                } else {
+                    seenSegmentIDs.append(String(format: "0x%X(%dB)", segID, segLen))
+                }
             }
 
             switch segID {
@@ -1246,9 +1292,18 @@ public actor CanonPTPIPClient {
                     visibleWidth = data.readUInt32LE(at: offset + 8)
                     visibleHeight = data.readUInt32LE(at: offset + 12)
                 }
-            case 0x08:
-                if segLen >= 36 {
-                    afSegments.append(data.subdata(in: offset..<(offset + segLen)))
+            case 0x06:
+                if segLen >= 16 {
+                    let w = data.readUInt32LE(at: offset + 8)
+                    let h = data.readUInt32LE(at: offset + 12)
+                    if w >= 640 && w <= 12000 && h >= 480 && h <= 12000 {
+                        fallbackCoordW = w
+                        fallbackCoordH = h
+                    }
+                }
+            case 0x08, 0x09, 0x13, 0x16:
+                if segLen >= 28 {
+                    afSegments.append((segID, data.subdata(in: offset..<(offset + segLen))))
                 }
             default:
                 break
@@ -1258,39 +1313,62 @@ public actor CanonPTPIPClient {
         }
 
         let resolvedJPEG = jpegSegment ?? extractJPEG(from: data)
-        let refW = Double(sensorWidth > 0 ? sensorWidth : visibleWidth)
-        let refH = Double(sensorHeight > 0 ? sensorHeight : visibleHeight)
+        let rawRefW = sensorWidth > 0 ? sensorWidth : (visibleWidth > 0 ? visibleWidth : fallbackCoordW)
+        let rawRefH = sensorHeight > 0 ? sensorHeight : (visibleHeight > 0 ? visibleHeight : fallbackCoordH)
+        // Canon EOS R6 / R6 II / R6 V default sensor coordinate grid fallback (6000x4000) when 0x0E/0x05 omitted
+        let refW = Double(rawRefW > 0 ? rawRefW : 6000)
+        let refH = Double(rawRefH > 0 ? rawRefH : 4000)
 
         var frames: [CameraAFFrame] = []
         var afDiagParts: [String] = []
-        for seg in afSegments {
+        for entry in afSegments {
+            let seg = entry.data
             let statusRaw = seg.readUInt32LE(at: 12)
-            let declaredCount = Int(seg.readUInt32LE(at: 16))
-            let maxRects = max(0, (seg.count - 20) / 16)
-            let rectCount = min(max(declaredCount, 1), maxRects)
             let mappedStatus = mapCanonAFStatus(statusRaw)
-            afDiagParts.append(String(format: "AF[0x%X,n=%d]", statusRaw, rectCount))
 
-            guard refW > 0, refH > 0 else { continue }
-            for i in 0..<rectCount {
-                let base = 20 + i * 16
-                let rx = Double(seg.readUInt32LE(at: base))
-                let ry = Double(seg.readUInt32LE(at: base + 4))
-                let rw = Double(seg.readUInt32LE(at: base + 8))
-                let rh = Double(seg.readUInt32LE(at: base + 12))
-                guard rw > 0, rh > 0, rx <= refW, ry <= refH else { continue }
-                let norm = CGRect(
-                    x: min(max(rx / refW, 0), 1),
-                    y: min(max(ry / refH, 0), 1),
-                    width: min(max(rw / refW, 0.02), 1),
-                    height: min(max(rh / refH, 0.02), 1)
-                )
-                frames.append(CameraAFFrame(
-                    normalizedRect: norm,
-                    status: mappedStatus,
-                    rawStatusCode: statusRaw,
-                    isPrimary: i == 0
-                ))
+            // Try standard 0x08 layout (rects start at offset 20, count at 16) first, then 16-byte header variant
+            let candidateStarts: [(start: Int, count: Int)] = {
+                let c16 = Int(seg.readUInt32LE(at: 16))
+                let max20 = max(0, (seg.count - 20) / 16)
+                if max20 > 0 && c16 > 0 && c16 <= max20 {
+                    return [(20, c16)]
+                }
+                if max20 > 0 {
+                    return [(20, min(max20, 4)), (16, min(max(0, (seg.count - 16) / 16), 4))]
+                }
+                let max16 = max(0, (seg.count - 16) / 16)
+                return max16 > 0 ? [(16, min(max16, 4))] : []
+            }()
+
+            var parsedForSeg = 0
+            for spec in candidateStarts where parsedForSeg == 0 {
+                for i in 0..<spec.count {
+                    let base = spec.start + i * 16
+                    guard base + 16 <= seg.count else { break }
+                    let rx = Double(seg.readUInt32LE(at: base))
+                    let ry = Double(seg.readUInt32LE(at: base + 4))
+                    let rw = Double(seg.readUInt32LE(at: base + 8))
+                    let rh = Double(seg.readUInt32LE(at: base + 12))
+                    guard rw >= 20, rh >= 20, rw <= refW, rh <= refH, rx + rw <= refW * 1.05, ry + rh <= refH * 1.05 else {
+                        continue
+                    }
+                    let norm = CGRect(
+                        x: min(max(rx / refW, 0), 1),
+                        y: min(max(ry / refH, 0), 1),
+                        width: min(max(rw / refW, 0.02), 1),
+                        height: min(max(rh / refH, 0.02), 1)
+                    )
+                    frames.append(CameraAFFrame(
+                        normalizedRect: norm,
+                        status: mappedStatus,
+                        rawStatusCode: statusRaw,
+                        isPrimary: frames.isEmpty
+                    ))
+                    parsedForSeg += 1
+                }
+            }
+            if parsedForSeg > 0 || entry.id == 0x08 {
+                afDiagParts.append(String(format: "AF(0x%X)[st=0x%X,n=%d]", entry.id, statusRaw, parsedForSeg))
             }
         }
 
@@ -1308,12 +1386,14 @@ public actor CanonPTPIPClient {
     }
 
     public func triggerShutter() async throws {
-        guard let socket = commandSocket, sessionOpen else {
-            throw CanonMonitorServiceError.ptpipFailed("未建立 PTP/IP 会话")
+        try await withCommandLock {
+            guard let socket = commandSocket, sessionOpen else {
+                throw CanonMonitorServiceError.ptpipFailed("未建立 PTP/IP 会话")
+            }
+            _ = try await sendOperation(opCode: 0x9128, params: [2, 0], on: socket)
+            try? await Task.sleep(for: .milliseconds(120))
+            _ = try? await sendOperation(opCode: 0x9129, params: [2], on: socket)
         }
-        _ = try await sendOperation(opCode: 0x9128, params: [2, 0], on: socket)
-        try? await Task.sleep(for: .milliseconds(120))
-        _ = try? await sendOperation(opCode: 0x9129, params: [2], on: socket)
     }
 
     public func disconnect() {
@@ -1322,6 +1402,12 @@ public actor CanonPTPIPClient {
         commandSocket?.close()
         commandSocket = nil
         sessionOpen = false
+        pcSmallSupported = nil
+        while !commandWaiters.isEmpty {
+            let waiter = commandWaiters.removeFirst()
+            waiter.resume()
+        }
+        isCommandLocked = false
     }
 
     private func send(data: Data, on socket: POSIXTCPSocket) async throws {

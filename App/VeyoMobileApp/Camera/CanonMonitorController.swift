@@ -1,6 +1,7 @@
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import Foundation
+import ImageIO
 import Metal
 import Observation
 import UIKit
@@ -50,23 +51,43 @@ private actor MonitorImageProcessor {
     func process(
         jpegData: Data,
         config: MonitorOverlayConfig,
-        computeHistogram shouldComputeHistogram: Bool = true
+        computeHistogram shouldComputeHistogram: Bool = true,
+        fastDownsample: Bool = false
     ) -> MonitorFrameRenderOutput {
         let needsGPUFilters = (!config.isHoldingOriginal && config.lutSelection.isActive)
             || config.showFocusPeaking
             || config.showZebra
             || (config.rotationQuarterTurns % 4 != 0)
 
-        // Fast path: when no GPU LUT/peaking/zebra/rotation filters are active, decode directly via hardware ImageIO
-        if !needsGPUFilters, let directImage = UIImage(data: jpegData) {
-            let histogram: MonitorRGBHistogram
-            if config.showHistogram && shouldComputeHistogram,
-               let ci = CIImage(data: jpegData, options: [.applyOrientationProperty: true]) {
-                histogram = computeHistogram(from: ci, bins: 48)
+        // Fast path: when no GPU LUT/peaking/zebra/rotation filters are active, decode directly via hardware ImageIO.
+        // In smooth mode, use ImageIO DCT thumbnail downsampling (720px) for minimal decode latency & memory bandwidth.
+        if !needsGPUFilters {
+            let directImage: UIImage?
+            if fastDownsample, let src = CGImageSourceCreateWithData(jpegData as CFData, nil) {
+                let opts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 720,
+                    kCGImageSourceShouldCacheImmediately: true
+                ]
+                if let thumbCG = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+                    directImage = UIImage(cgImage: thumbCG)
+                } else {
+                    directImage = UIImage(data: jpegData)
+                }
             } else {
-                histogram = .empty
+                directImage = UIImage(data: jpegData)
             }
-            return MonitorFrameRenderOutput(image: directImage, histogram: histogram)
+            if let directImage {
+                let histogram: MonitorRGBHistogram
+                if config.showHistogram && shouldComputeHistogram,
+                   let ci = CIImage(data: jpegData, options: [.applyOrientationProperty: true]) {
+                    histogram = computeHistogram(from: ci, bins: 48)
+                } else {
+                    histogram = .empty
+                }
+                return MonitorFrameRenderOutput(image: directImage, histogram: histogram)
+            }
         }
 
         if let orientedCI = CIImage(data: jpegData, options: [.applyOrientationProperty: true]) {
@@ -393,9 +414,9 @@ public final class CanonMonitorController {
                     }
                 }
                 if quality == .smooth && !accepted {
-                    self.showToast("当前机身固件未开放 PC_Small 小图流，已保持标准预览流")
+                    self.showToast("已切换流畅预览（极速降采样高帧 · 机身不支持小图流）")
                 } else {
-                    self.showToast(quality == .smooth ? "已切换流畅预览（低清高帧）" : "已切换高清预览（细节优先）")
+                    self.showToast(quality == .smooth ? "已切换流畅预览（相机小图流 · 低清高帧）" : "已切换高清预览（全分辨率细节）")
                 }
             case .ccapi:
                 do {
@@ -641,6 +662,7 @@ public final class CanonMonitorController {
             connectionState = .disconnected
             liveFrameImage = nil
             isCameraFramePortrait = false
+            lastFrameKB = 0
             afFrames = []
             primaryAFStatus = .inactive
             rgbHistogram = .empty
@@ -794,6 +816,7 @@ public final class CanonMonitorController {
                 self.primaryAFStatus = nextAFStatus
                 if !loggedInitialLVSegments || nextAFStatus != lastLoggedAFStatus {
                     if let summary = packet.diagnosticSummary {
+                        print("[VeyoLV] \(summary)")
                         self.bluetoothClient.appendLog(summary)
                     }
                     loggedInitialLVSegments = true
@@ -806,7 +829,8 @@ public final class CanonMonitorController {
                 if !self.isLiveRenderInFlight {
                     self.isLiveRenderInFlight = true
                     let config = overlayConfig
-                    let histInterval = (self.liveViewQuality == .smooth) ? 5 : 3
+                    let isSmooth = (self.liveViewQuality == .smooth)
+                    let histInterval = isSmooth ? 6 : 3
                     let updateHistogram = (totalPackets % histInterval == 1)
                     let jpegData = packet.jpegData
                     renderTask = Task { @MainActor [weak self] in
@@ -814,7 +838,8 @@ public final class CanonMonitorController {
                         let rendered = await self.processor.process(
                             jpegData: jpegData,
                             config: config,
-                            computeHistogram: updateHistogram
+                            computeHistogram: updateHistogram,
+                            fastDownsample: isSmooth
                         )
                         self.isLiveRenderInFlight = false
                         guard !Task.isCancelled, let img = rendered.image else { return }

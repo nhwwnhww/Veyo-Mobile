@@ -19,9 +19,9 @@ public struct DiscoveredCanonBLEDevice: Identifiable, Equatable, Sendable {
 @MainActor
 @Observable
 public final class CanonBluetoothRemoteClient: NSObject {
-    public static let canonServiceUUID = CBUUID(string: "00050000-0000-1000-0000-d8492fffa821")
-    public static let pairingCharUUID = CBUUID(string: "00050002-0000-1000-0000-d8492fffa821")
-    public static let commandCharUUID = CBUUID(string: "00050003-0000-1000-0000-d8492fffa821")
+    nonisolated(unsafe) public static let canonServiceUUID = CBUUID(string: "00050000-0000-1000-0000-d8492fffa821")
+    nonisolated(unsafe) public static let pairingCharUUID = CBUUID(string: "00050002-0000-1000-0000-d8492fffa821")
+    nonisolated(unsafe) public static let commandCharUUID = CBUUID(string: "00050003-0000-1000-0000-d8492fffa821")
 
     // Command bitmask constants (Canon BR-E1 protocol)
     public enum ModeBits: UInt8, Sendable {

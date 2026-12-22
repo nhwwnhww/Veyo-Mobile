@@ -149,8 +149,9 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
             return inputImage
         }
 
+        let needsPersonMask = settings.protectBackground || settings.bodyAdjustments.contains { $0.hasLegs && $0.elongateLegs > 0.01 }
         let resolvedMask: [Float]?
-        if settings.protectBackground {
+        if needsPersonMask {
             if let provided = personMask, provided.count == gridSize * gridSize {
                 resolvedMask = provided
             } else {
@@ -352,13 +353,11 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
             }
         }
 
-        // 5. Phase 3 Photographic Leg Elongation (uniform horizontal-band stretch keeps floor/wall lines straight)
-        let maxLegStretchBody = settings.bodyAdjustments
-            .filter { $0.hasLegs && $0.elongateLegs > 0.01 && ($0.ankleY - $0.hipY) > 0.08 }
-            .max { $0.elongateLegs < $1.elongateLegs }
-        if let legBody = maxLegStretchBody {
+        // 5. Phase 3 Scene-Preserving Leg Elongation (scoped to person column + mask so background stays unstretched)
+        for legBody in settings.bodyAdjustments where legBody.hasLegs && legBody.elongateLegs > 0.01 && (legBody.ankleY - legBody.hipY) > 0.08 {
             applyVerticalLegElongation(
                 legBody,
+                personMask: personMask,
                 field: &field,
                 scratch: &scratch,
                 gW: gW,
@@ -756,19 +755,18 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
         scaleX: Double,
         scaleY: Double
     ) {
-        // 1. Small Head (gentle proportion refinement for head-to-body ratio)
+        // 1. Small Head (flat-top uniform head+hair scale shrink for clear, natural head-to-body ratio)
         if body.smallHead > 0.01 {
             let curve = aestheticCurve(body.smallHead)
-            applyRadialStamp(
+            applyHeadScaleShrink(
+                centerU: body.headCenter.x,
+                centerV: body.headCenter.y,
+                radius: max(0.032, body.headRadius * 1.75),
+                amount: 0.145 * curve,
                 field: &field,
                 scratch: &scratch,
                 gW: gW,
                 gH: gH,
-                centerU: body.headCenter.x,
-                centerV: body.headCenter.y,
-                radius: max(0.02, body.headRadius * 1.32),
-                strength: curve * 0.26,
-                isPinch: true,
                 scaleX: scaleX,
                 scaleY: scaleY
             )
@@ -956,14 +954,81 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
         }
     }
 
-    /// Monotonic photographic leg elongation across `[yStart, yEnd]`.
-    /// Unlike a bell-curve displacement (which stretches the top half and squashes knees/calves),
-    /// this integrates a strictly monotonic stretch rate (`d(prevV)/dv <= 1` everywhere):
-    /// - Upper body (`v <= yStart`): 100% untouched (1:1 proportion)
-    /// - Leg band (`yStart < v < yEnd`): smooth uniform vertical elongation up to ~11%
-    /// - Feet/ground (`v >= yEnd`): 100% undistorted (1:1 proportion), shifted cleanly downward
+    /// Flat-top uniform head-scale shrink for `小头` (Head-to-Body Ratio).
+    /// Scales the entire head + hair + face uniformly inside the core (`r <= 0.45`) with zero fish-eye nose pinch,
+    /// then smoothly blends back to 1:1 across the neck/shoulders (`0.45 < r < 1.0`).
+    private func applyHeadScaleShrink(
+        centerU: Double,
+        centerV: Double,
+        radius: Double,
+        amount: Double,
+        field: inout [Float],
+        scratch: inout [Float],
+        gW: Int,
+        gH: Int,
+        scaleX: Double,
+        scaleY: Double
+    ) {
+        let rU = radius / scaleX
+        let rV = radius / scaleY
+        let minX = max(0, Int(floor((centerU - rU) * Double(gW))) - 1)
+        let maxX = min(gW - 1, Int(ceil((centerU + rU) * Double(gW))) + 1)
+        let minY = max(0, Int(floor((centerV - rV) * Double(gH))) - 1)
+        let maxY = min(gH - 1, Int(ceil((centerV + rV) * Double(gH))) + 1)
+        guard minX <= maxX, minY <= maxY else { return }
+
+        let invR = 1.0 / radius
+        let coreEnd = 0.45
+
+        for y in minY...maxY {
+            let v = (Double(y) + 0.5) / Double(gH)
+            let offV = v - centerV
+            let dy = offV * scaleY
+            let dy2 = dy * dy
+            let rowBase = y * gW * 2
+            for x in minX...maxX {
+                let u = (Double(x) + 0.5) / Double(gW)
+                let offU = u - centerU
+                let dx = offU * scaleX
+                let r = sqrt(dx * dx + dy2) * invR
+                let idx = rowBase + x * 2
+                if r >= 1.0 {
+                    scratch[idx] = field[idx]
+                    scratch[idx + 1] = field[idx + 1]
+                    continue
+                }
+                let env: Double
+                if r <= coreEnd {
+                    env = 1.0
+                } else {
+                    let t = (1.0 - r) / (1.0 - coreEnd)
+                    env = t * t * (3.0 - 2.0 * t)
+                }
+                let scaleDelta = amount * env
+                let prevU = centerU + offU * (1.0 + scaleDelta)
+                let prevV = centerV + offV * (1.0 + scaleDelta)
+                let (su, sv) = sampleFieldBilinear(field, gW: gW, gH: gH, u: prevU, v: prevV)
+                scratch[idx] = su
+                scratch[idx + 1] = sv
+            }
+        }
+
+        for y in minY...maxY {
+            let rowBase = y * gW * 2
+            for x in minX...maxX {
+                let idx = rowBase + x * 2
+                field[idx] = scratch[idx]
+                field[idx + 1] = scratch[idx + 1]
+            }
+        }
+    }
+
+    /// Scene-preserving monotonic leg elongation across `[yStart, yEnd]`.
+    /// Scoped to the person's body column and soft `personMask` so background benches, railings,
+    /// trees, and scenery stay 100% unstretched while the person's legs visibly elongate with zero squashing.
     private func applyVerticalLegElongation(
         _ body: PhotoLiquifyBodyAdjustment,
+        personMask: [Float]?,
         field: inout [Float],
         scratch: inout [Float],
         gW: Int,
@@ -973,17 +1038,16 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
         guard curve > 0.001 else { return }
 
         let rawSpan = max(0.08, body.ankleY - body.hipY)
-        // Start slightly below hip/skirt line so elongation focuses on the legs, not the waist/skirt
-        let yStart = min(max(body.hipY + rawSpan * 0.16, 0.25), 0.85)
-        let yEnd = min(0.985, max(yStart + 0.08, body.ankleY + 0.02))
+        let yStart = min(max(body.hipY + rawSpan * 0.10, 0.22), 0.85)
+        let yEnd = min(0.99, max(yStart + 0.08, body.ankleY + 0.03))
         let span = yEnd - yStart
         guard span > 0.06 else { return }
 
-        // Smooth plateau stretch factor S in [1.0, 1.12]
-        let maxReduction = 1.0 - (1.0 / (1.0 + 0.12 * curve))
-        let ramp = 0.18
+        // Smooth plateau stretch factor S in [1.0, 1.16] (visibly elongates legs without squashing knees/feet)
+        let maxReduction = 1.0 - (1.0 / (1.0 + 0.16 * curve))
+        let ramp = 0.16
 
-        // Precompute exact monotonic integral of d(prevV)/dv for each grid row (O(gH), zero squashing)
+        // Precompute exact monotonic vertical mapping (d(prevV)/dv <= 1 everywhere)
         var mappedV = [Double](repeating: 0, count: gH)
         let dv = 1.0 / Double(gH)
         var accV = 0.0
@@ -1010,13 +1074,63 @@ public final class PhotoLiquifyProcessor: @unchecked Sendable {
             accV += dv * rate
         }
 
+        // Horizontal body-column soft window so distant left/right scenery is never stretched
+        let colPad = max(0.04, body.boxWidth * 0.12)
+        let colMinX = max(0.0, body.boxX - colPad)
+        let colMaxX = min(1.0, body.boxX + body.boxWidth + colPad)
+        let hasMask = (personMask != nil && personMask!.count == gW * gH)
+
         for y in 0..<gH {
-            let prevV = mappedV[y]
+            let v = (Double(y) + 0.5) / Double(gH)
+            let targetV = mappedV[y]
+            let deltaV = targetV - v
             let rowBase = y * gW * 2
+            let maskRow = y * gW
+
+            if abs(deltaV) < 1e-6 {
+                for x in 0..<gW {
+                    let idx = rowBase + x * 2
+                    scratch[idx] = field[idx]
+                    scratch[idx + 1] = field[idx + 1]
+                }
+                continue
+            }
+
             for x in 0..<gW {
                 let u = (Double(x) + 0.5) / Double(gW)
-                let (su, sv) = sampleFieldBilinear(field, gW: gW, gH: gH, u: u, v: prevV)
                 let idx = rowBase + x * 2
+
+                // Compute smooth horizontal body-column weight
+                let colW: Double
+                if u <= colMinX || u >= colMaxX {
+                    colW = 0.0
+                } else if u < body.boxX {
+                    let t = (u - colMinX) / max(1e-4, body.boxX - colMinX)
+                    colW = t * t * (3.0 - 2.0 * t)
+                } else if u > body.boxX + body.boxWidth {
+                    let t = (colMaxX - u) / max(1e-4, colMaxX - (body.boxX + body.boxWidth))
+                    colW = t * t * (3.0 - 2.0 * t)
+                } else {
+                    colW = 1.0
+                }
+
+                // Combine with soft person segmentation mask so background benches/trees stay 100% original
+                let sceneW: Double
+                if hasMask, let mask = personMask {
+                    let m = Double(min(max(mask[maskRow + x] * 1.25, 0.0), 1.0))
+                    sceneW = colW * m
+                } else {
+                    sceneW = colW
+                }
+
+                if sceneW <= 0.001 {
+                    scratch[idx] = field[idx]
+                    scratch[idx + 1] = field[idx + 1]
+                    continue
+                }
+
+                let prevV = min(max(v + deltaV * sceneW, 0.0), 1.0)
+                let (su, sv) = sampleFieldBilinear(field, gW: gW, gH: gH, u: u, v: prevV)
                 scratch[idx] = su
                 scratch[idx + 1] = sv
             }

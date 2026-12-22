@@ -48,10 +48,40 @@ private actor MonitorImageProcessor {
     }
 
     func process(
+        jpegData: Data,
+        config: MonitorOverlayConfig
+    ) -> MonitorFrameRenderOutput {
+        if let orientedCI = CIImage(data: jpegData, options: [.applyOrientationProperty: true]) {
+            return process(ciImage: orientedCI, fallbackCGImage: nil, config: config)
+        }
+        if let uiImg = UIImage(data: jpegData), let cg = uiImg.cgImage {
+            return process(sourceCGImage: cg, config: config)
+        }
+        return MonitorFrameRenderOutput(image: nil, histogram: .empty)
+    }
+
+    func process(
         sourceCGImage: CGImage,
         config: MonitorOverlayConfig
     ) -> MonitorFrameRenderOutput {
-        var ciImage = CIImage(cgImage: sourceCGImage)
+        process(ciImage: CIImage(cgImage: sourceCGImage), fallbackCGImage: sourceCGImage, config: config)
+    }
+
+    private func process(
+        ciImage inputImage: CIImage,
+        fallbackCGImage: CGImage?,
+        config: MonitorOverlayConfig
+    ) -> MonitorFrameRenderOutput {
+        var ciImage = inputImage
+
+        // 0. Apply optional manual 90° rotation steps on top of EXIF orientation
+        let turns = ((config.rotationQuarterTurns % 4) + 4) % 4
+        switch turns {
+        case 1: ciImage = ciImage.oriented(.right)
+        case 2: ciImage = ciImage.oriented(.down)
+        case 3: ciImage = ciImage.oriented(.left)
+        default: break
+        }
 
         // 1. Apply LUT unless user is holding original A/B compare
         if !config.isHoldingOriginal {
@@ -84,7 +114,8 @@ private actor MonitorImageProcessor {
         }
 
         guard let outCG = ciContext.createCGImage(ciImage, from: ciImage.extent) else {
-            return MonitorFrameRenderOutput(image: UIImage(cgImage: sourceCGImage), histogram: histogram)
+            let fallback = fallbackCGImage.map { UIImage(cgImage: $0) }
+            return MonitorFrameRenderOutput(image: fallback, histogram: histogram)
         }
         return MonitorFrameRenderOutput(image: UIImage(cgImage: outCG), histogram: histogram)
     }
@@ -242,6 +273,7 @@ public final class CanonMonitorController {
     public var overlayConfig: MonitorOverlayConfig = .init()
 
     public var liveFrameImage: UIImage?
+    public var isCameraFramePortrait: Bool = false
     public var rgbHistogram: MonitorRGBHistogram = .empty
 
     public var storageItems: [CameraStorageItem] = []
@@ -251,6 +283,11 @@ public final class CanonMonitorController {
     public var statusToast: String?
     public var isTriggeringAction: Bool = false
     public var awaitingWiFiReturnForPTPIP: Bool = false
+    public var currentWiFiIP: String? = nil
+
+    public var isOnCameraWiFi: Bool {
+        currentWiFiIP?.hasPrefix("192.168.1.") == true
+    }
 
     public let bluetoothClient = CanonBluetoothRemoteClient()
 
@@ -305,17 +342,43 @@ public final class CanonMonitorController {
         UserDefaults.standard.set(authUsername, forKey: Self.savedAuthUserKey)
     }
 
-    /// Called automatically when entering Monitor: if already on Canon camera Wi-Fi (192.168.1.x,
-    /// e.g. EOS Utility mode), immediately connect via PTP/IP instead of blocking on BLE.
+    public func refreshWiFiStatus() {
+        currentWiFiIP = CanonPTPIPClient.currentWiFiIPv4Address()
+    }
+
+    /// One-tap entry for Bluetooth remote (shutter / REC / AF only, no Wi-Fi required).
+    public func startBluetoothRemoteMode() {
+        transportMode = .bluetooth
+        persistEndpointPreferences()
+        connect()
+    }
+
+    /// One-tap entry for Wi-Fi LiveView monitoring (PTP/IP / EOS Utility).
+    /// Reminds the user if the phone has not joined the camera's Wi-Fi hotspot yet.
+    public func startWiFiMonitorMode() {
+        refreshWiFiStatus()
+        guard currentWiFiIP != nil else {
+            connectionState = .error("请先在手机控制中心连接相机 Wi-Fi 热点（EOS Utility 模式），再点击连接。")
+            showToast("请先连接相机 Wi-Fi 才能使用实时监看")
+            return
+        }
+        if !isOnCameraWiFi {
+            showToast("提醒：使用 Wi-Fi 监看前请确认已连入相机 Wi-Fi 热点")
+        }
+        connectPTPIPAfterWiFiJoin(host: hostAddress.isEmpty ? "192.168.1.2" : hostAddress, port: 15740)
+    }
+
+    /// Called automatically when entering Monitor: refreshes Wi-Fi status and auto-connects
+    /// PTP/IP if already on Canon camera Wi-Fi (192.168.1.x), otherwise lets user choose Bluetooth vs Wi-Fi.
     public func startAutoConnectIfPossible() {
+        refreshWiFiStatus()
         guard !connectionState.isConnected, !connectionState.isConnecting else { return }
-        if CanonPTPIPClient.isOnCameraWiFiSubnet() {
-            showToast("检测到已连入相机 Wi-Fi，自动启动 PTP/IP 取景…")
+        if isOnCameraWiFi {
+            showToast("检测到已连入相机 Wi-Fi，自动启动实时监看…")
             connectPTPIPAfterWiFiJoin(host: "192.168.1.2", port: 15740)
             return
         }
-        if transportMode == .bluetooth || (bluetoothClient.hasSavedDevice && transportMode != .ptpip && transportMode != .ccapi) {
-            transportMode = .bluetooth
+        if transportMode == .bluetooth && bluetoothClient.hasSavedDevice {
             bluetoothClient.autoReconnectOnAppear()
         }
     }
@@ -328,6 +391,7 @@ public final class CanonMonitorController {
     }
 
     public func handleAppBecameActive() {
+        refreshWiFiStatus()
         if awaitingWiFiReturnForPTPIP {
             awaitingWiFiReturnForPTPIP = false
             showToast("已返回微影，正在等待 Wi-Fi 路由并建立 PTP/IP 取景…")
@@ -339,9 +403,9 @@ public final class CanonMonitorController {
         }
         let isSpinningBLE = (transportMode == .bluetooth && connectionState.isConnecting)
         if (!connectionState.isConnected && !connectionState.isConnecting) || isSpinningBLE {
-            if CanonPTPIPClient.isOnCameraWiFiSubnet() {
+            if isOnCameraWiFi {
                 bluetoothClient.stopScanning()
-                showToast("检测到相机 Wi-Fi (192.168.1.x)，正在直连 PTP/IP…")
+                showToast("检测到相机 Wi-Fi，正在直连实时监看…")
                 connectPTPIPAfterWiFiJoin(host: "192.168.1.2", port: 15740)
             }
         }
@@ -498,6 +562,7 @@ public final class CanonMonitorController {
         if resetState {
             connectionState = .disconnected
             liveFrameImage = nil
+            isCameraFramePortrait = false
             rgbHistogram = .empty
             telemetry.liveFPS = 0
             telemetry.isRecording = false
@@ -548,6 +613,7 @@ public final class CanonMonitorController {
                 guard !Task.isCancelled else { return }
                 if let img = rendered.image {
                     self.liveFrameImage = img
+                    self.isCameraFramePortrait = img.size.height > img.size.width
                 }
                 self.rgbHistogram = rendered.histogram
                 self.telemetry.liveFPS = 24.0
@@ -566,13 +632,12 @@ public final class CanonMonitorController {
             do {
                 let jpegData = try await ccapiClient.fetchLiveViewFrame()
                 consecutiveErrors = 0
-                if let uiImg = UIImage(data: jpegData), let cg = uiImg.cgImage {
-                    let config = overlayConfig
-                    let rendered = await processor.process(sourceCGImage: cg, config: config)
-                    if !Task.isCancelled {
-                        self.liveFrameImage = rendered.image
-                        self.rgbHistogram = rendered.histogram
-                    }
+                let config = overlayConfig
+                let rendered = await processor.process(jpegData: jpegData, config: config)
+                if !Task.isCancelled, let img = rendered.image {
+                    self.liveFrameImage = img
+                    self.isCameraFramePortrait = img.size.height > img.size.width
+                    self.rgbHistogram = rendered.histogram
                 }
                 frameCount += 1
                 let now = ContinuousClock.now
@@ -621,13 +686,12 @@ public final class CanonMonitorController {
                 }
                 consecutiveWarmupMisses = 0
                 consecutiveSocketErrors = 0
-                if let uiImg = UIImage(data: jpegData), let cg = uiImg.cgImage {
-                    let config = overlayConfig
-                    let rendered = await processor.process(sourceCGImage: cg, config: config)
-                    if !Task.isCancelled {
-                        self.liveFrameImage = rendered.image
-                        self.rgbHistogram = rendered.histogram
-                    }
+                let config = overlayConfig
+                let rendered = await processor.process(jpegData: jpegData, config: config)
+                if !Task.isCancelled, let img = rendered.image {
+                    self.liveFrameImage = img
+                    self.isCameraFramePortrait = img.size.height > img.size.width
+                    self.rgbHistogram = rendered.histogram
                 }
                 frameCount += 1
                 totalFrames += 1

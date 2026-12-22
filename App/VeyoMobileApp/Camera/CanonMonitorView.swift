@@ -14,38 +14,70 @@ struct CanonMonitorView: View {
     @State private var activeControlKey: String? = nil
     @State private var zoomScale: CGFloat = 1.0
     @State private var lastZoomScale: CGFloat = 1.0
+    @State private var isLandscapeHUDVisible = true
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        GeometryReader { screenProxy in
+            let isPhoneLandscape = screenProxy.size.width > screenProxy.size.height
+            let isFullBleedLandscape = isPhoneLandscape && controller.liveFrameImage != nil
 
-            VStack(spacing: 0) {
-                topStatusBar
-                    .padding(.horizontal, 14)
-                    .padding(.top, 8)
-                    .padding(.bottom, 6)
+            ZStack {
+                Color.black.ignoresSafeArea()
 
-                monitorViewport
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
+                if isFullBleedLandscape {
+                    monitorViewport(isPhoneLandscape: true)
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                isLandscapeHUDVisible.toggle()
+                            }
+                        }
 
-                bottomMonitorDock
-            }
+                    if isLandscapeHUDVisible {
+                        VStack(spacing: 0) {
+                            topStatusBar
+                                .padding(.horizontal, 16)
+                                .padding(.top, 8)
+                                .padding(.bottom, 6)
+                                .background(Color.black.opacity(0.45))
 
-            if let toast = controller.statusToast {
-                VStack {
-                    Spacer()
-                    Text(toast)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.black.opacity(0.78), in: Capsule())
-                        .overlay(Capsule().stroke(VeyoTheme.accent.opacity(0.5), lineWidth: 0.8))
-                        .padding(.bottom, 180)
+                            Spacer()
+
+                            bottomMonitorDock(isPhoneLandscape: true)
+                        }
+                        .transition(.opacity)
+                    }
+                } else {
+                    VStack(spacing: 0) {
+                        topStatusBar
+                            .padding(.horizontal, 14)
+                            .padding(.top, 8)
+                            .padding(.bottom, 6)
+
+                        monitorViewport(isPhoneLandscape: isPhoneLandscape)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .clipped()
+
+                        bottomMonitorDock(isPhoneLandscape: isPhoneLandscape)
+                    }
                 }
-                .allowsHitTesting(false)
-                .transition(.opacity)
+
+                if let toast = controller.statusToast {
+                    VStack {
+                        Spacer()
+                        Text(toast)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Color.black.opacity(0.78), in: Capsule())
+                            .overlay(Capsule().stroke(VeyoTheme.accent.opacity(0.5), lineWidth: 0.8))
+                            .padding(.bottom, isFullBleedLandscape ? 116 : 180)
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
             }
         }
         .preferredColorScheme(.dark)
@@ -184,34 +216,47 @@ struct CanonMonitorView: View {
 
     // MARK: - Main Monitor Canvas
 
-    private var monitorViewport: some View {
+    private func monitorViewport(isPhoneLandscape: Bool) -> some View {
         GeometryReader { proxy in
             let size = proxy.size
+            let isCameraPortrait = controller.isCameraFramePortrait
+            let shouldCropFill = isPhoneLandscape && isCameraPortrait && controller.overlayConfig.landscapePortraitFillCrop
+
             ZStack {
                 Color(white: 0.05)
 
                 if let image = controller.liveFrameImage {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .scaleEffect(zoomScale)
-                        .frame(width: size.width, height: size.height)
-                        .clipped()
-                        .gesture(
-                            MagnificationGesture()
-                                .onChanged { value in
-                                    zoomScale = min(max(1.0, lastZoomScale * value), 4.0)
-                                }
-                                .onEnded { _ in
-                                    lastZoomScale = zoomScale
-                                }
-                        )
-                        .onTapGesture(count: 2) {
-                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                                zoomScale = zoomScale > 1.05 ? 1.0 : 2.0
+                    Group {
+                        if shouldCropFill {
+                            // Phone landscape + Camera portrait: center-crop fill to utilize widescreen
+                            Image(uiImage: image)
+                                .resizable()
+                                .scaledToFill()
+                        } else {
+                            // Phone portrait + Camera portrait (max vertical FOV) or matching orientation: full uncropped fit
+                            Image(uiImage: image)
+                                .resizable()
+                                .scaledToFit()
+                        }
+                    }
+                    .scaleEffect(zoomScale)
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
+                    .gesture(
+                        MagnificationGesture()
+                            .onChanged { value in
+                                zoomScale = min(max(1.0, lastZoomScale * value), 4.0)
+                            }
+                            .onEnded { _ in
                                 lastZoomScale = zoomScale
                             }
+                    )
+                    .onTapGesture(count: 2) {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            zoomScale = zoomScale > 1.05 ? 1.0 : 2.0
+                            lastZoomScale = zoomScale
                         }
+                    }
 
                     // Frame Guide Overlay
                     if let targetAspect = controller.overlayConfig.frameGuide.aspectWidthOverHeight {
@@ -225,7 +270,7 @@ struct CanonMonitorView: View {
                             .allowsHitTesting(false)
                     }
 
-                    // Top-Left Active LUT / Zoom Badge
+                    // Top-Left Active LUT / Orientation / Zoom Badge
                     VStack {
                         HStack(alignment: .top) {
                             HStack(spacing: 6) {
@@ -239,6 +284,16 @@ struct CanonMonitorView: View {
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 3)
                                     .background(Color.red.opacity(0.82), in: Capsule())
+                                }
+
+                                if isCameraPortrait {
+                                    Text(shouldCropFill ? "竖屏信号 · 横屏裁剪" : "竖屏信号 · 完整画幅")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(Color.black.opacity(0.58), in: Capsule())
+                                        .overlay(Capsule().stroke(Color.white.opacity(0.28), lineWidth: 0.7))
                                 }
 
                                 if controller.overlayConfig.lutSelection.isActive {
@@ -269,7 +324,8 @@ struct CanonMonitorView: View {
                                 MonitorHistogramWidget(histogram: controller.rgbHistogram)
                             }
                         }
-                        .padding(10)
+                        .padding(.horizontal, 10)
+                        .padding(.top, isPhoneLandscape && isLandscapeHUDVisible ? 52 : 10)
                         Spacer()
                     }
                     .allowsHitTesting(false)
@@ -303,19 +359,11 @@ struct CanonMonitorView: View {
                     Text(device.productName)
                         .font(.title3.weight(.bold))
                         .foregroundStyle(.white)
-                    Text(controller.bluetoothClient.activeProtocol == .cameraConnect
-                         ? "已连接 Camera Connect 蓝牙 · 可唤醒热点并切 PTP/IP"
-                         : "蓝牙遥控已连接 · BR-E1 低功耗协议")
+                    Text("蓝牙遥控已连接 · 免连 Wi-Fi 操控快门与录像")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(VeyoTheme.accent)
                 }
                 .padding(.top, 12)
-
-                // Camera Connect Wi-Fi AP Handover Card (Free Personal Team friendly)
-                if controller.bluetoothClient.activeProtocol == .cameraConnect || controller.bluetoothClient.hasWiFiCredentials || controller.bluetoothClient.wifiAPStarted {
-                    cameraConnectWiFiHandoverCard
-                        .padding(.horizontal, 20)
-                }
 
                 // Primary Shutter & Video REC Controls
                 HStack(spacing: 16) {
@@ -570,11 +618,11 @@ struct CanonMonitorView: View {
                     VStack(spacing: 10) {
                         ProgressView()
                             .tint(VeyoTheme.accent)
-                        if controller.transportMode != .ptpip {
+                        if controller.transportMode == .bluetooth {
                             Button {
-                                controller.connectPTPIPAfterWiFiJoin(host: "192.168.1.2", port: 15740)
+                                controller.startWiFiMonitorMode()
                             } label: {
-                                Label("已连相机 Wi-Fi (EOS Utility) → 立即 PTP/IP 取景", systemImage: "wifi")
+                                Label("改用 Wi-Fi 实时监看（需连相机 Wi-Fi）", systemImage: "wifi")
                                     .font(.caption.weight(.bold))
                                     .foregroundStyle(VeyoTheme.onAccent)
                                     .padding(.horizontal, 14)
@@ -582,68 +630,100 @@ struct CanonMonitorView: View {
                                     .background(VeyoTheme.accent, in: Capsule())
                             }
                             .buttonStyle(.plain)
-                        }
-                        if controller.bluetoothClient.connectedDeviceID != nil {
+                        } else {
                             Button {
-                                controller.bluetoothClient.requestWiFiCredentialsRefresh()
+                                controller.startBluetoothRemoteMode()
                             } label: {
-                                Text("相机已配对？跳过等待直接读取 Wi-Fi")
+                                Label("改用蓝牙遥控（免连 Wi-Fi）", systemImage: "dot.radiowaves.left.and.right")
                                     .font(.caption.weight(.semibold))
-                                    .foregroundStyle(VeyoTheme.accent)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(VeyoTheme.accent.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(Color.white.opacity(0.14), in: Capsule())
                             }
                             .buttonStyle(.plain)
                         }
                     }
                 } else {
-                    VStack(spacing: 10) {
-                        HStack(spacing: 10) {
-                            Button {
-                                isShowingConnectionSheet = true
-                            } label: {
-                                Label("蓝牙 / Wi-Fi 连接相机", systemImage: "dot.radiowaves.left.and.right")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(VeyoTheme.onAccent)
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 10)
-                                    .background(VeyoTheme.accent, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                controller.applyPreset(CameraMonitorPresetProfile.defaults.last!)
-                                controller.connect()
-                            } label: {
-                                Label("模拟 C-Log3 信号", systemImage: "wand.and.rays")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 10)
-                                    .background(Color.white.opacity(0.14), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-
+                    VStack(spacing: 12) {
+                        // Mode 1: Bluetooth Remote (Shutter / REC only, no Wi-Fi needed)
                         Button {
-                            controller.connectPTPIPAfterWiFiJoin(host: "192.168.1.2", port: 15740)
+                            controller.startBluetoothRemoteMode()
                         } label: {
-                            Label("已连 EOS Utility Wi-Fi → 立即 PTP/IP 取景", systemImage: "antenna.radiowaves.left.and.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(Color.white.opacity(0.10), in: Capsule())
-                                .overlay(Capsule().stroke(VeyoTheme.accent.opacity(0.55), lineWidth: 0.9))
+                            HStack(spacing: 12) {
+                                Image(systemName: "dot.radiowaves.left.and.right")
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(VeyoTheme.accent)
+                                    .frame(width: 36, height: 36)
+                                    .background(VeyoTheme.accent.opacity(0.16), in: Circle())
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("蓝牙遥控（快门 / 录像）")
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundStyle(.white)
+                                    Text("免连 Wi-Fi · 直接控制快门、2秒延时与录像")
+                                        .font(.caption2)
+                                        .foregroundStyle(.white.opacity(0.68))
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.white.opacity(0.45))
+                            }
+                            .padding(14)
+                            .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.14), lineWidth: 0.9))
                         }
                         .buttonStyle(.plain)
-                    }
-                }
 
-                // Keep Wi-Fi handover card visible even if PTP/IP timed out before joining camera Wi-Fi
-                if controller.bluetoothClient.hasWiFiCredentials || controller.bluetoothClient.wifiAPStarted {
-                    cameraConnectWiFiHandoverCard
+                        // Mode 2: Wi-Fi LiveView Monitor (requires camera Wi-Fi)
+                        Button {
+                            controller.startWiFiMonitorMode()
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "wifi")
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(VeyoTheme.onAccent)
+                                    .frame(width: 36, height: 36)
+                                    .background(VeyoTheme.accent, in: Circle())
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Wi-Fi 实时监看")
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundStyle(.white)
+                                    Text("实时取景、横竖屏自适应与 LUT 还原 · 必须先连相机 Wi-Fi")
+                                        .font(.caption2)
+                                        .foregroundStyle(.white.opacity(0.75))
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(VeyoTheme.accent)
+                            }
+                            .padding(14)
+                            .background(VeyoTheme.accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(VeyoTheme.accent.opacity(0.6), lineWidth: 1.0))
+                        }
+                        .buttonStyle(.plain)
+
+                        // Live Wi-Fi status reminder pill
+                        HStack(spacing: 6) {
+                            Image(systemName: controller.isOnCameraWiFi ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(controller.isOnCameraWiFi ? Color.green : Color.orange)
+                            if let ip = controller.currentWiFiIP, controller.isOnCameraWiFi {
+                                Text("已检测到相机 Wi-Fi（\(ip)），可直接进入实时监看")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.white.opacity(0.85))
+                            } else {
+                                Text("使用 Wi-Fi 监看前，请先将手机连入相机「遥控 (EOS Utility)」Wi-Fi 热点")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.orange.opacity(0.95))
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background((controller.isOnCameraWiFi ? Color.green : Color.orange).opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
                 }
 
                 if !controller.bluetoothClient.debugLogs.isEmpty {
@@ -687,7 +767,7 @@ struct CanonMonitorView: View {
         case .error(let msg):
             msg
         default:
-            "支持「蓝牙极速遥控 (BR-E1)」免配网直连快门/对焦/录像，也支持 Wi-Fi CCAPI 实时监看与 LUT 还原。"
+            "选择「蓝牙遥控」免连 Wi-Fi 控制快门与录像，或选择「Wi-Fi 实时监看」获取低延迟取景画面。"
         }
     }
 
@@ -738,8 +818,8 @@ struct CanonMonitorView: View {
 
     // MARK: - Bottom Monitor Dock
 
-    private var bottomMonitorDock: some View {
-        VStack(spacing: 8) {
+    private func bottomMonitorDock(isPhoneLandscape: Bool) -> some View {
+        VStack(spacing: isPhoneLandscape ? 6 : 8) {
             if isLUTDrawerOpen {
                 lutSelectorStrip
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
@@ -762,6 +842,26 @@ struct CanonMonitorView: View {
                             isLUTDrawerOpen.toggle()
                             if isLUTDrawerOpen { activeControlKey = nil }
                         }
+                    }
+
+                    if isPhoneLandscape && controller.isCameraFramePortrait {
+                        monitorToolChip(
+                            icon: controller.overlayConfig.landscapePortraitFillCrop ? "crop" : "arrow.up.left.and.arrow.down.right",
+                            label: controller.overlayConfig.landscapePortraitFillCrop ? "裁剪铺满" : "完整竖屏",
+                            isActive: controller.overlayConfig.landscapePortraitFillCrop
+                        ) {
+                            controller.overlayConfig.landscapePortraitFillCrop.toggle()
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        }
+                    }
+
+                    monitorToolChip(
+                        icon: "rotate.right",
+                        label: controller.overlayConfig.rotationQuarterTurns == 0 ? "旋转" : "\(controller.overlayConfig.rotationQuarterTurns * 90)°",
+                        isActive: controller.overlayConfig.rotationQuarterTurns != 0
+                    ) {
+                        controller.overlayConfig.rotationQuarterTurns = (controller.overlayConfig.rotationQuarterTurns + 1) % 4
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     }
 
                     monitorToolChip(
@@ -879,7 +979,7 @@ struct CanonMonitorView: View {
             .padding(.bottom, 8)
         }
         .padding(.top, 8)
-        .background(Color(white: 0.08).ignoresSafeArea(edges: .bottom))
+        .background((isPhoneLandscape ? Color.black.opacity(0.55) : Color(white: 0.08)).ignoresSafeArea(edges: .bottom))
         .overlay(alignment: .top) {
             Rectangle().fill(Color.white.opacity(0.10)).frame(height: 0.75)
         }
@@ -1064,41 +1164,55 @@ private struct MonitorHistogramWidget: View {
 // MARK: - Canon Connection Setup Sheet
 
 private struct CanonConnectionSheet: View {
+    private enum PrimaryMode: String, CaseIterable, Identifiable {
+        case bluetooth = "蓝牙遥控"
+        case wifi = "Wi-Fi 监看"
+        var id: String { rawValue }
+    }
+
     @Environment(\.dismiss) private var dismiss
     @Bindable var controller: CanonMonitorController
-    @State private var portText: String = ""
+    @State private var selectedTab: PrimaryMode = .wifi
+    @State private var portText: String = "15740"
+    @State private var showAdvancedOptions = false
 
     var body: some View {
         NavigationStack {
             List {
-                Section("连接方式") {
-                    Picker("通信协议", selection: $controller.transportMode) {
-                        ForEach(CameraMonitorTransportMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
+                Section("选择连接方式") {
+                    Picker("连接方式", selection: $selectedTab) {
+                        ForEach(PrimaryMode.allCases) { tab in
+                            Text(tab.rawValue).tag(tab)
                         }
                     }
-                    .onChange(of: controller.transportMode) { _, newMode in
-                        if newMode == .bluetooth {
+                    .pickerStyle(.segmented)
+                    .onChange(of: selectedTab) { _, newTab in
+                        if newTab == .bluetooth {
+                            controller.transportMode = .bluetooth
                             controller.startBluetoothScan()
                         } else {
                             controller.stopBluetoothScan()
-                            if newMode.defaultPort > 0 {
-                                controller.portNumber = newMode.defaultPort
-                                portText = "\(newMode.defaultPort)"
+                            controller.refreshWiFiStatus()
+                            if controller.transportMode != .ccapi {
+                                controller.transportMode = .ptpip
+                                controller.portNumber = 15740
+                                portText = "15740"
                             }
                         }
                     }
 
-                    Text(controller.transportMode.subtitle)
+                    Text(selectedTab == .bluetooth
+                         ? "蓝牙模式仅用于操控快门、录像、AF 对焦与变焦，无需连接相机 Wi-Fi。"
+                         : "Wi-Fi 模式用于实时取景监看与 LUT 还原，使用前必须先将手机连入相机 Wi-Fi。")
                         .font(.caption2)
-                        .foregroundStyle(VeyoTheme.textMuted)
+                        .foregroundStyle(VeyoTheme.textSecondary)
                 }
 
-                if controller.transportMode == .bluetooth {
+                if selectedTab == .bluetooth {
                     Section {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(controller.bluetoothClient.isScanning ? "正在扫描附近蓝牙设备…" : "蓝牙扫描")
+                                Text(controller.bluetoothClient.isScanning ? "正在扫描附近蓝牙相机…" : "蓝牙扫描")
                                     .font(.subheadline.weight(.semibold))
                                 Text(controller.bluetoothClient.lastStatusMessage)
                                     .font(.caption2)
@@ -1132,7 +1246,7 @@ private struct CanonConnectionSheet: View {
                         .font(.caption)
 
                         if controller.bluetoothClient.discoveredDevices.isEmpty {
-                            Text("暂未发现佳能相机。请先在相机打开「Wi-Fi/蓝牙连接 → 连接无线遥控器 → 添加要连接的设备」，保持在配对界面。")
+                            Text("暂未发现佳能相机。请在相机打开「连接至智能手机」或「连接无线遥控器」，保持在配对/待连状态。")
                                 .font(.caption)
                                 .foregroundStyle(VeyoTheme.textSecondary)
                         } else {
@@ -1159,7 +1273,7 @@ private struct CanonConnectionSheet: View {
                                                         .background(VeyoTheme.accent.opacity(0.15), in: Capsule())
                                                 }
                                             }
-                                            Text(device.advertisesCanonService ? "已识别佳能服务 · 信号 \(device.rssi) dBm" : "附近蓝牙设备 · 信号 \(device.rssi) dBm")
+                                            Text(device.advertisesCanonService ? "已识别佳能蓝牙 · 信号 \(device.rssi) dBm" : "附近蓝牙设备 · 信号 \(device.rssi) dBm")
                                                 .font(.caption2)
                                                 .foregroundStyle(VeyoTheme.textSecondary)
                                         }
@@ -1175,168 +1289,121 @@ private struct CanonConnectionSheet: View {
                             }
                         }
                     } header: {
-                        Text("附近佳能蓝牙相机（支持 Camera Connect / BR-E1）")
-                    }
-
-                    if controller.bluetoothClient.hasWiFiCredentials || controller.bluetoothClient.wifiAPStarted {
-                        Section("已读取的相机 Wi-Fi 热点（免费个人账号交接）") {
-                            if !controller.bluetoothClient.wifiSSID.isEmpty {
-                                HStack {
-                                    Text("SSID")
-                                        .foregroundStyle(VeyoTheme.textSecondary)
-                                    Spacer()
-                                    Text(controller.bluetoothClient.wifiSSID)
-                                        .font(.footnote.weight(.semibold).monospaced())
-                                        .textSelection(.enabled)
-                                }
-                            }
-                            if !controller.bluetoothClient.wifiPassword.isEmpty {
-                                HStack {
-                                    Text("密码")
-                                        .foregroundStyle(VeyoTheme.textSecondary)
-                                    Spacer()
-                                    Text(controller.bluetoothClient.wifiPassword)
-                                        .font(.footnote.weight(.bold).monospaced())
-                                        .foregroundStyle(VeyoTheme.accent)
-                                        .textSelection(.enabled)
-                                    Button("复制") {
-                                        controller.copyCameraWiFiPassword()
-                                    }
-                                    .font(.caption.weight(.semibold))
-                                }
-                            }
-                            Button("唤醒相机 Wi-Fi 并复制密码") {
-                                controller.wakeUpCameraWiFiAndCopyPassword()
-                            }
-                            .foregroundStyle(VeyoTheme.accent)
-                            Button("已连上热点 → 建立 PTP/IP 取景") {
-                                controller.connectPTPIPAfterWiFiJoin()
-                                dismiss()
-                            }
-                        }
-                    }
-
-                    Section("配对步骤（推荐 Camera Connect 模式）") {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("方式 A（推荐 · 可唤醒热点 + 实时取景）：")
-                                .fontWeight(.semibold)
-                            Text("1. 打开相机「连接至智能手机」→ 按 SET 下页进入「连接到 Camera Connect（显示 EOSR6V_WEI）」。")
-                            Text("2. 在上方列表点相机名；首次握手若机身弹出确认框，按 OK 即可自动记住设备。")
-                            Text("3. 连接后自动读取 Wi-Fi 名称和 8 位密码，点「唤醒热点并复制密码」→ 去系统 Wi-Fi 粘贴连上 → 点「建立 PTP/IP 取景」。")
-                            Text("方式 B（纯蓝牙快门/录像）：相机进入「连接无线遥控器（BR-E1）」，配对后即可免 Wi-Fi 遥控。")
-                                .padding(.top, 4)
-                        }
-                        .font(.caption)
-                        .foregroundStyle(VeyoTheme.textSecondary)
+                        Text("附近佳能蓝牙相机（仅快门 / 录像遥控）")
                     }
                 } else {
-                    Section("快速预设") {
-                        ForEach(CameraMonitorPresetProfile.defaults) { preset in
-                            Button {
-                                controller.applyPreset(preset)
-                                portText = preset.port > 0 ? "\(preset.port)" : ""
-                                if preset.mode == .bluetooth {
-                                    controller.startBluetoothScan()
+                    Section("Wi-Fi 连接状态与提醒") {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: controller.isOnCameraWiFi ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .font(.title3)
+                                .foregroundStyle(controller.isOnCameraWiFi ? Color.green : Color.orange)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(controller.isOnCameraWiFi ? "已连入相机 Wi-Fi 热点" : "必须先连接相机 Wi-Fi 才能使用")
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(controller.isOnCameraWiFi ? Color.green : Color.orange)
+                                if let ip = controller.currentWiFiIP {
+                                    Text("当前手机 Wi-Fi IP：\(ip)")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(VeyoTheme.textSecondary)
                                 } else {
-                                    controller.connect()
-                                    dismiss()
+                                    Text("当前未检测到 Wi-Fi 连接")
+                                        .font(.caption2)
+                                        .foregroundStyle(VeyoTheme.textSecondary)
                                 }
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: preset.mode.systemImage)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(VeyoTheme.accent)
-                                        .frame(width: 24)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(preset.name)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(VeyoTheme.textPrimary)
-                                        Text(preset.subtitle)
-                                            .font(.caption2)
-                                            .foregroundStyle(VeyoTheme.textSecondary)
-                                    }
-                                    Spacer()
-                                    Image(systemName: "bolt.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(VeyoTheme.accent)
-                                }
+                                Text("步骤：1. 相机打开「遥控 (EOS Utility)」热点 → 2. 从手机右上角下拉控制中心连入相机 Wi-Fi → 3. 点击下方立即连接。")
+                                    .font(.caption2)
+                                    .foregroundStyle(VeyoTheme.textSecondary)
+                                    .padding(.top, 2)
                             }
+                        }
+                        .padding(.vertical, 4)
+
+                        Button {
+                            controller.refreshWiFiStatus()
+                        } label: {
+                            Label("刷新 Wi-Fi 检测状态", systemImage: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(VeyoTheme.accent)
                         }
                     }
 
-                    if controller.transportMode == .ccapi || controller.transportMode == .ptpip {
-                        Section("网络参数") {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(controller.transportMode == .ccapi ? "相机 URL 或 IP 地址" : "相机 IP 地址")
-                                    .font(.caption)
-                                    .foregroundStyle(VeyoTheme.textSecondary)
-                                TextField("192.168.1.2 或粘贴屏幕完整地址", text: $controller.hostAddress)
-                                    .keyboardType(.URL)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                    .font(.footnote.monospaced())
-                            }
+                    Section("相机地址（默认无需修改）") {
+                        HStack {
+                            Text("相机 IP")
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                            Spacer()
+                            TextField("192.168.1.2", text: $controller.hostAddress)
+                                .multilineTextAlignment(.trailing)
+                                .keyboardType(.URL)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.footnote.monospaced())
+                        }
 
-                            HStack {
-                                Text("端口")
-                                    .foregroundStyle(VeyoTheme.textSecondary)
-                                Spacer()
-                                TextField("\(controller.transportMode.defaultPort)", text: $portText)
-                                    .multilineTextAlignment(.trailing)
-                                    .keyboardType(.numberPad)
-                                    .font(.body.monospaced())
-                                    .onChange(of: portText) { _, newVal in
-                                        if let p = Int(newVal), p > 0 {
-                                            controller.portNumber = p
-                                        }
+                        HStack {
+                            Text("端口")
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                            Spacer()
+                            TextField("15740", text: $portText)
+                                .multilineTextAlignment(.trailing)
+                                .keyboardType(.numberPad)
+                                .font(.body.monospaced())
+                                .onChange(of: portText) { _, newVal in
+                                    if let p = Int(newVal), p > 0 {
+                                        controller.portNumber = p
                                     }
+                                }
+                        }
+                    }
+
+                    Section {
+                        DisclosureGroup("高级模式（CCAPI / 模拟 C-Log3 信号）", isExpanded: $showAdvancedOptions) {
+                            Button {
+                                controller.applyPreset(CameraMonitorPresetProfile.defaults[1])
+                                portText = "443"
+                                controller.connect()
+                                dismiss()
+                            } label: {
+                                Label("使用 Canon CCAPI (HTTPS 443) 连接", systemImage: "wifi.router")
+                                    .font(.subheadline)
                             }
-
-                            if controller.transportMode == .ccapi {
-                                Toggle("优先 HTTPS 安全连接 (443)", isOn: $controller.preferHTTPS)
-                                    .onChange(of: controller.preferHTTPS) { _, isOn in
-                                        if isOn && controller.portNumber == 8080 {
-                                            controller.portNumber = 443
-                                            portText = "443"
-                                        } else if !isOn && controller.portNumber == 443 {
-                                            controller.portNumber = 8080
-                                            portText = "8080"
-                                        }
-                                    }
-
-                                HStack {
-                                    Text("用户名（可选）")
-                                        .foregroundStyle(VeyoTheme.textSecondary)
-                                    Spacer()
-                                    TextField("未开启认证可留空", text: $controller.authUsername)
-                                        .multilineTextAlignment(.trailing)
-                                        .textInputAutocapitalization(.never)
-                                        .autocorrectionDisabled()
-                                        .font(.footnote.monospaced())
-                                }
-
-                                HStack {
-                                    Text("密码（可选）")
-                                        .foregroundStyle(VeyoTheme.textSecondary)
-                                    Spacer()
-                                    SecureField("未开启认证可留空", text: $controller.authPassword)
-                                        .multilineTextAlignment(.trailing)
-                                        .font(.footnote.monospaced())
-                                }
+                            Button {
+                                controller.applyPreset(CameraMonitorPresetProfile.defaults.last!)
+                                controller.connect()
+                                dismiss()
+                            } label: {
+                                Label("启动模拟 C-Log3 测试信号", systemImage: "wand.and.rays")
+                                    .font(.subheadline)
                             }
                         }
+                        .font(.caption)
                     }
                 }
 
                 Section {
-                    if controller.transportMode != .bluetooth {
+                    if selectedTab == .wifi {
                         Button {
-                            controller.connect()
+                            controller.startWiFiMonitorMode()
                             dismiss()
                         } label: {
                             HStack {
                                 Spacer()
-                                Text("立即连接")
+                                Text("立即连接 Wi-Fi 实时监看")
+                                    .font(.headline)
+                                    .foregroundStyle(VeyoTheme.onAccent)
+                                Spacer()
+                            }
+                            .padding(.vertical, 6)
+                        }
+                        .listRowBackground(VeyoTheme.accent)
+                    } else if controller.bluetoothClient.hasSavedDevice {
+                        Button {
+                            controller.startBluetoothRemoteMode()
+                            dismiss()
+                        } label: {
+                            HStack {
+                                Spacer()
+                                Text("重连上次蓝牙相机（快门 / 录像）")
                                     .font(.headline)
                                     .foregroundStyle(VeyoTheme.onAccent)
                                 Spacer()
@@ -1360,7 +1427,7 @@ private struct CanonConnectionSheet: View {
                     }
                 }
             }
-            .navigationTitle("外接相机连接")
+            .navigationTitle("连接相机")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1368,8 +1435,10 @@ private struct CanonConnectionSheet: View {
                 }
             }
             .onAppear {
-                portText = controller.portNumber > 0 ? "\(controller.portNumber)" : ""
-                if controller.transportMode == .bluetooth {
+                controller.refreshWiFiStatus()
+                selectedTab = (controller.transportMode == .bluetooth) ? .bluetooth : .wifi
+                portText = controller.portNumber > 0 ? "\(controller.portNumber)" : "15740"
+                if selectedTab == .bluetooth {
                     controller.startBluetoothScan()
                 }
             }

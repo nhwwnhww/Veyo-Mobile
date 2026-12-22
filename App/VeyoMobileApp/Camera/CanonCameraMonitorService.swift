@@ -897,6 +897,10 @@ public actor CanonPTPIPClient {
 
     public init() {}
 
+    public static func currentWiFiIPv4Address() -> String? {
+        NetworkInterfaceHelper.localWiFiIPv4Address()
+    }
+
     public static func isOnCameraWiFiSubnet() -> Bool {
         guard let ip = NetworkInterfaceHelper.localWiFiIPv4Address() else { return false }
         return ip.hasPrefix("192.168.1.")

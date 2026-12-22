@@ -241,6 +241,10 @@ public struct MonitorOverlayConfig: Equatable, Sendable {
     public var lutSelection: MonitorLUTSelection = .none
     public var lutIntensity: Double = 1.0
     public var isHoldingOriginal: Bool = false
+    /// Manual extra rotation in 90-degree clockwise steps (0, 1, 2, 3) on top of EXIF orientation.
+    public var rotationQuarterTurns: Int = 0
+    /// When phone is landscape and camera feed is portrait, center-crop fill by default.
+    public var landscapePortraitFillCrop: Bool = true
 
     public init() {}
 }

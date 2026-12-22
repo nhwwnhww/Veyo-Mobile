@@ -691,7 +691,13 @@ public struct PhotoFocusAnalysisResult: Equatable, Sendable {
 public struct PhotoFocusCullingEngine: Sendable {
     public init() {}
 
-    public func analyze(cgImage: CGImage, assetID: UUID) -> PhotoFocusAnalysisResult {
+    /// Runs on-device Vision + optical sharpness & scene analysis.
+    /// Set `includeForegroundMask = false` for a fast preliminary pass (skips neural foreground segmentation).
+    public func analyze(
+        cgImage: CGImage,
+        assetID: UUID,
+        includeForegroundMask: Bool = true
+    ) -> PhotoFocusAnalysisResult {
         autoreleasepool {
             let width = cgImage.width
             let height = cgImage.height
@@ -732,7 +738,10 @@ public struct PhotoFocusCullingEngine: Sendable {
                 humanReq.upperBodyOnly = false
                 try? handler.perform([humanReq])
                 let hasHuman = (humanReq.results ?? []).contains { $0.confidence >= 0.55 }
-                let foregroundSummary = detectForegroundSubject(using: handler)
+                let foregroundSummary = detectForegroundSubject(
+                    using: handler,
+                    includeForegroundMask: includeForegroundMask
+                )
                 let sceneClassification = classifySceneTag(
                     observations: classifications,
                     metrics: landscapeMetrics,
@@ -832,55 +841,60 @@ public struct PhotoFocusCullingEngine: Sendable {
         }
     }
 
-    private func detectForegroundSubject(using handler: VNImageRequestHandler) -> ForegroundSubjectSummary {
+    private func detectForegroundSubject(
+        using handler: VNImageRequestHandler,
+        includeForegroundMask: Bool = true
+    ) -> ForegroundSubjectSummary {
         var instanceCount = 0
         var coverage = 0.0
         var spanW = 0.0
         var spanH = 0.0
 
-        let fgReq = VNGenerateForegroundInstanceMaskRequest()
-        if (try? handler.perform([fgReq])) != nil,
-           let obs = fgReq.results?.first {
-            instanceCount = obs.allInstances.count
-            if instanceCount > 0 {
-                let maskBuffer = obs.instanceMask
-                CVPixelBufferLockBaseAddress(maskBuffer, .readOnly)
-                defer { CVPixelBufferUnlockBaseAddress(maskBuffer, .readOnly) }
+        if includeForegroundMask {
+            let fgReq = VNGenerateForegroundInstanceMaskRequest()
+            if (try? handler.perform([fgReq])) != nil,
+               let obs = fgReq.results?.first {
+                instanceCount = obs.allInstances.count
+                if instanceCount > 0 {
+                    let maskBuffer = obs.instanceMask
+                    CVPixelBufferLockBaseAddress(maskBuffer, .readOnly)
+                    defer { CVPixelBufferUnlockBaseAddress(maskBuffer, .readOnly) }
 
-                let maskW = CVPixelBufferGetWidth(maskBuffer)
-                let maskH = CVPixelBufferGetHeight(maskBuffer)
-                let bytesPerRow = CVPixelBufferGetBytesPerRow(maskBuffer)
-                if maskW > 0, maskH > 0, let base = CVPixelBufferGetBaseAddress(maskBuffer) {
-                    let ptr = base.assumingMemoryBound(to: UInt8.self)
-                    let stepX = max(1, maskW / 48)
-                    let stepY = max(1, maskH / 48)
-                    var totalSamples = 0
-                    var fgSamples = 0
-                    var minX = maskW
-                    var maxX = 0
-                    var minY = maskH
-                    var maxY = 0
-                    var y = 0
-                    while y < maskH {
-                        let rowOffset = y * bytesPerRow
-                        var x = 0
-                        while x < maskW {
-                            totalSamples += 1
-                            if ptr[rowOffset + x] != 0 {
-                                fgSamples += 1
-                                if x < minX { minX = x }
-                                if x > maxX { maxX = x }
-                                if y < minY { minY = y }
-                                if y > maxY { maxY = y }
+                    let maskW = CVPixelBufferGetWidth(maskBuffer)
+                    let maskH = CVPixelBufferGetHeight(maskBuffer)
+                    let bytesPerRow = CVPixelBufferGetBytesPerRow(maskBuffer)
+                    if maskW > 0, maskH > 0, let base = CVPixelBufferGetBaseAddress(maskBuffer) {
+                        let ptr = base.assumingMemoryBound(to: UInt8.self)
+                        let stepX = max(1, maskW / 48)
+                        let stepY = max(1, maskH / 48)
+                        var totalSamples = 0
+                        var fgSamples = 0
+                        var minX = maskW
+                        var maxX = 0
+                        var minY = maskH
+                        var maxY = 0
+                        var y = 0
+                        while y < maskH {
+                            let rowOffset = y * bytesPerRow
+                            var x = 0
+                            while x < maskW {
+                                totalSamples += 1
+                                if ptr[rowOffset + x] != 0 {
+                                    fgSamples += 1
+                                    if x < minX { minX = x }
+                                    if x > maxX { maxX = x }
+                                    if y < minY { minY = y }
+                                    if y > maxY { maxY = y }
+                                }
+                                x += stepX
                             }
-                            x += stepX
+                            y += stepY
                         }
-                        y += stepY
-                    }
-                    if totalSamples > 0, fgSamples > 0 {
-                        coverage = Double(fgSamples) / Double(totalSamples)
-                        spanW = Double(maxX - minX) / Double(maskW)
-                        spanH = Double(maxY - minY) / Double(maskH)
+                        if totalSamples > 0, fgSamples > 0 {
+                            coverage = Double(fgSamples) / Double(totalSamples)
+                            spanW = Double(maxX - minX) / Double(maskW)
+                            spanH = Double(maxY - minY) / Double(maskH)
+                        }
                     }
                 }
             }

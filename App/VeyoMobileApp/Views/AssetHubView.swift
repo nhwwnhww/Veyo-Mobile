@@ -6,6 +6,7 @@ import VeyoMobileCore
 /// with a single Google Drive Master Manifest (`manifest.json`) and unified local storage management.
 struct AssetHubView: View {
     @Bindable var viewModel: DarkroomViewModel
+    var showsEmbeddedHeader: Bool = true
 
     private enum AssetSubLibrary: String, CaseIterable, Identifiable {
         case music = "音乐库"
@@ -34,13 +35,20 @@ struct AssetHubView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            hubHeader
-                .padding(.horizontal, 18)
-                .padding(.top, 12)
-                .padding(.bottom, 10)
+            if showsEmbeddedHeader {
+                hubHeader
+                    .padding(.horizontal, 18)
+                    .padding(.top, 12)
+                    .padding(.bottom, 10)
+            } else {
+                compactEmbeddedStatusBar
+                    .padding(.horizontal, 16)
+                    .padding(.top, 2)
+                    .padding(.bottom, 8)
+            }
 
             subLibrarySwitcher
-                .padding(.horizontal, 18)
+                .padding(.horizontal, showsEmbeddedHeader ? 18 : 16)
                 .padding(.bottom, 10)
 
             Group {
@@ -94,6 +102,60 @@ struct AssetHubView: View {
     }
 
     // MARK: - Top Header & Sub-Library Switcher
+
+    private var compactEmbeddedStatusBar: some View {
+        HStack(spacing: 8) {
+            Text("音乐 \(viewModel.musicLibrary.items.count) · LUTs \(viewModel.importedVideoLUTs.count) · 预设 \(viewModel.activeUserPresets.count)")
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .foregroundStyle(VeyoTheme.textSecondary)
+                .lineLimit(1)
+
+            Spacer()
+
+            Button {
+                isShowingDriveConfigSheet = true
+            } label: {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(isDriveConnected ? Color.green : Color.orange)
+                        .frame(width: 6, height: 6)
+                    Image(systemName: "externaldrive.badge.icloud")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text(isDriveConnected ? "Drive 已连" : "连接 Drive")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .foregroundStyle(VeyoTheme.textPrimary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(VeyoTheme.surface, in: Capsule())
+                .overlay(
+                    Capsule().stroke(VeyoTheme.border, lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+
+            if isDriveConnected {
+                Button {
+                    viewModel.refreshWorkspaceMusicCatalog()
+                } label: {
+                    Group {
+                        if viewModel.isLoadingWorkspaceMusicCatalog {
+                            ProgressView().scaleEffect(0.68).tint(VeyoTheme.accent)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(VeyoTheme.accent)
+                        }
+                    }
+                    .frame(width: 26, height: 26)
+                    .background(VeyoTheme.surface, in: Circle())
+                    .overlay(Circle().stroke(VeyoTheme.border, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(viewModel.isLoadingWorkspaceMusicCatalog)
+            }
+        }
+    }
 
     private var hubHeader: some View {
         HStack(alignment: .center, spacing: 10) {

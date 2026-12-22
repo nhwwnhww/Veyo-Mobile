@@ -5,7 +5,6 @@ import VeyoMobileCore
 private enum HomeRootTab: String, CaseIterable, Identifiable, Sendable {
     case inspiration
     case develop
-    case assetHub
 
     var id: String { rawValue }
 
@@ -13,7 +12,6 @@ private enum HomeRootTab: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .inspiration: "灵感"
         case .develop: "实际开发"
-        case .assetHub: "素材库"
         }
     }
 
@@ -21,7 +19,6 @@ private enum HomeRootTab: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .inspiration: "sparkles.rectangle.stack"
         case .develop: "slider.horizontal.3"
-        case .assetHub: "square.stack.3d.up"
         }
     }
 
@@ -29,7 +26,6 @@ private enum HomeRootTab: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .inspiration: "sparkles.rectangle.stack.fill"
         case .develop: "slider.horizontal.3"
-        case .assetHub: "square.stack.3d.up.fill"
         }
     }
 }
@@ -76,6 +72,7 @@ private enum ProjectHomeFilter: String, CaseIterable, Identifiable {
 
 private enum InspirationSubTab: String, CaseIterable, Identifiable {
     case templates = "智慧模板"
+    case assetHub = "素材库"
     case bookmarks = "灵感书签"
 
     var id: String { rawValue }
@@ -83,7 +80,24 @@ private enum InspirationSubTab: String, CaseIterable, Identifiable {
     var systemImage: String {
         switch self {
         case .templates: "wand.and.stars"
+        case .assetHub: "square.stack.3d.up"
         case .bookmarks: "book.pages"
+        }
+    }
+
+    var badgeLabel: String {
+        switch self {
+        case .templates: "一键套用"
+        case .assetHub: "云端同步"
+        case .bookmarks: "内置浏览"
+        }
+    }
+
+    var badgeIcon: String {
+        switch self {
+        case .templates: "wand.and.stars"
+        case .assetHub: "externaldrive.badge.icloud"
+        case .bookmarks: "safari"
         }
     }
 }
@@ -103,6 +117,7 @@ struct ProjectsHomeView: View {
     @State private var isShowingCanonMonitor = false
     @ObservedObject private var lanSync: MobileLANSyncManager
     @Namespace private var filterPillNamespace
+    @Namespace private var inspirationSubTabNamespace
     @Namespace private var bottomTabNamespace
 
     init(viewModel: DarkroomViewModel) {
@@ -138,8 +153,6 @@ struct ProjectsHomeView: View {
                     inspirationHomeContent
                 case .develop:
                     developHomeContent
-                case .assetHub:
-                    AssetHubView(viewModel: viewModel)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -242,38 +255,49 @@ struct ProjectsHomeView: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 6)
 
-            // Dual sub-tab switcher: 智慧模板 | 灵感书签
-            HStack(spacing: 8) {
+            // Unified 3-way segmented pill: 智慧模板 | 素材库 | 灵感书签
+            HStack(spacing: 3) {
                 ForEach(InspirationSubTab.allCases) { tab in
                     let isSelected = activeInspirationSubTab == tab
                     Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                             activeInspirationSubTab = tab
                         }
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: tab.systemImage)
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.system(size: 11, weight: .semibold))
                             Text(tab.rawValue)
-                                .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                                .font(.system(size: 12, weight: isSelected ? .bold : .medium))
+                                .lineLimit(1)
                         }
                         .foregroundStyle(isSelected ? VeyoTheme.onAccent : VeyoTheme.textSecondary)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(isSelected ? VeyoTheme.accent : VeyoTheme.surface)
-                        )
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(VeyoTheme.accent)
+                                    .matchedGeometryEffect(id: "inspirationSubTabPill", in: inspirationSubTabNamespace)
+                            }
+                        }
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
             }
+            .padding(3)
+            .background(VeyoTheme.surface, in: Capsule())
+            .overlay(Capsule().stroke(VeyoTheme.border, lineWidth: 1))
             .padding(.horizontal, 16)
 
             Group {
                 switch activeInspirationSubTab {
                 case .templates:
                     SmartTemplatesView(viewModel: viewModel)
+                case .assetHub:
+                    AssetHubView(viewModel: viewModel, showsEmbeddedHeader: false)
                 case .bookmarks:
                     ScrollView {
                         VStack(alignment: .leading, spacing: 14) {
@@ -311,19 +335,19 @@ struct ProjectsHomeView: View {
                     .resizable()
                     .scaledToFit()
                     .frame(width: 26, height: 26)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                Text("微影 · 灵感与模板")
-                    .font(.headline.weight(.bold))
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                Text("微影 · 灵感")
+                    .font(.title3.weight(.bold))
                     .foregroundStyle(VeyoTheme.textPrimary)
             }
 
             Spacer()
 
             HStack(spacing: 4) {
-                Image(systemName: activeInspirationSubTab == .templates ? "wand.and.stars" : "safari")
+                Image(systemName: activeInspirationSubTab.badgeIcon)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(VeyoTheme.accent)
-                Text(activeInspirationSubTab == .templates ? "一键套用" : "内置浏览")
+                Text(activeInspirationSubTab.badgeLabel)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(VeyoTheme.textSecondary)
             }
@@ -415,12 +439,12 @@ struct ProjectsHomeView: View {
     }
 
     private var homeBottomTabBar: some View {
-        HStack(spacing: 8) {
-            // Left: Inspiration Bookmarks
+        HStack(spacing: 12) {
+            // Left: Unified Inspiration Hub (Templates + Asset Hub + Bookmarks)
             homeTabButton(.inspiration)
                 .frame(maxWidth: .infinity)
 
-            // Center: Fixed Camera Shutter Pill
+            // Center: Symmetric Elevated Camera Shutter Pill
             Button {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 // Overlap AVFoundation hardware spin-up with the fullScreenCover slide-up animation.
@@ -429,36 +453,37 @@ struct ProjectsHomeView: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "camera.fill")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 14, weight: .bold))
                     Text("相机")
                         .font(.subheadline.weight(.bold))
                 }
                 .foregroundStyle(VeyoTheme.onAccent)
-                .padding(.horizontal, 18)
-                .padding(.vertical, 11)
+                .padding(.horizontal, 22)
+                .padding(.vertical, 12)
                 .background(VeyoTheme.accent, in: Capsule())
-                .shadow(color: VeyoTheme.accent.opacity(0.28), radius: 8, y: 2)
+                .overlay(
+                    Capsule()
+                        .stroke(Color.white.opacity(0.22), lineWidth: 1)
+                )
+                .shadow(color: VeyoTheme.accent.opacity(0.32), radius: 10, y: 3)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("打开微影相机")
 
-            // Right: Actual Develop + Unified Asset Hub
-            HStack(spacing: 4) {
-                homeTabButton(.develop)
-                homeTabButton(.assetHub)
-            }
-            .frame(maxWidth: .infinity)
+            // Right: Symmetric Actual Develop Workspace
+            homeTabButton(.develop)
+                .frame(maxWidth: .infinity)
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
-        .padding(.bottom, 6)
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
         .background {
-            VeyoTheme.surface
+            VeyoTheme.surface.opacity(0.96)
                 .ignoresSafeArea(edges: .bottom)
         }
         .overlay(alignment: .top) {
             Rectangle()
-                .fill(VeyoTheme.border)
+                .fill(VeyoTheme.border.opacity(0.85))
                 .frame(height: 0.75)
         }
     }
@@ -466,24 +491,26 @@ struct ProjectsHomeView: View {
     private func homeTabButton(_ tab: HomeRootTab) -> some View {
         let isSelected = activeRootTab == tab
         return Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                 activeRootTab = tab
             }
         } label: {
-            VStack(spacing: 3) {
+            HStack(spacing: 6) {
                 Image(systemName: isSelected ? tab.activeSystemImage : tab.systemImage)
                     .font(.system(size: 14, weight: .semibold))
                 Text(tab.title)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 12, weight: isSelected ? .bold : .semibold))
                     .lineLimit(1)
             }
             .foregroundStyle(isSelected ? VeyoTheme.accent : VeyoTheme.textSecondary)
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 7)
+            .padding(.vertical, 10)
             .background {
                 if isSelected {
                     Capsule()
                         .fill(VeyoTheme.accent.opacity(0.14))
+                        .overlay(Capsule().stroke(VeyoTheme.accent.opacity(0.30), lineWidth: 0.8))
                         .matchedGeometryEffect(id: "homeBottomTabPill", in: bottomTabNamespace)
                 }
             }
@@ -493,19 +520,19 @@ struct ProjectsHomeView: View {
     }
 
     private var headerBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             HStack(spacing: 8) {
                 Image("VeyoLogo")
                     .resizable()
                     .scaledToFit()
                     .frame(width: 26, height: 26)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                Text("微影 · 相册")
-                    .font(.headline.weight(.bold))
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                Text("微影")
+                    .font(.title3.weight(.bold))
                     .foregroundStyle(VeyoTheme.textPrimary)
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
             Button {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -513,7 +540,7 @@ struct ProjectsHomeView: View {
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "video.badge.waveform")
-                        .font(.caption.weight(.semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(VeyoTheme.accent)
                     Text("监看")
                         .font(.caption.weight(.semibold))
@@ -523,7 +550,7 @@ struct ProjectsHomeView: View {
                 .padding(.vertical, 7)
                 .background(VeyoTheme.surface, in: Capsule())
                 .overlay(
-                    Capsule().stroke(VeyoTheme.accent.opacity(0.35), lineWidth: 0.8)
+                    Capsule().stroke(VeyoTheme.border, lineWidth: 1)
                 )
             }
             .buttonStyle(.plain)
@@ -532,42 +559,22 @@ struct ProjectsHomeView: View {
                 isShowingLANSyncSheet = true
             } label: {
                 let onlineCount = lanSync.discoveredPeers.count
-                let hasMacOnline = lanSync.discoveredPeers.contains { $0.platform == .macOS }
-                let hasWinOnline = lanSync.discoveredPeers.contains { $0.platform == .windows }
                 HStack(spacing: 4) {
-                    if onlineCount == 0 {
-                        Image(systemName: "wifi")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(VeyoTheme.textPrimary)
-                        Text("同步")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(VeyoTheme.textPrimary)
-                    } else {
-                        if hasMacOnline {
-                            Image(systemName: LANSyncPlatform.macOS.systemImage)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.green)
-                        }
-                        if hasWinOnline {
-                            Image(systemName: LANSyncPlatform.windows.systemImage)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.green)
-                        }
-                        if !hasMacOnline && !hasWinOnline {
-                            Image(systemName: "wifi")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.green)
-                        }
-                        Text("同步 · \(onlineCount) 台在线")
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(VeyoTheme.textPrimary)
-                    }
+                    Circle()
+                        .fill(onlineCount == 0 ? VeyoTheme.textMuted : Color.green)
+                        .frame(width: 6, height: 6)
+                    Text(onlineCount == 0 ? "同步" : "同步 \(onlineCount)")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(VeyoTheme.textPrimary)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
                 .background(
-                    onlineCount == 0 ? VeyoTheme.surface : Color.green.opacity(0.18),
+                    onlineCount == 0 ? VeyoTheme.surface : Color.green.opacity(0.16),
                     in: Capsule()
+                )
+                .overlay(
+                    Capsule().stroke(onlineCount == 0 ? VeyoTheme.border : Color.green.opacity(0.35), lineWidth: 1)
                 )
             }
             .buttonStyle(.plain)
@@ -575,12 +582,16 @@ struct ProjectsHomeView: View {
             Button {
                 isShowingCreateSheet = true
             } label: {
-                Label("新建相册", systemImage: "plus")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(VeyoTheme.onAccent)
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 7)
-                    .background(VeyoTheme.accent, in: Capsule())
+                HStack(spacing: 4) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12, weight: .bold))
+                    Text("新建")
+                        .font(.caption.weight(.bold))
+                }
+                .foregroundStyle(VeyoTheme.onAccent)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(VeyoTheme.accent, in: Capsule())
             }
             .buttonStyle(.plain)
         }

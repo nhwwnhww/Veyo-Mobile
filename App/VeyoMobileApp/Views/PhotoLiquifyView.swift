@@ -1172,8 +1172,13 @@ struct PhotoLiquifyView: View {
 
         Task.detached(priority: .userInitiated) {
             let faces = PhotoLiquifyFaceAnchorDetector().detectFaces(in: box.image, existingAdjustments: existingFaces)
-            let bodies = PhotoLiquifyBodyAnchorDetector().detectBodies(in: box.image, existingAdjustments: existingBodies)
             let personMask = PhotoLiquifyPersonMaskGenerator().generateMask(from: box.image, gridSize: maskGrid)
+            let bodies = PhotoLiquifyBodyAnchorDetector().detectBodies(
+                in: box.image,
+                personMask: personMask,
+                maskGridSize: maskGrid,
+                existingAdjustments: existingBodies
+            )
 
             await MainActor.run {
                 isDetectingAI = false

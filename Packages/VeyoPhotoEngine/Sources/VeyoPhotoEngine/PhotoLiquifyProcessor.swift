@@ -1115,8 +1115,15 @@ public struct PhotoLiquifyDetectedBody: Identifiable, Sendable {
 public struct PhotoLiquifyBodyAnchorDetector: Sendable {
     public init() {}
 
+    /// 3-Signal Fusion Body Detector:
+    /// 1. `VNDetectHumanRectanglesRequest` (`upperBodyOnly = false`) for clean, tight full-body boxes.
+    /// 2. `VNDetectHumanBodyPoseRequest` (confidence >= 0.35 + anatomical sanity validation) for exact joints.
+    /// 3. `personMask` silhouette edge scanning + human anthropometry to accurately locate waist & legs even when
+    ///    knees/ankles are occluded by skirts, dark pants, or pose dropouts.
     public func detectBodies(
         in cgImage: CGImage,
+        personMask: [Float]? = nil,
+        maskGridSize: Int = 224,
         existingAdjustments: [PhotoLiquifyBodyAdjustment] = []
     ) -> [PhotoLiquifyDetectedBody] {
         autoreleasepool {
@@ -1129,28 +1136,81 @@ public struct PhotoLiquifyBodyAnchorDetector: Sendable {
             let scaleY = height / minSide
 
             let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
-            let req = VNDetectHumanBodyPoseRequest()
+            let humanReq = VNDetectHumanRectanglesRequest()
+            humanReq.upperBodyOnly = false
+            let poseReq = VNDetectHumanBodyPoseRequest()
+
             do {
-                try handler.perform([req])
+                try handler.perform([humanReq, poseReq])
             } catch {
-                return []
+                // Fall back to pose-only if full-body human rect fails on older models
+                _ = try? handler.perform([poseReq])
             }
 
-            let observations = (req.results ?? []).prefix(16)
-            var rawItems: [(area: Double, adj: PhotoLiquifyBodyAdjustment, cropRectNorm: CGRect)] = []
-            var usedExistingIDs: Set<UUID> = []
+            // Convert full-body human rectangles from Vision bottom-left to top-left normalized CGRect
+            let rawHumanRects: [CGRect] = (humanReq.results ?? [])
+                .filter { $0.confidence >= 0.45 && $0.boundingBox.width > 0.03 && $0.boundingBox.height > 0.08 }
+                .map { obs in
+                    let b = obs.boundingBox
+                    return CGRect(
+                        x: Double(b.minX),
+                        y: Double(1.0 - b.maxY),
+                        width: Double(b.width),
+                        height: Double(b.height)
+                    )
+                }
+                .sorted { ($0.width * $0.height) > ($1.width * $1.height) }
 
-            for obs in observations {
+            // Non-maximum suppression (IoU > 0.55) to avoid duplicate boxes on the same person
+            var humanRects: [CGRect] = []
+            for r in rawHumanRects {
+                let isDup = humanRects.contains { existing in
+                    let inter = existing.intersection(r)
+                    guard !inter.isNull, inter.width > 0, inter.height > 0 else { return false }
+                    let interArea = inter.width * inter.height
+                    let unionArea = existing.width * existing.height + r.width * r.height - interArea
+                    return unionArea > 0 && (interArea / unionArea) > 0.55
+                }
+                if !isDup {
+                    humanRects.append(r)
+                }
+                if humanRects.count >= 16 { break }
+            }
+
+            // Extract sanitized high-confidence pose skeletons
+            struct CleanPose {
+                var head: PhotoLiquifyPoint?
+                var neck: PhotoLiquifyPoint?
+                var lShoulder: PhotoLiquifyPoint?
+                var rShoulder: PhotoLiquifyPoint?
+                var lHip: PhotoLiquifyPoint?
+                var rHip: PhotoLiquifyPoint?
+                var root: PhotoLiquifyPoint?
+                var lKnee: PhotoLiquifyPoint?
+                var rKnee: PhotoLiquifyPoint?
+                var lAnkle: PhotoLiquifyPoint?
+                var rAnkle: PhotoLiquifyPoint?
+                var coreCenter: PhotoLiquifyPoint
+            }
+
+            var poses: [CleanPose] = []
+            for obs in (poseReq.results ?? []).prefix(20) {
                 guard let joints = try? obs.recognizedPoints(.all) else { continue }
 
-                func pt(_ name: VNHumanBodyPoseObservation.JointName, minConf: Float = 0.20) -> PhotoLiquifyPoint? {
+                func pt(_ name: VNHumanBodyPoseObservation.JointName, minConf: Float = 0.35) -> PhotoLiquifyPoint? {
                     guard let j = joints[name], j.confidence >= minConf else { return nil }
-                    // Vision normalized coords are bottom-left -> convert to top-left display space
-                    return PhotoLiquifyPoint(x: Double(j.location.x), y: Double(1.0 - j.location.y))
+                    let x = Double(j.location.x)
+                    let y = Double(1.0 - j.location.y)
+                    guard x >= 0.0, x <= 1.0, y >= 0.0, y <= 1.0 else { return nil }
+                    return PhotoLiquifyPoint(x: x, y: y)
                 }
 
+                let headPts = [pt(.nose), pt(.leftEye), pt(.rightEye), pt(.leftEar), pt(.rightEar)].compactMap { $0 }
+                let head: PhotoLiquifyPoint? = headPts.isEmpty ? nil : PhotoLiquifyPoint(
+                    x: headPts.map(\.x).reduce(0, +) / Double(headPts.count),
+                    y: headPts.map(\.y).reduce(0, +) / Double(headPts.count)
+                )
                 let neck = pt(.neck)
-                let nose = pt(.nose)
                 let lShoulder = pt(.leftShoulder)
                 let rShoulder = pt(.rightShoulder)
                 let lHip = pt(.leftHip)
@@ -1161,88 +1221,280 @@ public struct PhotoLiquifyBodyAnchorDetector: Sendable {
                 let lAnkle = pt(.leftAnkle)
                 let rAnkle = pt(.rightAnkle)
 
-                // Need at least shoulders or torso cues to anchor body liquify reliably
-                guard (lShoulder != nil && rShoulder != nil) || (lHip != nil && rHip != nil) || (neck != nil && root != nil) else {
+                let upperPts = [head, neck, lShoulder, rShoulder, lHip, rHip, root].compactMap { $0 }
+                guard upperPts.count >= 2 else { continue }
+                let cx = upperPts.map(\.x).reduce(0, +) / Double(upperPts.count)
+                let cy = upperPts.map(\.y).reduce(0, +) / Double(upperPts.count)
+
+                poses.append(CleanPose(
+                    head: head,
+                    neck: neck,
+                    lShoulder: lShoulder,
+                    rShoulder: rShoulder,
+                    lHip: lHip,
+                    rHip: rHip,
+                    root: root,
+                    lKnee: lKnee,
+                    rKnee: rKnee,
+                    lAnkle: lAnkle,
+                    rAnkle: rAnkle,
+                    coreCenter: PhotoLiquifyPoint(x: cx, y: cy)
+                ))
+            }
+
+            // Silhouette scanning helper using the precomputed person segmentation mask
+            let hasValidMask = (personMask != nil && personMask!.count == maskGridSize * maskGridSize && maskGridSize >= 32)
+            func scanSilhouetteSpan(atY normY: Double, minX: Double, maxX: Double) -> (left: Double, right: Double)? {
+                guard hasValidMask, let mask = personMask else { return nil }
+                let g = maskGridSize
+                let row = max(0, min(g - 1, Int(normY * Double(g))))
+                let xStart = max(0, min(g - 1, Int(minX * Double(g))))
+                let xEnd = max(xStart, min(g - 1, Int(maxX * Double(g))))
+                let rowBase = row * g
+                var foundL: Int?
+                var foundR: Int?
+                for x in xStart...xEnd {
+                    if mask[rowBase + x] >= 0.42 {
+                        if foundL == nil { foundL = x }
+                        foundR = x
+                    }
+                }
+                guard let l = foundL, let r = foundR, (r - l) >= 2 else { return nil }
+                return ((Double(l) + 0.5) / Double(g), (Double(r) + 0.5) / Double(g))
+            }
+
+            // Pair each full-body human rectangle with its best matching pose (and keep unmatched poses as fallback)
+            var usedPoseIndices: Set<Int> = []
+            var candidates: [(rect: CGRect?, pose: CleanPose?)] = []
+
+            for rect in humanRects {
+                var bestIdx: Int?
+                var bestDist = Double.greatestFiniteMagnitude
+                for (i, p) in poses.enumerated() where !usedPoseIndices.contains(i) {
+                    let ptCG = CGPoint(x: p.coreCenter.x, y: p.coreCenter.y)
+                    let expanded = rect.insetBy(dx: -rect.width * 0.12, dy: -rect.height * 0.08)
+                    guard expanded.contains(ptCG) else { continue }
+                    let dist = hypot(p.coreCenter.x - Double(rect.midX), p.coreCenter.y - Double(rect.minY + rect.height * 0.35))
+                    if dist < bestDist {
+                        bestDist = dist
+                        bestIdx = i
+                    }
+                }
+                if let idx = bestIdx {
+                    usedPoseIndices.insert(idx)
+                    candidates.append((rect: rect, pose: poses[idx]))
+                } else {
+                    // Full-body box without high-confidence pose -> still fully usable via anthropometry + silhouette!
+                    candidates.append((rect: rect, pose: nil))
+                }
+            }
+
+            // Add remaining unmatched high-confidence poses (e.g. tight half-body crops where full-body rect missed)
+            for (i, p) in poses.enumerated() where !usedPoseIndices.contains(i) {
+                guard (p.lShoulder != nil && p.rShoulder != nil) || (p.lHip != nil && p.rHip != nil) else { continue }
+                candidates.append((rect: nil, pose: p))
+            }
+
+            var rawItems: [(area: Double, adj: PhotoLiquifyBodyAdjustment, cropRectNorm: CGRect)] = []
+            var usedExistingIDs: Set<UUID> = []
+
+            for cand in candidates.prefix(16) {
+                let rect = cand.rect
+                let pose = cand.pose
+
+                // 1. Derive clean bounding box & anatomical reference frame
+                let boxX: Double
+                let boxY: Double
+                let boxW: Double
+                let boxH: Double
+
+                if let r = rect {
+                    boxX = max(0.0, Double(r.minX))
+                    boxY = max(0.0, Double(r.minY))
+                    boxW = min(1.0 - boxX, max(0.04, Double(r.width)))
+                    boxH = min(1.0 - boxY, max(0.08, Double(r.height)))
+                } else if let p = pose {
+                    // Build clean anatomically padded box from core joints (never stretched by noisy limbs)
+                    let refPts = [p.head, p.neck, p.lShoulder, p.rShoulder, p.lHip, p.rHip, p.root, p.lKnee, p.rKnee, p.lAnkle, p.rAnkle].compactMap { $0 }
+                    let sSpan = (p.lShoulder != nil && p.rShoulder != nil)
+                        ? abs(p.lShoulder!.x - p.rShoulder!.x)
+                        : max(0.08, (refPts.map(\.x).max() ?? 0.6) - (refPts.map(\.x).min() ?? 0.4))
+                    let cx = p.coreCenter.x
+                    let padX = max(0.04, sSpan * 0.85)
+                    let topY = (p.head?.y ?? p.neck?.y ?? (refPts.map(\.y).min() ?? 0.15)) - sSpan * 0.65
+                    let botY = (refPts.map(\.y).max() ?? 0.85) + sSpan * 0.35
+                    boxX = max(0.0, cx - padX)
+                    boxY = max(0.0, topY)
+                    boxW = min(1.0 - boxX, max(0.06, padX * 2.0))
+                    boxH = min(1.0 - boxY, max(0.12, botY - boxY))
+                } else {
                     continue
                 }
 
-                let validPts = [neck, nose, lShoulder, rShoulder, lHip, rHip, root, lKnee, rKnee, lAnkle, rAnkle].compactMap { $0 }
-                guard validPts.count >= 3 else { continue }
+                // Helper: keep pose joint only if it falls inside a sane margin of the person's box
+                func sane(_ pt: PhotoLiquifyPoint?) -> PhotoLiquifyPoint? {
+                    guard let pt else { return nil }
+                    guard pt.x >= boxX - boxW * 0.15 && pt.x <= boxX + boxW * 1.15 &&
+                          pt.y >= boxY - boxH * 0.08 && pt.y <= boxY + boxH * 1.08 else {
+                        return nil
+                    }
+                    return pt
+                }
 
-                let xs = validPts.map(\.x)
-                let ys = validPts.map(\.y)
-                let minX = max(0.0, (xs.min() ?? 0.3) - 0.04)
-                let maxX = min(1.0, (xs.max() ?? 0.7) + 0.04)
-                let minY = max(0.0, (ys.min() ?? 0.1) - 0.05)
-                let maxY = min(1.0, (ys.max() ?? 0.9) + 0.04)
-                let boxW = max(0.04, maxX - minX)
-                let boxH = max(0.08, maxY - minY)
+                let headPt = sane(pose?.head)
+                let neckPt = sane(pose?.neck)
+                let lShoulder = sane(pose?.lShoulder)
+                let rShoulder = sane(pose?.rShoulder)
+                let lHip = sane(pose?.lHip)
+                let rHip = sane(pose?.rHip)
+                let rootPt = sane(pose?.root)
+                let lKnee = sane(pose?.lKnee)
+                let rKnee = sane(pose?.rKnee)
+                let lAnkle = sane(pose?.lAnkle)
+                let rAnkle = sane(pose?.rAnkle)
 
-                let shoulderMid = PhotoLiquifyPoint(
-                    x: ((lShoulder?.x ?? neck?.x ?? (minX + boxW * 0.5)) + (rShoulder?.x ?? neck?.x ?? (minX + boxW * 0.5))) * 0.5,
-                    y: ((lShoulder?.y ?? neck?.y ?? (minY + boxH * 0.22)) + (rShoulder?.y ?? neck?.y ?? (minY + boxH * 0.22))) * 0.5
-                )
-                let hipMid = PhotoLiquifyPoint(
-                    x: root?.x ?? (((lHip?.x ?? shoulderMid.x) + (rHip?.x ?? shoulderMid.x)) * 0.5),
-                    y: root?.y ?? (((lHip?.y ?? (shoulderMid.y + boxH * 0.35)) + (rHip?.y ?? (shoulderMid.y + boxH * 0.35))) * 0.5)
-                )
+                // 2. Head & Shoulder anchors (anatomical fallback if pose joints absent)
+                let boxAspect = (boxH * scaleY) / max(0.01, boxW * scaleX)
+                let isLikelyFullBody = boxAspect >= 1.85 || lAnkle != nil || rAnkle != nil || lKnee != nil || rKnee != nil
+
+                let defaultShoulderY = boxY + boxH * (isLikelyFullBody ? 0.21 : 0.30)
+                let shoulderMidX: Double
+                let shoulderMidY: Double
+                if let ls = lShoulder, let rs = rShoulder {
+                    shoulderMidX = (ls.x + rs.x) * 0.5
+                    shoulderMidY = (ls.y + rs.y) * 0.5
+                } else if let n = neckPt {
+                    shoulderMidX = n.x
+                    shoulderMidY = n.y + boxH * 0.03
+                } else {
+                    shoulderMidX = boxX + boxW * 0.5
+                    shoulderMidY = defaultShoulderY
+                }
 
                 let shoulderSpanX: Double
                 if let ls = lShoulder, let rs = rShoulder {
-                    shoulderSpanX = abs(ls.x - rs.x)
-                } else if let lh = lHip, let rh = rHip {
-                    shoulderSpanX = abs(lh.x - rh.x) * 1.15
+                    // Guard against extreme side-profile collapse
+                    shoulderSpanX = max(boxW * 0.32, min(boxW * 0.85, abs(ls.x - rs.x)))
                 } else {
-                    shoulderSpanX = boxW * 0.55
+                    shoulderSpanX = boxW * 0.52
                 }
                 let torsoWidth = max(0.025, shoulderSpanX * scaleX)
-                let torsoH = max(0.04, abs(hipMid.y - shoulderMid.y))
 
-                // Head anchor above neck
-                let headCenter: PhotoLiquifyPoint
-                if let nose {
-                    headCenter = nose
-                } else if let neck {
-                    headCenter = PhotoLiquifyPoint(x: neck.x, y: max(0.03, neck.y - torsoH * 0.28))
+                // 3. Hip & Torso Height (strictly below shoulders!)
+                let estimatedTorsoH = isLikelyFullBody
+                    ? max(boxH * 0.24, min(boxH * 0.34, shoulderSpanX * (scaleX / scaleY) * 1.28))
+                    : max(boxH * 0.34, min(boxH * 0.52, shoulderSpanX * (scaleX / scaleY) * 1.25))
+
+                let hipMidX: Double
+                let hipMidY: Double
+                if let lh = lHip, let rh = rHip, ((lh.y + rh.y) * 0.5) > shoulderMidY + 0.04 {
+                    hipMidX = (lh.x + rh.x) * 0.5
+                    hipMidY = (lh.y + rh.y) * 0.5
+                } else if let rt = rootPt, rt.y > shoulderMidY + 0.04 {
+                    hipMidX = rt.x
+                    hipMidY = rt.y
                 } else {
-                    headCenter = PhotoLiquifyPoint(x: shoulderMid.x, y: max(0.03, shoulderMid.y - torsoH * 0.34))
+                    hipMidX = shoulderMidX
+                    hipMidY = min(boxY + boxH * 0.88, shoulderMidY + estimatedTorsoH)
                 }
-                let headRadius = max(0.02, min(torsoWidth * 0.52, torsoH * scaleY * 0.34))
+                let torsoH = max(0.04, hipMidY - shoulderMidY)
 
-                // Waist sits ~56% down from shoulders to hips
-                let waistY = shoulderMid.y + (hipMid.y - shoulderMid.y) * 0.56
-                let waistHalfX = max(0.016, shoulderSpanX * 0.44)
-                let torsoCenter = PhotoLiquifyPoint(x: (shoulderMid.x + hipMid.x) * 0.5, y: waistY)
-                let leftWaist = PhotoLiquifyPoint(x: torsoCenter.x - waistHalfX, y: waistY)
-                let rightWaist = PhotoLiquifyPoint(x: torsoCenter.x + waistHalfX, y: waistY)
+                // 4. Head center (always strictly above shoulders)
+                let headCenter: PhotoLiquifyPoint
+                if let hp = headPt, hp.y < shoulderMidY {
+                    headCenter = hp
+                } else if let np = neckPt {
+                    headCenter = PhotoLiquifyPoint(x: np.x, y: max(boxY + 0.02, np.y - torsoH * 0.28))
+                } else {
+                    headCenter = PhotoLiquifyPoint(x: shoulderMidX, y: boxY + boxH * (isLikelyFullBody ? 0.10 : 0.15))
+                }
+                let headRadius = max(0.02, min(torsoWidth * 0.48, torsoH * scaleY * 0.34))
 
-                // Legs (thighs & calves)
-                let hasLegs = (lKnee != nil || rKnee != nil) && (lHip != nil || rHip != nil || root != nil)
-                let hipY = hipMid.y
-                let kneeY = ((lKnee?.y ?? rKnee?.y) ?? min(0.95, hipY + torsoH * 0.72))
-                let ankleY = ((lAnkle?.y ?? rAnkle?.y) ?? min(0.97, kneeY + (kneeY - hipY) * 0.85))
+                // 5. Waist anchors (55% down from shoulders to hips, refined by person silhouette edge scan!)
+                let waistY = shoulderMidY + torsoH * 0.55
+                let waistCenterX = shoulderMidX * 0.45 + hipMidX * 0.55
+                let torsoCenter = PhotoLiquifyPoint(x: waistCenterX, y: waistY)
 
-                let leftHipX = min(lHip?.x ?? (hipMid.x - waistHalfX * 0.7), rHip?.x ?? (hipMid.x - waistHalfX * 0.7))
-                let rightHipX = max(lHip?.x ?? (hipMid.x + waistHalfX * 0.7), rHip?.x ?? (hipMid.x + waistHalfX * 0.7))
-                let leftKneeX = min(lKnee?.x ?? leftHipX, rKnee?.x ?? leftHipX)
-                let rightKneeX = max(lKnee?.x ?? rightHipX, rKnee?.x ?? rightHipX)
-                let leftAnkleX = min(lAnkle?.x ?? leftKneeX, rAnkle?.x ?? leftKneeX)
-                let rightAnkleX = max(lAnkle?.x ?? rightKneeX, rAnkle?.x ?? rightKneeX)
+                let minWaistHalf = shoulderSpanX * 0.28
+                let maxWaistHalf = shoulderSpanX * 0.52
+                var leftWaistX = waistCenterX - shoulderSpanX * 0.40
+                var rightWaistX = waistCenterX + shoulderSpanX * 0.40
 
-                let thighY = hipY + (kneeY - hipY) * 0.48
+                if let span = scanSilhouetteSpan(
+                    atY: waistY,
+                    minX: max(boxX, waistCenterX - shoulderSpanX * 0.60),
+                    maxX: min(boxX + boxW, waistCenterX + shoulderSpanX * 0.60)
+                ) {
+                    let lHalf = min(max(waistCenterX - span.left, minWaistHalf), maxWaistHalf)
+                    let rHalf = min(max(span.right - waistCenterX, minWaistHalf), maxWaistHalf)
+                    leftWaistX = waistCenterX - lHalf
+                    rightWaistX = waistCenterX + rHalf
+                }
+                let leftWaist = PhotoLiquifyPoint(x: leftWaistX, y: waistY)
+                let rightWaist = PhotoLiquifyPoint(x: rightWaistX, y: waistY)
+
+                // 6. Legs detection (Pose + Full-Body Box + Silhouette Bottom!)
+                let boxBottom = boxY + boxH
+                let lowerSpan = boxBottom - hipMidY
+                let poseHasLegs = (lKnee != nil && lKnee!.y > hipMidY + 0.03)
+                    || (rKnee != nil && rKnee!.y > hipMidY + 0.03)
+                    || (lAnkle != nil && lAnkle!.y > hipMidY + 0.06)
+                    || (rAnkle != nil && rAnkle!.y > hipMidY + 0.06)
+                let boxHasLegs = lowerSpan >= max(0.09, torsoH * 0.55)
+                let hasLegs = poseHasLegs || boxHasLegs
+
+                // Anatomically validated kneeY & ankleY
+                let validKneeYs = [lKnee?.y, rKnee?.y].compactMap { $0 }.filter { $0 > hipMidY + 0.03 && $0 < boxBottom + 0.02 }
+                let kneeY = validKneeYs.isEmpty
+                    ? min(boxBottom - 0.02, hipMidY + min(lowerSpan * 0.52, torsoH * 0.85))
+                    : (validKneeYs.reduce(0, +) / Double(validKneeYs.count))
+
+                let validAnkleYs = [lAnkle?.y, rAnkle?.y].compactMap { $0 }.filter { $0 > kneeY + 0.03 && $0 <= min(1.0, boxBottom + 0.03) }
+                let ankleY = validAnkleYs.isEmpty
+                    ? min(0.98, max(kneeY + 0.04, boxBottom - 0.02))
+                    : (validAnkleYs.reduce(0, +) / Double(validAnkleYs.count))
+
+                let thighY = hipMidY + (kneeY - hipMidY) * 0.48
                 let calfY = kneeY + (ankleY - kneeY) * 0.44
-                let legHalfW = max(0.012, shoulderSpanX * 0.24)
+
+                let defaultHipHalf = shoulderSpanX * 0.30
+                let leftHipX = (lHip != nil && rHip != nil) ? min(lHip!.x, rHip!.x) : (hipMidX - defaultHipHalf)
+                let rightHipX = (lHip != nil && rHip != nil) ? max(lHip!.x, rHip!.x) : (hipMidX + defaultHipHalf)
+                let leftKneeX = (lKnee != nil && rKnee != nil) ? min(lKnee!.x, rKnee!.x) : (hipMidX - defaultHipHalf * 0.85)
+                let rightKneeX = (lKnee != nil && rKnee != nil) ? max(lKnee!.x, rKnee!.x) : (hipMidX + defaultHipHalf * 0.85)
+                let leftAnkleX = (lAnkle != nil && rAnkle != nil) ? min(lAnkle!.x, rAnkle!.x) : (hipMidX - defaultHipHalf * 0.75)
+                let rightAnkleX = (lAnkle != nil && rAnkle != nil) ? max(lAnkle!.x, rAnkle!.x) : (hipMidX + defaultHipHalf * 0.75)
+
+                let legHalfW = max(0.012, shoulderSpanX * 0.22)
                 let legRadius = max(0.015, legHalfW * scaleX * 1.45)
 
                 let lThighCenter = PhotoLiquifyPoint(x: (leftHipX + leftKneeX) * 0.5, y: thighY)
                 let rThighCenter = PhotoLiquifyPoint(x: (rightHipX + rightKneeX) * 0.5, y: thighY)
-                let lThighOuter = PhotoLiquifyPoint(x: lThighCenter.x - legHalfW, y: thighY)
-                let rThighOuter = PhotoLiquifyPoint(x: rThighCenter.x + legHalfW, y: thighY)
+                var lThighOuterX = lThighCenter.x - legHalfW
+                var rThighOuterX = rThighCenter.x + legHalfW
+
+                if hasLegs, let tSpan = scanSilhouetteSpan(
+                    atY: thighY,
+                    minX: max(boxX, hipMidX - shoulderSpanX * 0.65),
+                    maxX: min(boxX + boxW, hipMidX + shoulderSpanX * 0.65)
+                ) {
+                    lThighOuterX = min(lThighCenter.x - legHalfW * 0.45, max(hipMidX - shoulderSpanX * 0.58, tSpan.left))
+                    rThighOuterX = max(rThighCenter.x + legHalfW * 0.45, min(hipMidX + shoulderSpanX * 0.58, tSpan.right))
+                }
 
                 let lCalfCenter = PhotoLiquifyPoint(x: (leftKneeX + leftAnkleX) * 0.5, y: calfY)
                 let rCalfCenter = PhotoLiquifyPoint(x: (rightKneeX + rightAnkleX) * 0.5, y: calfY)
-                let lCalfOuter = PhotoLiquifyPoint(x: lCalfCenter.x - legHalfW * 0.82, y: calfY)
-                let rCalfOuter = PhotoLiquifyPoint(x: rCalfCenter.x + legHalfW * 0.82, y: calfY)
+                var lCalfOuterX = lCalfCenter.x - legHalfW * 0.80
+                var rCalfOuterX = rCalfCenter.x + legHalfW * 0.80
+
+                if hasLegs, let cSpan = scanSilhouetteSpan(
+                    atY: calfY,
+                    minX: max(boxX, hipMidX - shoulderSpanX * 0.60),
+                    maxX: min(boxX + boxW, hipMidX + shoulderSpanX * 0.60)
+                ) {
+                    lCalfOuterX = min(lCalfCenter.x - legHalfW * 0.35, max(hipMidX - shoulderSpanX * 0.52, cSpan.left))
+                    rCalfOuterX = max(rCalfCenter.x + legHalfW * 0.35, min(hipMidX + shoulderSpanX * 0.52, cSpan.right))
+                }
 
                 let matchedExisting = existingAdjustments.first { existing in
                     guard !usedExistingIDs.contains(existing.id) else { return false }
@@ -1255,8 +1507,8 @@ public struct PhotoLiquifyBodyAnchorDetector: Sendable {
 
                 let adj = PhotoLiquifyBodyAdjustment(
                     id: matchedExisting?.id ?? UUID(),
-                    boxX: minX,
-                    boxY: minY,
+                    boxX: boxX,
+                    boxY: boxY,
                     boxWidth: boxW,
                     boxHeight: boxH,
                     headCenter: headCenter,
@@ -1266,14 +1518,14 @@ public struct PhotoLiquifyBodyAnchorDetector: Sendable {
                     leftWaist: leftWaist,
                     rightWaist: rightWaist,
                     hasLegs: hasLegs,
-                    hipY: hipY,
+                    hipY: hipMidY,
                     ankleY: ankleY,
-                    leftThighOuter: lThighOuter,
-                    rightThighOuter: rThighOuter,
+                    leftThighOuter: PhotoLiquifyPoint(x: lThighOuterX, y: thighY),
+                    rightThighOuter: PhotoLiquifyPoint(x: rThighOuterX, y: thighY),
                     leftThighCenter: lThighCenter,
                     rightThighCenter: rThighCenter,
-                    leftCalfOuter: lCalfOuter,
-                    rightCalfOuter: rCalfOuter,
+                    leftCalfOuter: PhotoLiquifyPoint(x: lCalfOuterX, y: calfY),
+                    rightCalfOuter: PhotoLiquifyPoint(x: rCalfOuterX, y: calfY),
                     leftCalfCenter: lCalfCenter,
                     rightCalfCenter: rCalfCenter,
                     legRadius: legRadius,
@@ -1285,9 +1537,9 @@ public struct PhotoLiquifyBodyAnchorDetector: Sendable {
 
                 let upperCrop = CGRect(
                     x: max(0, headCenter.x - boxW * 0.35),
-                    y: max(0, minY),
+                    y: max(0, boxY),
                     width: min(1.0, boxW * 0.70),
-                    height: min(1.0, max(boxW * 0.70, torsoH * 1.1))
+                    height: min(1.0, max(boxW * 0.70, torsoH * 1.15))
                 )
                 rawItems.append((area: boxW * boxH, adj: adj, cropRectNorm: upperCrop))
             }

@@ -136,6 +136,24 @@ public struct PhotoFilterDecision: Equatable, Sendable {
     public let sharpFaceCount: Int
     public let closedEyeCount: Int
     public let ignoredBackgroundCount: Int
+
+    public init(
+        passed: Bool,
+        reason: String,
+        headlineScore: Double,
+        evaluatedFaceCount: Int,
+        sharpFaceCount: Int,
+        closedEyeCount: Int,
+        ignoredBackgroundCount: Int
+    ) {
+        self.passed = passed
+        self.reason = reason
+        self.headlineScore = headlineScore
+        self.evaluatedFaceCount = evaluatedFaceCount
+        self.sharpFaceCount = sharpFaceCount
+        self.closedEyeCount = closedEyeCount
+        self.ignoredBackgroundCount = ignoredBackgroundCount
+    }
 }
 
 public struct PhotoFocusAnalysisResult: Equatable, Sendable {

@@ -120,12 +120,17 @@ public final class CanonBluetoothRemoteClient: NSObject {
     // Camera Connect Wi-Fi AP handover state
     public var wifiSSID: String = ""
     public var wifiPassword: String = ""
+    public var discoveredCameraIP: String = "192.168.1.2"
     public var wifiAPStarted: Bool = false
     public var isStartingWiFiAP: Bool = false
     public var hasPasswordCopied: Bool = false
 
     public var hasWiFiCredentials: Bool {
         !wifiSSID.isEmpty
+    }
+
+    public var hasSavedDevice: Bool {
+        UserDefaults.standard.string(forKey: Self.lastPairedUUIDKey) != nil
     }
 
     public var onConnectionStateChange: ((CameraConnectionState) -> Void)?
@@ -156,14 +161,30 @@ public final class CanonBluetoothRemoteClient: NSObject {
     @ObservationIgnored private var writeQueue: [QueuedWrite] = []
     @ObservationIgnored private var isWritingQueuedItem: Bool = false
     @ObservationIgnored private var pendingScanAfterPowerOn: Bool = false
+    @ObservationIgnored private var pendingAutoReconnectAfterPowerOn: Bool = false
+    @ObservationIgnored private var fastReconnectFallbackTask: Task<Void, Never>?
     @ObservationIgnored private var movieRecordingFlag: Bool = false
 
     private static let lastPairedUUIDKey = "veyo.canonBLE.lastDeviceUUID"
+    private static let pairedCameraConnectUUIDsKey = "veyo.canonBLE.pairedCameraConnectUUIDs"
     private static let persistentDeviceIDKey = "veyo.canonBLE.persistentDeviceID16"
     private static let deviceNameForCamera = "VeyoMobile"
 
     public override init() {
         super.init()
+    }
+
+    private func isPairedCameraConnect(_ id: UUID) -> Bool {
+        let saved = UserDefaults.standard.stringArray(forKey: Self.pairedCameraConnectUUIDsKey) ?? []
+        return saved.contains(id.uuidString)
+    }
+
+    private func markPairedCameraConnect(_ id: UUID) {
+        var saved = UserDefaults.standard.stringArray(forKey: Self.pairedCameraConnectUUIDsKey) ?? []
+        if !saved.contains(id.uuidString) {
+            saved.append(id.uuidString)
+            UserDefaults.standard.set(saved, forKey: Self.pairedCameraConnectUUIDsKey)
+        }
     }
 
     private func appendLog(_ message: String) {
@@ -179,6 +200,28 @@ public final class CanonBluetoothRemoteClient: NSObject {
     public func ensureInitialized() {
         if centralManager == nil {
             centralManager = CBCentralManager(delegate: self, queue: .main)
+        }
+    }
+
+    /// Triggered when opening the Monitor screen: initializes CoreBluetooth (prompting permission if needed)
+    /// and automatically reconnects to the last paired camera, or starts scanning if none is saved yet.
+    public func autoReconnectOnAppear() {
+        if connectedDeviceID != nil || activePeripheral?.state == .connecting {
+            return
+        }
+        ensureInitialized()
+        guard let central = centralManager else { return }
+
+        if central.state == .poweredOn {
+            if !reconnectLastDeviceIfPossible() {
+                startScanning()
+            }
+        } else {
+            pendingAutoReconnectAfterPowerOn = true
+            lastStatusMessage = stateDescription(for: central.state)
+            if central.state == .unknown || central.state == .resetting {
+                onConnectionStateChange?(.connecting("正在初始化蓝牙并准备自动连接…"))
+            }
         }
     }
 
@@ -265,6 +308,8 @@ public final class CanonBluetoothRemoteClient: NSObject {
 
     public func disconnect() {
         stopScanning()
+        pendingAutoReconnectAfterPowerOn = false
+        pendingScanAfterPowerOn = false
         if let peripheral = activePeripheral {
             centralManager?.cancelPeripheralConnection(peripheral)
         }
@@ -278,6 +323,8 @@ public final class CanonBluetoothRemoteClient: NSObject {
     }
 
     private func resetCharacteristics() {
+        fastReconnectFallbackTask?.cancel()
+        fastReconnectFallbackTask = nil
         pairingCharacteristic = nil
         commandCharacteristic = nil
         handshakeStartChar = nil
@@ -434,7 +481,7 @@ public final class CanonBluetoothRemoteClient: NSObject {
 
         if notifyTargets.isEmpty {
             appendLog("无可订阅特征，直接开始握手")
-            sendHandshakeStartPacket()
+            beginCameraConnectHandshakeOrFastReconnect()
             return
         }
 
@@ -446,9 +493,29 @@ public final class CanonBluetoothRemoteClient: NSObject {
         }
     }
 
+    /// Already-paired cameras can skip the 0x01 OK prompt and jump straight to 0x0A Wi-Fi info (~1s silent reconnect).
+    /// If the camera was reset or doesn't respond within 2.5s, fall back to full initial handshake.
+    private func beginCameraConnectHandshakeOrFastReconnect() {
+        guard let peripheral = activePeripheral else { return }
+        if isPairedCameraConnect(peripheral.identifier), wifiControlChar != nil {
+            appendLog("已配对机身，执行静默快速重连 (0x0A)")
+            requestWiFiCredentialsRefresh()
+            fastReconnectFallbackTask?.cancel()
+            fastReconnectFallbackTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(2.5))
+                guard let self, !Task.isCancelled else { return }
+                if self.handshakePhase == .waitingForWiFiInfo {
+                    self.appendLog("静默重连超时，回退完整配对握手")
+                    self.sendHandshakeStartPacket()
+                }
+            }
+        } else {
+            sendHandshakeStartPacket()
+        }
+    }
+
     private func sendHandshakeStartPacket() {
         guard let peripheral = activePeripheral else { return }
-        let name = peripheral.name ?? "Canon EOS"
         UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: Self.lastPairedUUIDKey)
 
         if let startChar = handshakeStartChar {
@@ -490,10 +557,13 @@ public final class CanonBluetoothRemoteClient: NSObject {
 
     private func markCameraConnectConnected() {
         guard let peripheral = activePeripheral else { return }
+        fastReconnectFallbackTask?.cancel()
+        fastReconnectFallbackTask = nil
         handshakePhase = .ready
         isReadyForCommands = (coreShootingChar != nil || commandCharacteristic != nil)
         let name = peripheral.name ?? "Canon EOS"
         UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: Self.lastPairedUUIDKey)
+        markPairedCameraConnect(peripheral.identifier)
         lastStatusMessage = hasWiFiCredentials
             ? "已读取相机 Wi-Fi 信息，可一键唤醒热点"
             : "已连接 Camera Connect 蓝牙"
@@ -599,9 +669,16 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
         MainActor.assumeIsolated {
             self.bluetoothState = state
             self.lastStatusMessage = self.stateDescription(for: state)
-            if state == .poweredOn && self.pendingScanAfterPowerOn {
-                self.pendingScanAfterPowerOn = false
-                self.startScanning()
+            if state == .poweredOn {
+                if self.pendingAutoReconnectAfterPowerOn {
+                    self.pendingAutoReconnectAfterPowerOn = false
+                    if !self.reconnectLastDeviceIfPossible() {
+                        self.startScanning()
+                    }
+                } else if self.pendingScanAfterPowerOn {
+                    self.pendingScanAfterPowerOn = false
+                    self.startScanning()
+                }
             } else if state == .poweredOff || state == .unauthorized {
                 self.isScanning = false
                 self.isReadyForCommands = false
@@ -839,7 +916,7 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
 
             self.pendingNotifyUUIDs.remove(targetChar.uuid.uuidString)
             if self.handshakePhase == .enablingNotifications && self.pendingNotifyUUIDs.isEmpty {
-                self.sendHandshakeStartPacket()
+                self.beginCameraConnectHandshakeOrFastReconnect()
             }
         }
     }
@@ -877,6 +954,17 @@ extension CanonBluetoothRemoteClient: CBCentralManagerDelegate, CBPeripheralDele
                 }
 
             case Self.wifiControlCharUUID:
+                self.fastReconnectFallbackTask?.cancel()
+                self.fastReconnectFallbackTask = nil
+                // Bytes [4..7] encode the camera AP IPv4 in little-endian (e.g. 02 01 a8 c0 -> 192.168.1.2)
+                if value.count >= 8 {
+                    let b0 = value[7], b1 = value[6], b2 = value[5], b3 = value[4]
+                    if b0 == 192 || b0 == 10 || b0 == 172 {
+                        let ip = "\(b0).\(b1).\(b2).\(b3)"
+                        self.discoveredCameraIP = ip
+                        self.appendLog("解析相机 IP: \(ip)")
+                    }
+                }
                 if let ssidChar = self.wifiSSIDChar { active.readValue(for: ssidChar) }
                 if let pwdChar = self.wifiPasswordChar { active.readValue(for: pwdChar) }
                 if let infoChar = self.handshakeInfoChar {

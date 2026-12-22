@@ -4,6 +4,7 @@ import VeyoMobileCore
 
 struct CanonMonitorView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @Bindable var viewModel: DarkroomViewModel
     @State private var controller = CanonMonitorController()
 
@@ -50,6 +51,12 @@ struct CanonMonitorView: View {
         .preferredColorScheme(.dark)
         .onAppear {
             OrientationManager.shared.setAllowLandscape(true)
+            controller.startAutoConnectIfPossible()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                controller.handleAppBecameActive()
+            }
         }
         .onDisappear {
             controller.disconnect()
@@ -481,6 +488,7 @@ struct CanonMonitorView: View {
 
                 if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
                     Button {
+                        controller.markOpeningWiFiSettings()
                         UIApplication.shared.open(settingsURL)
                     } label: {
                         Label("去连 Wi-Fi", systemImage: "gearshape.fill")
@@ -531,83 +539,91 @@ struct CanonMonitorView: View {
     }
 
     private var standbyNoSignalView: some View {
-        VStack(spacing: 16) {
-            ZStack {
-                Circle()
-                    .fill(VeyoTheme.accent.opacity(0.12))
-                    .frame(width: 68, height: 68)
-                Image(systemName: controller.connectionState.isConnecting ? "antenna.radiowaves.left.and.right" : "video.badge.waveform")
-                    .font(.system(size: 28, weight: .medium))
-                    .foregroundStyle(VeyoTheme.accent)
-            }
-
-            VStack(spacing: 6) {
-                Text(standbyHeadline)
-                    .font(.headline.weight(.bold))
-                    .foregroundStyle(.white)
-                Text(standbySubtitle)
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.68))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 28)
-            }
-
-            if controller.connectionState.isConnecting {
-                ProgressView()
-                    .tint(VeyoTheme.accent)
-            } else {
-                HStack(spacing: 10) {
-                    Button {
-                        isShowingConnectionSheet = true
-                    } label: {
-                        Label("蓝牙 / Wi-Fi 连接相机", systemImage: "dot.radiowaves.left.and.right")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(VeyoTheme.onAccent)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
-                            .background(VeyoTheme.accent, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        controller.applyPreset(CameraMonitorPresetProfile.defaults.last!)
-                        controller.connect()
-                    } label: {
-                        Label("模拟 C-Log3 信号", systemImage: "wand.and.rays")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .background(Color.white.opacity(0.14), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            if !controller.bluetoothClient.debugLogs.isEmpty {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("蓝牙握手诊断日志")
-                        .font(.system(size: 10, weight: .bold))
+        ScrollView {
+            VStack(spacing: 16) {
+                ZStack {
+                    Circle()
+                        .fill(VeyoTheme.accent.opacity(0.12))
+                        .frame(width: 68, height: 68)
+                    Image(systemName: controller.connectionState.isConnecting ? "antenna.radiowaves.left.and.right" : "video.badge.waveform")
+                        .font(.system(size: 28, weight: .medium))
                         .foregroundStyle(VeyoTheme.accent)
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 2) {
-                            ForEach(Array(controller.bluetoothClient.debugLogs.suffix(10).enumerated()), id: \.offset) { _, line in
-                                Text(line)
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(.white.opacity(0.75))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.top, 18)
+
+                VStack(spacing: 6) {
+                    Text(standbyHeadline)
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(.white)
+                    Text(standbySubtitle)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.68))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 20)
+                }
+
+                if controller.connectionState.isConnecting {
+                    ProgressView()
+                        .tint(VeyoTheme.accent)
+                } else {
+                    HStack(spacing: 10) {
+                        Button {
+                            isShowingConnectionSheet = true
+                        } label: {
+                            Label("蓝牙 / Wi-Fi 连接相机", systemImage: "dot.radiowaves.left.and.right")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(VeyoTheme.onAccent)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                                .background(VeyoTheme.accent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            controller.applyPreset(CameraMonitorPresetProfile.defaults.last!)
+                            controller.connect()
+                        } label: {
+                            Label("模拟 C-Log3 信号", systemImage: "wand.and.rays")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(Color.white.opacity(0.14), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                // Keep Wi-Fi handover card visible even if PTP/IP timed out before joining camera Wi-Fi
+                if controller.bluetoothClient.hasWiFiCredentials || controller.bluetoothClient.wifiAPStarted {
+                    cameraConnectWiFiHandoverCard
+                }
+
+                if !controller.bluetoothClient.debugLogs.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("蓝牙握手诊断日志")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(VeyoTheme.accent)
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 2) {
+                                ForEach(Array(controller.bluetoothClient.debugLogs.suffix(10).enumerated()), id: \.offset) { _, line in
+                                    Text(line)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(.white.opacity(0.75))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }
                         }
+                        .frame(maxHeight: 130)
                     }
-                    .frame(maxHeight: 130)
+                    .padding(10)
+                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.white.opacity(0.12), lineWidth: 0.7))
+                    .padding(.top, 4)
                 }
-                .padding(10)
-                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.white.opacity(0.12), lineWidth: 0.7))
-                .padding(.top, 4)
             }
+            .padding(20)
         }
-        .padding(24)
     }
 
     private var standbyHeadline: String {

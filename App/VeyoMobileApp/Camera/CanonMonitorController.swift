@@ -250,6 +250,7 @@ public final class CanonMonitorController {
     public var downloadingItemID: String?
     public var statusToast: String?
     public var isTriggeringAction: Bool = false
+    public var awaitingWiFiReturnForPTPIP: Bool = false
 
     public let bluetoothClient = CanonBluetoothRemoteClient()
 
@@ -303,8 +304,33 @@ public final class CanonMonitorController {
         UserDefaults.standard.set(authUsername, forKey: Self.savedAuthUserKey)
     }
 
+    /// Called automatically when entering Monitor: requests Bluetooth permission if needed
+    /// and silently reconnects to the last paired Canon camera.
+    public func startAutoConnectIfPossible() {
+        guard !connectionState.isConnected, !connectionState.isConnecting else { return }
+        if bluetoothClient.hasSavedDevice || transportMode == .bluetooth {
+            transportMode = .bluetooth
+            bluetoothClient.autoReconnectOnAppear()
+        }
+    }
+
+    public func markOpeningWiFiSettings() {
+        awaitingWiFiReturnForPTPIP = true
+        if !bluetoothClient.wifiPassword.isEmpty {
+            bluetoothClient.copyWiFiPassword()
+        }
+    }
+
+    public func handleAppBecameActive() {
+        guard awaitingWiFiReturnForPTPIP else { return }
+        awaitingWiFiReturnForPTPIP = false
+        showToast("已返回微影，正在自动建立 PTP/IP 取景…")
+        connectPTPIPAfterWiFiJoin()
+    }
+
     public func connect() {
-        disconnect(resetState: false)
+        let shouldDisconnectBLE = (transportMode != .ptpip)
+        disconnect(resetState: false, disconnectBluetooth: shouldDisconnectBLE)
         persistEndpointPreferences()
 
         if transportMode == .bluetooth {
@@ -416,20 +442,22 @@ public final class CanonMonitorController {
         bluetoothClient.copyWiFiPassword()
     }
 
-    public func connectPTPIPAfterWiFiJoin(host: String = "192.168.1.2", port: Int = 15740) {
+    public func connectPTPIPAfterWiFiJoin(host: String? = nil, port: Int = 15740) {
         transportMode = .ptpip
-        hostAddress = host
+        hostAddress = host ?? bluetoothClient.discoveredCameraIP
         portNumber = port
         persistEndpointPreferences()
         connect()
     }
 
-    public func disconnect(resetState: Bool = true) {
+    public func disconnect(resetState: Bool = true, disconnectBluetooth: Bool = true) {
         streamTask?.cancel()
         streamTask = nil
         settingsPollTask?.cancel()
         settingsPollTask = nil
-        bluetoothClient.disconnect()
+        if disconnectBluetooth {
+            bluetoothClient.disconnect()
+        }
 
         let mode = transportMode
         let ccapi = ccapiClient

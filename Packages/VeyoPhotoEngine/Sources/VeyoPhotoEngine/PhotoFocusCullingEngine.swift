@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreVideo
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -731,10 +732,12 @@ public struct PhotoFocusCullingEngine: Sendable {
                 humanReq.upperBodyOnly = false
                 try? handler.perform([humanReq])
                 let hasHuman = (humanReq.results ?? []).contains { $0.confidence >= 0.55 }
+                let foregroundSummary = detectForegroundSubject(using: handler)
                 let sceneClassification = classifySceneTag(
                     observations: classifications,
                     metrics: landscapeMetrics,
-                    faceCount: 0
+                    faceCount: 0,
+                    foreground: foregroundSummary
                 )
                 return PhotoFocusAnalysisResult(
                     assetID: assetID,
@@ -789,7 +792,8 @@ public struct PhotoFocusCullingEngine: Sendable {
             let sceneClassification = classifySceneTag(
                 observations: classifications,
                 metrics: landscapeMetrics,
-                faceCount: max(1, nonPasserbyCount)
+                faceCount: max(1, nonPasserbyCount),
+                foreground: nil
             )
 
             return PhotoFocusAnalysisResult(
@@ -804,12 +808,115 @@ public struct PhotoFocusCullingEngine: Sendable {
         }
     }
 
-    // MARK: - On-Device Scene & Subject Recognition (VNClassifyImageRequest + Optical Cues)
+    // MARK: - Neural Foreground Subject & Objectness Saliency (Distinguishes Object Close-Up vs Wide Scene)
+
+    private struct ForegroundSubjectSummary: Sendable {
+        let instanceCount: Int
+        let foregroundCoverage: Double
+        let foregroundSpanW: Double
+        let foregroundSpanH: Double
+        let primarySalientArea: Double
+        let primarySalientConfidence: Float
+
+        /// True when Vision's neural foreground mask isolates 1-4 distinct object(s) occupying a clear subject footprint
+        /// rather than an empty wide vista or an edge-to-edge wall/scene.
+        var isIsolatedForegroundObject: Bool {
+            guard instanceCount >= 1 && instanceCount <= 4 else { return false }
+            let spansEntireFrame = foregroundSpanW > 0.94 && foregroundSpanH > 0.94 && foregroundCoverage > 0.68
+            return foregroundCoverage >= 0.05 && foregroundCoverage <= 0.76 && !spansEntireFrame
+        }
+
+        /// True when objectness saliency finds a prominent single focal object.
+        var hasProminentSalientObject: Bool {
+            primarySalientConfidence >= 0.45 && primarySalientArea >= 0.06 && primarySalientArea <= 0.74
+        }
+    }
+
+    private func detectForegroundSubject(using handler: VNImageRequestHandler) -> ForegroundSubjectSummary {
+        var instanceCount = 0
+        var coverage = 0.0
+        var spanW = 0.0
+        var spanH = 0.0
+
+        let fgReq = VNGenerateForegroundInstanceMaskRequest()
+        if (try? handler.perform([fgReq])) != nil,
+           let obs = fgReq.results?.first {
+            instanceCount = obs.allInstances.count
+            if instanceCount > 0 {
+                let maskBuffer = obs.instanceMask
+                CVPixelBufferLockBaseAddress(maskBuffer, .readOnly)
+                defer { CVPixelBufferUnlockBaseAddress(maskBuffer, .readOnly) }
+
+                let maskW = CVPixelBufferGetWidth(maskBuffer)
+                let maskH = CVPixelBufferGetHeight(maskBuffer)
+                let bytesPerRow = CVPixelBufferGetBytesPerRow(maskBuffer)
+                if maskW > 0, maskH > 0, let base = CVPixelBufferGetBaseAddress(maskBuffer) {
+                    let ptr = base.assumingMemoryBound(to: UInt8.self)
+                    let stepX = max(1, maskW / 48)
+                    let stepY = max(1, maskH / 48)
+                    var totalSamples = 0
+                    var fgSamples = 0
+                    var minX = maskW
+                    var maxX = 0
+                    var minY = maskH
+                    var maxY = 0
+                    var y = 0
+                    while y < maskH {
+                        let rowOffset = y * bytesPerRow
+                        var x = 0
+                        while x < maskW {
+                            totalSamples += 1
+                            if ptr[rowOffset + x] != 0 {
+                                fgSamples += 1
+                                if x < minX { minX = x }
+                                if x > maxX { maxX = x }
+                                if y < minY { minY = y }
+                                if y > maxY { maxY = y }
+                            }
+                            x += stepX
+                        }
+                        y += stepY
+                    }
+                    if totalSamples > 0, fgSamples > 0 {
+                        coverage = Double(fgSamples) / Double(totalSamples)
+                        spanW = Double(maxX - minX) / Double(maskW)
+                        spanH = Double(maxY - minY) / Double(maskH)
+                    }
+                }
+            }
+        }
+
+        var maxArea = 0.0
+        var bestConf: Float = 0
+        let objReq = VNGenerateObjectnessBasedSaliencyImageRequest()
+        if (try? handler.perform([objReq])) != nil,
+           let objects = objReq.results?.first?.salientObjects {
+            for obj in objects {
+                let area = Double(obj.boundingBox.width * obj.boundingBox.height)
+                if area > maxArea {
+                    maxArea = area
+                    bestConf = obj.confidence
+                }
+            }
+        }
+
+        return ForegroundSubjectSummary(
+            instanceCount: instanceCount,
+            foregroundCoverage: coverage,
+            foregroundSpanW: spanW,
+            foregroundSpanH: spanH,
+            primarySalientArea: maxArea,
+            primarySalientConfidence: bestConf
+        )
+    }
+
+    // MARK: - On-Device Scene & Subject Recognition (Foreground Subject + Saliency + Vision Classifier + Radial Bokeh)
 
     private func classifySceneTag(
         observations: [VNClassificationObservation],
         metrics: LandscapeQualityMetrics,
-        faceCount: Int
+        faceCount: Int,
+        foreground: ForegroundSubjectSummary?
     ) -> (tag: PhotoSceneTag, cues: [String]) {
         var cues: [String] = []
         if metrics.bokehContrast >= 20 && metrics.centerSharpnessScore >= 52 {
@@ -839,46 +946,89 @@ public struct PhotoFocusCullingEngine: Sendable {
             return best
         }
 
+        // 1. High-specificity standalone subjects (Pets & Food)
         let petScore = maxScore(matching: ["cat", "dog", "puppy", "kitten", "pet", "animal", "bird", "horse", "wildlife", "mammal", "fox", "deer", "rabbit"])
-        if petScore >= 0.28 {
+        if petScore >= 0.34 {
             return (.pet, Array(cues.prefix(2)))
         }
 
-        let foodScore = maxScore(matching: ["food", "dish", "meal", "dessert", "cake", "pastry", "coffee", "drink", "beverage", "tea", "wine", "cocktail", "fruit", "salad", "sushi", "noodle", "ramen", "pizza", "burger", "bread", "restaurant"])
-        if foodScore >= 0.28 {
+        let foodScore = maxScore(matching: ["food", "dish", "meal", "dessert", "cake", "pastry", "coffee", "drink", "beverage", "tea", "wine", "cocktail", "fruit", "salad", "sushi", "noodle", "ramen", "pizza", "burger", "bread"])
+        if foodScore >= 0.34 {
             return (.food, Array(cues.prefix(2)))
         }
 
-        let closeUpScore = maxScore(matching: ["macro", "still_life", "flower", "blossom", "petal", "leaf", "plant", "watch", "jewelry", "camera", "lens", "cup", "mug", "bottle", "glass", "book", "toy", "figurine", "product", "electronics", "keyboard", "cosmetics", "perfume", "shoe", "bag", "insect", "butterfly"])
-        let isOpticalCloseUp = metrics.centerSharpnessScore >= 58 && metrics.bokehContrast >= 20
-        if closeUpScore >= 0.24 || isOpticalCloseUp {
-            if isOpticalCloseUp && !cues.contains("浅景深") {
+        // 2. Compete Wide-Scene Evidence vs Object/Close-Up Evidence
+        let landscapeScore = maxScore(matching: ["landscape", "mountain", "hill", "peak", "sky", "cloud", "ocean", "sea", "beach", "coast", "lake", "river", "waterfall", "forest", "woodland", "meadow", "valley", "desert", "snow", "glacier", "sunset", "sunrise", "horizon", "scenery", "vista", "panoramic", "aerial", "nature"])
+        let archScore = maxScore(matching: ["architecture", "building", "skyscraper", "tower", "bridge", "cathedral", "church", "temple", "palace", "castle", "monument", "cityscape", "skyline", "urban", "interior", "hall", "museum", "staircase", "room", "plaza", "stadium"])
+        let streetScore = maxScore(matching: ["street", "road", "crosswalk", "traffic", "alley", "sidewalk", "storefront", "highway", "avenue", "downtown", "subway", "station"])
+        let nightScore = maxScore(matching: ["night", "fireworks", "neon", "star", "moon", "aurora", "milky_way", "nightscape"])
+        let wideSceneScore = max(landscapeScore, max(archScore, streetScore))
+
+        // Broad physical-object / close-up labels (intentionally excluding outdoor trees/forest/park/plant)
+        let objectLabelScore = maxScore(matching: [
+            "macro", "still_life", "close_up", "product", "gadget", "device", "electronics",
+            "camera", "lens", "watch", "clock", "jewelry", "ring", "necklace", "bracelet",
+            "glasses", "sunglasses", "eyewear", "cup", "mug", "teacup", "bottle", "glass", "vase",
+            "ceramic", "pottery", "bowl", "plate", "tableware", "cutlery", "book", "notebook", "pen",
+            "toy", "figurine", "doll", "plush", "shoe", "sneaker", "boot", "bag", "handbag", "backpack",
+            "wallet", "hat", "cap", "perfume", "cosmetics", "lipstick", "headphone", "earphone",
+            "speaker", "microphone", "keyboard", "mouse", "laptop", "phone", "smartphone", "tablet",
+            "controller", "guitar", "instrument", "flower", "blossom", "petal", "bouquet", "succulent",
+            "cactus", "potted_plant", "insect", "butterfly", "shell", "coin", "key", "tool",
+            "lamp", "candle", "sculpture", "statue", "ornament", "craft", "steering_wheel", "wheel"
+        ])
+
+        let hasIsolatedFG = foreground?.isIsolatedForegroundObject ?? false
+        let fgCoverage = foreground?.foregroundCoverage ?? 0
+        let hasSalientObj = foreground?.hasProminentSalientObject ?? false
+        let hasTrueRadialBokeh = metrics.centerSharpnessScore >= 56 && metrics.bokehContrast >= 20
+
+        func resolveWideSceneTag() -> PhotoSceneTag {
+            if nightScore >= 0.24 || (metrics.meanLuma < 48 && metrics.highlightClipRatio > 0.005) {
+                return .night
+            }
+            let best = max(landscapeScore, max(archScore, streetScore))
+            if best < 0.22 {
+                return .scene
+            }
+            if archScore >= landscapeScore && archScore >= streetScore {
+                return .architecture
+            }
+            if streetScore >= landscapeScore && streetScore >= archScore {
+                return .street
+            }
+            return .landscape
+        }
+
+        // 3. Strong Wide-Scene Guard: if the frame clearly depicts a wide vista/sky/architecture/street,
+        // ONLY allow Close-Up when there is an unmistakable hero foreground object + object label or true radial bokeh.
+        if wideSceneScore >= 0.42 {
+            let unmistakableForegroundHero = hasIsolatedFG && fgCoverage >= 0.16 && (objectLabelScore >= 0.28 || hasTrueRadialBokeh)
+            if !unmistakableForegroundHero {
+                return (resolveWideSceneTag(), Array(cues.prefix(2)))
+            }
+        }
+
+        // 4. Object Close-Up Detection (covers arbitrary physical items via Neural Foreground Mask + Objectness Saliency)
+        let isNeuralObjectCloseUp = hasIsolatedFG && wideSceneScore < 0.50 && (
+            objectLabelScore >= 0.18 ||
+            hasSalientObj ||
+            hasTrueRadialBokeh ||
+            (fgCoverage >= 0.12 && fgCoverage <= 0.68 && wideSceneScore < 0.34)
+        )
+        let isExplicitObjectLabel = objectLabelScore >= 0.30 && objectLabelScore >= wideSceneScore
+        let isSalientObjectCloseUp = hasSalientObj && wideSceneScore < 0.34 && (foreground?.primarySalientArea ?? 0) >= 0.10
+        let isStrongOpticalCloseUp = hasTrueRadialBokeh && metrics.bokehContrast >= 24 && wideSceneScore < 0.36
+
+        if isNeuralObjectCloseUp || isExplicitObjectLabel || isSalientObjectCloseUp || isStrongOpticalCloseUp {
+            if hasTrueRadialBokeh && !cues.contains("浅景深") {
                 cues.insert("浅景深", at: 0)
             }
             return (.closeUp, Array(cues.prefix(2)))
         }
 
-        let nightScore = maxScore(matching: ["night", "fireworks", "neon", "star", "moon", "aurora", "milky_way"])
-        if nightScore >= 0.22 || (metrics.meanLuma < 50 && metrics.highlightClipRatio > 0.005) {
-            return (.night, Array(cues.prefix(2)))
-        }
-
-        let archScore = maxScore(matching: ["architecture", "building", "skyscraper", "tower", "bridge", "cathedral", "church", "temple", "palace", "castle", "monument", "interior", "hall", "museum", "staircase", "cityscape", "urban", "skyline"])
-        if archScore >= 0.24 {
-            return (.architecture, Array(cues.prefix(2)))
-        }
-
-        let streetScore = maxScore(matching: ["street", "road", "crosswalk", "traffic", "car", "vehicle", "bicycle", "motorcycle", "train", "subway", "station", "alley", "sidewalk", "storefront", "cafe", "shop"])
-        if streetScore >= 0.26 {
-            return (.street, Array(cues.prefix(2)))
-        }
-
-        let landscapeScore = maxScore(matching: ["landscape", "mountain", "hill", "peak", "sky", "cloud", "ocean", "sea", "beach", "coast", "lake", "river", "waterfall", "forest", "tree", "woodland", "meadow", "valley", "desert", "snow", "glacier", "sunset", "sunrise", "horizon", "nature", "scenery", "outdoor", "park", "garden"])
-        if landscapeScore >= 0.22 {
-            return (.landscape, Array(cues.prefix(2)))
-        }
-
-        return (.scene, Array(cues.prefix(2)))
+        // 5. Fallback to Wide Scene / Specific Scene Tag
+        return (resolveWideSceneTag(), Array(cues.prefix(2)))
     }
 
     // MARK: - Landscape Multi-Zone Sharpness & Exposure Health
@@ -895,16 +1045,20 @@ public struct PhotoFocusCullingEngine: Sendable {
         let bottomRight = CGRect(x: w * 0.54, y: h * 0.52, width: w * 0.38, height: h * 0.38)
 
         let centerScore = computeRegionSharpness(in: cgImage, pixelRect: centerRect)
-        let quadScores = [
-            computeRegionSharpness(in: cgImage, pixelRect: topLeft),
-            computeRegionSharpness(in: cgImage, pixelRect: topRight),
-            computeRegionSharpness(in: cgImage, pixelRect: bottomLeft),
-            computeRegionSharpness(in: cgImage, pixelRect: bottomRight)
-        ].sorted(by: >)
+        let tlScore = computeRegionSharpness(in: cgImage, pixelRect: topLeft)
+        let trScore = computeRegionSharpness(in: cgImage, pixelRect: topRight)
+        let blScore = computeRegionSharpness(in: cgImage, pixelRect: bottomLeft)
+        let brScore = computeRegionSharpness(in: cgImage, pixelRect: bottomRight)
+        let quadScores = [tlScore, trScore, blScore, brScore].sorted(by: >)
 
         let peakQuad = quadScores.first ?? centerScore
-        let softestQuad = quadScores.last ?? centerScore
-        let bokehContrast = max(0.0, centerScore - softestQuad)
+        // True radial shallow-DOF bokeh: compare center against the 2nd-sharpest outer corner (not the softest corner),
+        // so empty blue sky in the top quadrants NEVER fakes shallow-DOF bokeh on wide landscapes!
+        let secondSharpestQuad = quadScores.count >= 2 ? quadScores[1] : centerScore
+        let radialBokeh = max(0.0, centerScore - secondSharpestQuad)
+        let bottomSoftness = max(0.0, centerScore - max(blScore, brScore))
+        let bokehContrast = min(radialBokeh, max(bottomSoftness + 6.0, radialBokeh * 0.75))
+
         let topTwoAvg = quadScores.count >= 2 ? (quadScores[0] + quadScores[1]) * 0.5 : peakQuad
         let scenicSharpness = min(100.0, max(0.0, centerScore * 0.45 + topTwoAvg * 0.55))
 

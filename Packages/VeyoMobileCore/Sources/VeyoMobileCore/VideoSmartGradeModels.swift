@@ -1,25 +1,52 @@
 import Foundation
 
-// MARK: - Modern Film Look Presets (macOS Parity)
+// MARK: - Video Grade Sub-Tabs
 
-public enum VideoFilmLookCategory: String, Codable, Hashable, Sendable, CaseIterable {
+/// Sub-tabs inside the Video "调色" (Grade) deck, adding GPU atmosphere effects alongside basic/curve/mixer.
+public enum VideoGradeSubTab: String, CaseIterable, Identifiable, Sendable {
+    case basic
+    case curve
+    case mixer
+    case effects
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .basic: return "基础"
+        case .curve: return "曲线"
+        case .mixer: return "混色器"
+        case .effects: return "特效"
+        }
+    }
+}
+
+// MARK: - Modern Film Look Presets (macOS Parity + Mobile Expanded)
+
+public enum VideoFilmLookCategory: String, Codable, Hashable, Sendable, CaseIterable, Identifiable {
     case film
+    case portrait
     case cinema
     case editorial
     case mono
+    case custom
+
+    public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
         case .film: return "胶片"
+        case .portrait: return "日系人像"
         case .cinema: return "电影"
         case .editorial: return "日常"
         case .mono: return "黑白"
+        case .custom: return "我的预设"
         }
     }
 }
 
 /// Parametric modern film look preset (mirrors macOS `VideoLookPreset` in `VideoLookPresetStore.swift`).
-/// Uses clean basic adjustments, RGB/Luma tone curves, and 8-band HSL color mixer
+/// Uses clean basic adjustments, RGB/Luma tone curves, 8-band HSL color mixer, and atmosphere effects
 /// without stacking a secondary 3D LUT.
 public struct VideoFilmLookPreset: Identifiable, Codable, Equatable, Hashable, Sendable {
     public let id: UUID
@@ -30,6 +57,8 @@ public struct VideoFilmLookPreset: Identifiable, Codable, Equatable, Hashable, S
     public let basic: BasicGradeSettings
     public let toneCurve: ToneCurveSettings
     public let colorMixer: PhotoColorMixerSettings
+    public let effects: VideoEffectsSettings
+    public let isBuiltIn: Bool
 
     public init(
         id: UUID,
@@ -39,7 +68,9 @@ public struct VideoFilmLookPreset: Identifiable, Codable, Equatable, Hashable, S
         swatchHexes: [String],
         basic: BasicGradeSettings,
         toneCurve: ToneCurveSettings,
-        colorMixer: PhotoColorMixerSettings
+        colorMixer: PhotoColorMixerSettings,
+        effects: VideoEffectsSettings = .default,
+        isBuiltIn: Bool = true
     ) {
         self.id = id
         self.name = name
@@ -49,13 +80,42 @@ public struct VideoFilmLookPreset: Identifiable, Codable, Equatable, Hashable, S
         self.basic = basic
         self.toneCurve = toneCurve
         self.colorMixer = colorMixer
+        self.effects = effects
+        self.isBuiltIn = isBuiltIn
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case category
+        case summary
+        case swatchHexes
+        case basic
+        case toneCurve
+        case colorMixer
+        case effects
+        case isBuiltIn
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.category = try container.decodeIfPresent(VideoFilmLookCategory.self, forKey: .category) ?? .custom
+        self.summary = try container.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        self.swatchHexes = try container.decodeIfPresent([String].self, forKey: .swatchHexes) ?? ["#24262A", "#8F96A3", "#E8E6E1"]
+        self.basic = try container.decodeIfPresent(BasicGradeSettings.self, forKey: .basic) ?? .default
+        self.toneCurve = try container.decodeIfPresent(ToneCurveSettings.self, forKey: .toneCurve) ?? .default
+        self.colorMixer = try container.decodeIfPresent(PhotoColorMixerSettings.self, forKey: .colorMixer) ?? .default
+        self.effects = try container.decodeIfPresent(VideoEffectsSettings.self, forKey: .effects) ?? .default
+        self.isBuiltIn = try container.decodeIfPresent(Bool.self, forKey: .isBuiltIn) ?? true
     }
 
     /// Applies this modern film look onto an existing video grade configuration.
     /// - Preserves `inputProfile`, `toneMapping`, `trimRange`, and `pointColor`.
     /// - Clears `lookPresetID` to avoid double LUT stacking.
     /// - When `preserveBalance == true`, keeps the user's `exposure`, `temperature`, and `tint`.
-    /// - Linearly scales basic deltas, tone curve points (toward `y = x`), and HSL bands by `intensity`.
+    /// - Linearly scales basic deltas, tone curve points (toward `y = x`), HSL bands, and effects by `intensity`.
     public func apply(
         to existing: MobileGradeConfiguration,
         intensity: Double = 1.0,
@@ -63,7 +123,6 @@ public struct VideoFilmLookPreset: Identifiable, Codable, Equatable, Hashable, S
     ) -> MobileGradeConfiguration {
         let t = min(max(intensity, 0.0), 1.0)
         var out = existing
-        out.lookPresetID = nil
 
         var nextBasic = existing.basic
         if !preserveBalance {
@@ -85,6 +144,11 @@ public struct VideoFilmLookPreset: Identifiable, Codable, Equatable, Hashable, S
 
         out.toneCurve = Self.scaleCurve(toneCurve, intensity: t)
         out.colorMixer = Self.scaleMixer(colorMixer, intensity: t)
+        out.effects = VideoEffectsSettings(
+            bloom: effects.bloom * t,
+            grain: effects.grain * t,
+            vignette: effects.vignette * t
+        )
         return out
     }
 
@@ -128,7 +192,7 @@ public struct VideoFilmLookPreset: Identifiable, Codable, Equatable, Hashable, S
         )
     }
 
-    // MARK: - 6 Built-in Modern Film Looks (macOS Parity)
+    // MARK: - 12 Built-in Video Creative Filters (macOS Parity + Photo/Cinema Favorites)
 
     public static let kodak2383ID = UUID(uuidString: "A0100001-0000-4000-8000-000000000101")!
     public static let fujiEternaID = UUID(uuidString: "A0100001-0000-4000-8000-000000000102")!
@@ -136,6 +200,12 @@ public struct VideoFilmLookPreset: Identifiable, Codable, Equatable, Hashable, S
     public static let night800TID = UUID(uuidString: "A0100001-0000-4000-8000-000000000104")!
     public static let naturalEditorialID = UUID(uuidString: "A0100001-0000-4000-8000-000000000105")!
     public static let silverMonoID = UUID(uuidString: "A0100001-0000-4000-8000-000000000106")!
+    public static let pro400hID = UUID(uuidString: "A0100001-0000-4000-8000-000000000107")!
+    public static let classicNegID = UUID(uuidString: "A0100001-0000-4000-8000-000000000108")!
+    public static let portra400ID = UUID(uuidString: "A0100001-0000-4000-8000-000000000109")!
+    public static let nostalgicNegID = UUID(uuidString: "A0100001-0000-4000-8000-000000000110")!
+    public static let dreamyMistID = UUID(uuidString: "A0100001-0000-4000-8000-000000000111")!
+    public static let tealOrangeID = UUID(uuidString: "A0100001-0000-4000-8000-000000000112")!
 
     public static let builtInPresets: [VideoFilmLookPreset] = [
         // 1. Kodak 2383 Print — classic warm highlight / cool-teal shadow cinema print
@@ -383,11 +453,295 @@ public struct VideoFilmLookPreset: Identifiable, Codable, Equatable, Hashable, S
                 refineSaturation: 0
             ),
             colorMixer: .default
+        ),
+
+        // 7. 日系空气 Pro 400H — airy Japanese portrait look with lifted blue-pastel shadows
+        VideoFilmLookPreset(
+            id: pro400hID,
+            name: "日系空气 Pro 400H",
+            category: .portrait,
+            summary: "轻盈通透的日系空气感，柔亮肤色与淡淡青蓝阴影",
+            swatchHexes: ["#2B3A42", "#A8C7BE", "#F6F2EA"],
+            basic: BasicGradeSettings(
+                contrast: 4,
+                highlights: -18,
+                shadows: 8,
+                temperature: -3,
+                saturation: -4
+            ),
+            toneCurve: ToneCurveSettings(
+                rgb: [
+                    ToneCurvePoint(x: 0.0, y: 0.03),
+                    ToneCurvePoint(x: 0.25, y: 0.26),
+                    ToneCurvePoint(x: 0.50, y: 0.53),
+                    ToneCurvePoint(x: 0.78, y: 0.80),
+                    ToneCurvePoint(x: 1.0, y: 0.96)
+                ],
+                blue: [
+                    ToneCurvePoint(x: 0.0, y: 0.035),
+                    ToneCurvePoint(x: 0.30, y: 0.32),
+                    ToneCurvePoint(x: 0.78, y: 0.77),
+                    ToneCurvePoint(x: 1.0, y: 0.97)
+                ],
+                refineSaturation: 10
+            ),
+            colorMixer: PhotoColorMixerSettings(
+                orange: HSLBandAdjustment(hue: 0, saturation: -6, luminance: 6),
+                green: HSLBandAdjustment(hue: 8, saturation: -8, luminance: 0),
+                blue: HSLBandAdjustment(hue: -6, saturation: 6, luminance: 0)
+            )
+        ),
+
+        // 8. 富士经典 NC — Fuji Classic Negative punchy contrast & muted greens with film grain
+        VideoFilmLookPreset(
+            id: classicNegID,
+            name: "富士经典 NC",
+            category: .film,
+            summary: "经典负片高反差与克制低饱和，微青暗部配细腻颗粒",
+            swatchHexes: ["#1A2829", "#B57359", "#E9DFCE"],
+            basic: BasicGradeSettings(
+                contrast: 22,
+                highlights: -18,
+                shadows: -8,
+                temperature: 6,
+                saturation: -20
+            ),
+            toneCurve: ToneCurveSettings(
+                rgb: [
+                    ToneCurvePoint(x: 0.0, y: 0.025),
+                    ToneCurvePoint(x: 0.25, y: 0.21),
+                    ToneCurvePoint(x: 0.50, y: 0.50),
+                    ToneCurvePoint(x: 0.75, y: 0.79),
+                    ToneCurvePoint(x: 1.0, y: 0.955)
+                ],
+                red: [
+                    ToneCurvePoint(x: 0.0, y: 0.0),
+                    ToneCurvePoint(x: 0.25, y: 0.23),
+                    ToneCurvePoint(x: 0.75, y: 0.775),
+                    ToneCurvePoint(x: 1.0, y: 1.0)
+                ],
+                green: [
+                    ToneCurvePoint(x: 0.0, y: 0.015),
+                    ToneCurvePoint(x: 0.28, y: 0.285),
+                    ToneCurvePoint(x: 0.76, y: 0.745),
+                    ToneCurvePoint(x: 1.0, y: 0.985)
+                ],
+                blue: [
+                    ToneCurvePoint(x: 0.0, y: 0.02),
+                    ToneCurvePoint(x: 0.26, y: 0.275),
+                    ToneCurvePoint(x: 0.76, y: 0.725),
+                    ToneCurvePoint(x: 1.0, y: 0.96)
+                ],
+                refineSaturation: 35
+            ),
+            colorMixer: PhotoColorMixerSettings(
+                red: HSLBandAdjustment(hue: 8, saturation: -4, luminance: -8),
+                orange: HSLBandAdjustment(hue: -4, saturation: -8, luminance: 4),
+                yellow: HSLBandAdjustment(hue: -14, saturation: -20, luminance: -2),
+                green: HSLBandAdjustment(hue: 18, saturation: -30, luminance: -12),
+                aqua: HSLBandAdjustment(hue: -8, saturation: -12, luminance: -6),
+                blue: HSLBandAdjustment(hue: -10, saturation: -14, luminance: -8)
+            ),
+            effects: VideoEffectsSettings(grain: 14)
+        ),
+
+        // 9. 柯达人像 Portra — warm golden skin tones & gentle highlight roll-off
+        VideoFilmLookPreset(
+            id: portra400ID,
+            name: "柯达人像 Portra",
+            category: .portrait,
+            summary: "温润奶油肤色与自然柔光过渡，人像视频常驻首选",
+            swatchHexes: ["#2B2420", "#D9A782", "#F8EFE2"],
+            basic: BasicGradeSettings(
+                contrast: 6,
+                highlights: -20,
+                shadows: 6,
+                temperature: 5,
+                saturation: 2
+            ),
+            toneCurve: ToneCurveSettings(
+                rgb: [
+                    ToneCurvePoint(x: 0.0, y: 0.02),
+                    ToneCurvePoint(x: 0.26, y: 0.255),
+                    ToneCurvePoint(x: 0.52, y: 0.53),
+                    ToneCurvePoint(x: 0.80, y: 0.81),
+                    ToneCurvePoint(x: 1.0, y: 0.965)
+                ],
+                red: [
+                    ToneCurvePoint(x: 0.0, y: 0.0),
+                    ToneCurvePoint(x: 0.50, y: 0.515),
+                    ToneCurvePoint(x: 0.80, y: 0.815),
+                    ToneCurvePoint(x: 1.0, y: 1.0)
+                ],
+                blue: [
+                    ToneCurvePoint(x: 0.0, y: 0.015),
+                    ToneCurvePoint(x: 0.50, y: 0.49),
+                    ToneCurvePoint(x: 0.82, y: 0.79),
+                    ToneCurvePoint(x: 1.0, y: 0.965)
+                ],
+                refineSaturation: 12
+            ),
+            colorMixer: PhotoColorMixerSettings(
+                orange: HSLBandAdjustment(hue: 0, saturation: -4, luminance: 8),
+                yellow: HSLBandAdjustment(hue: -6, saturation: -8, luminance: 2),
+                green: HSLBandAdjustment(hue: -12, saturation: -15, luminance: -4)
+            ),
+            effects: VideoEffectsSettings(grain: 5)
+        ),
+
+        // 10. 怀旧琥珀 NN — Nostalgic Negative warm amber highlights & soft shadow depth
+        VideoFilmLookPreset(
+            id: nostalgicNegID,
+            name: "怀旧琥珀 NN",
+            category: .film,
+            summary: "暖琥珀夕阳光泽与复古柔和暗部，适合旅拍与人文故事",
+            swatchHexes: ["#291F18", "#C98752", "#F5DEC0"],
+            basic: BasicGradeSettings(
+                contrast: 10,
+                highlights: -25,
+                shadows: 4,
+                temperature: 8,
+                saturation: -2
+            ),
+            toneCurve: ToneCurveSettings(
+                rgb: [
+                    ToneCurvePoint(x: 0.0, y: 0.02),
+                    ToneCurvePoint(x: 0.25, y: 0.24),
+                    ToneCurvePoint(x: 0.50, y: 0.51),
+                    ToneCurvePoint(x: 0.78, y: 0.79),
+                    ToneCurvePoint(x: 1.0, y: 0.955)
+                ],
+                red: [
+                    ToneCurvePoint(x: 0.0, y: 0.0),
+                    ToneCurvePoint(x: 0.35, y: 0.365),
+                    ToneCurvePoint(x: 0.75, y: 0.785),
+                    ToneCurvePoint(x: 1.0, y: 1.0)
+                ],
+                blue: [
+                    ToneCurvePoint(x: 0.0, y: 0.015),
+                    ToneCurvePoint(x: 0.35, y: 0.34),
+                    ToneCurvePoint(x: 0.78, y: 0.735),
+                    ToneCurvePoint(x: 1.0, y: 0.94)
+                ],
+                refineSaturation: 16
+            ),
+            colorMixer: PhotoColorMixerSettings(
+                red: HSLBandAdjustment(hue: 6, saturation: 4, luminance: -4),
+                orange: HSLBandAdjustment(hue: -4, saturation: 4, luminance: 4),
+                green: HSLBandAdjustment(hue: -10, saturation: -20, luminance: -6),
+                blue: HSLBandAdjustment(hue: -8, saturation: -14, luminance: -6)
+            ),
+            effects: VideoEffectsSettings(grain: 8)
+        ),
+
+        // 11. 黑柔朦胧 Mist — dreamy Black Mist highlight halation + fine grain
+        VideoFilmLookPreset(
+            id: dreamyMistID,
+            name: "黑柔朦胧 Mist",
+            category: .portrait,
+            summary: "自带黑柔滤镜高光晕染与细腻胶片颗粒，营造柔美电影氛围",
+            swatchHexes: ["#26242C", "#C5B3BA", "#FAF2EA"],
+            basic: BasicGradeSettings(
+                contrast: 6,
+                highlights: -12,
+                shadows: 5,
+                temperature: 2,
+                saturation: -4
+            ),
+            toneCurve: ToneCurveSettings(
+                rgb: [
+                    ToneCurvePoint(x: 0.0, y: 0.025),
+                    ToneCurvePoint(x: 0.26, y: 0.265),
+                    ToneCurvePoint(x: 0.52, y: 0.53),
+                    ToneCurvePoint(x: 0.80, y: 0.805),
+                    ToneCurvePoint(x: 1.0, y: 0.96)
+                ],
+                refineSaturation: 8
+            ),
+            colorMixer: PhotoColorMixerSettings(
+                orange: HSLBandAdjustment(hue: 0, saturation: -4, luminance: 6),
+                green: HSLBandAdjustment(hue: 8, saturation: -12, luminance: -2)
+            ),
+            effects: VideoEffectsSettings(bloom: 38, grain: 12)
+        ),
+
+        // 12. 电影青橙 T&O — modern theatrical teal & orange color separation
+        VideoFilmLookPreset(
+            id: tealOrangeID,
+            name: "电影青橙 T&O",
+            category: .cinema,
+            summary: "院线级青橙冷暖分离，暗部冷青深邃、肤色与灯光温暖立体",
+            swatchHexes: ["#0F2B36", "#2A8E9E", "#E89456"],
+            basic: BasicGradeSettings(
+                contrast: 14,
+                highlights: -12,
+                shadows: -4,
+                saturation: 8
+            ),
+            toneCurve: ToneCurveSettings(
+                rgb: [
+                    ToneCurvePoint(x: 0.0, y: 0.01),
+                    ToneCurvePoint(x: 0.24, y: 0.215),
+                    ToneCurvePoint(x: 0.50, y: 0.505),
+                    ToneCurvePoint(x: 0.78, y: 0.805),
+                    ToneCurvePoint(x: 1.0, y: 0.97)
+                ],
+                red: [
+                    ToneCurvePoint(x: 0.0, y: 0.0),
+                    ToneCurvePoint(x: 0.24, y: 0.21),
+                    ToneCurvePoint(x: 0.74, y: 0.775),
+                    ToneCurvePoint(x: 1.0, y: 1.0)
+                ],
+                blue: [
+                    ToneCurvePoint(x: 0.0, y: 0.03),
+                    ToneCurvePoint(x: 0.26, y: 0.295),
+                    ToneCurvePoint(x: 0.76, y: 0.715),
+                    ToneCurvePoint(x: 1.0, y: 0.955)
+                ],
+                refineSaturation: 18
+            ),
+            colorMixer: PhotoColorMixerSettings(
+                red: HSLBandAdjustment(hue: 6, saturation: 8, luminance: -4),
+                orange: HSLBandAdjustment(hue: -4, saturation: 10, luminance: 4),
+                yellow: HSLBandAdjustment(hue: -18, saturation: -14, luminance: 0),
+                green: HSLBandAdjustment(hue: 28, saturation: -20, luminance: -8),
+                aqua: HSLBandAdjustment(hue: -6, saturation: 16, luminance: -4),
+                blue: HSLBandAdjustment(hue: -16, saturation: 14, luminance: -8)
+            )
         )
     ]
 
-    public static func preset(id: UUID) -> VideoFilmLookPreset? {
-        builtInPresets.first(where: { $0.id == id })
+    public static func preset(id: UUID, userPresets: [VideoFilmLookPreset] = []) -> VideoFilmLookPreset? {
+        if let builtIn = builtInPresets.first(where: { $0.id == id }) {
+            return builtIn
+        }
+        return userPresets.first(where: { $0.id == id })
+    }
+}
+
+// MARK: - Local Custom Video Preset Persistence
+
+public enum VideoPresetStore {
+    private static var storeURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = appSupport.appendingPathComponent("VeyoVideoPresets", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("user_video_presets.json")
+    }
+
+    public static func loadUserPresets() -> [VideoFilmLookPreset] {
+        let url = storeURL
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        let decoder = JSONDecoder()
+        return (try? decoder.decode([VideoFilmLookPreset].self, from: data)) ?? []
+    }
+
+    public static func saveUserPresets(_ presets: [VideoFilmLookPreset]) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(presets) else { return }
+        try? data.write(to: storeURL, options: .atomic)
     }
 }
 

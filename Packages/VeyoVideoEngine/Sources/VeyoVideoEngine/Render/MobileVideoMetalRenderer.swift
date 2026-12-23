@@ -36,6 +36,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         public static let hasColorMixer              = GradingFlags(rawValue: 1 << 11)
         public static let hasPointColor              = GradingFlags(rawValue: 1 << 12)
         public static let visualizePointColorRange = GradingFlags(rawValue: 1 << 13)
+        public static let hasEffects                 = GradingFlags(rawValue: 1 << 14)
     }
 
     private typealias Float4x8Tuple = (
@@ -426,6 +427,143 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         return (cgImage, aspect)
     }
 
+    /// Renders the currently active video frame downscaled with an arbitrary grade configuration
+    /// for live video filter thumbnail previews.
+    public func renderFilterThumbnailCGImage(
+        for grade: MobileGradeConfiguration,
+        maxLongEdge: Int = 160
+    ) -> CGImage? {
+        let snapshot = stateLock.withLockUnchecked { $0 }
+        guard let pixelBuffer = snapshot.lastPixelBuffer else { return nil }
+        let srcW = CVPixelBufferGetWidth(pixelBuffer)
+        let srcH = CVPixelBufferGetHeight(pixelBuffer)
+        let outDims = snapshot.orientation.displayDimensions(forWidth: srcW, height: srcH)
+        let fullW = max(1, outDims.width)
+        let fullH = max(1, outDims.height)
+        let longEdge = max(fullW, fullH)
+        let scale = min(1.0, Double(max(32, maxLongEdge)) / Double(longEdge))
+        let width = max(2, Int((Double(fullW) * scale).rounded()) & ~1)
+        let height = max(2, Int((Double(fullH) * scale).rounded()) & ~1)
+
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferMetalCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+        ]
+        var outPB: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            attrs as CFDictionary,
+            &outPB
+        )
+        guard status == kCVReturnSuccess, let outPB else { return nil }
+
+        do {
+            try renderPixelBuffer(
+                pixelBuffer,
+                into: outPB,
+                outputMetalFormat: .bgra8Unorm,
+                grade: grade,
+                orientation: snapshot.orientation,
+                clampUnormOutput: true
+            )
+        } catch {
+            return nil
+        }
+
+        CVPixelBufferLockBaseAddress(outPB, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(outPB, .readOnly) }
+        guard let baseAddress = CVPixelBufferGetBaseAddress(outPB) else { return nil }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(outPB)
+        let totalBytes = bytesPerRow * height
+        let copiedData = Data(bytes: baseAddress, count: totalBytes) as CFData
+        guard let provider = CGDataProvider(data: copiedData) else { return nil }
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue)
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
+    }
+
+    /// Computes a normalized Rec.709 luminance histogram (default 64 bins) for the active graded video frame.
+    public func computeCurrentFrameLuminanceHistogram(bins: Int = 64) -> [Float] {
+        let binCount = max(8, bins)
+        let snapshot = stateLock.withLockUnchecked { $0 }
+        guard let pixelBuffer = snapshot.lastPixelBuffer else { return [] }
+        let srcW = CVPixelBufferGetWidth(pixelBuffer)
+        let srcH = CVPixelBufferGetHeight(pixelBuffer)
+        let outDims = snapshot.orientation.displayDimensions(forWidth: srcW, height: srcH)
+        let fullW = max(1, outDims.width)
+        let fullH = max(1, outDims.height)
+        let longEdge = max(fullW, fullH)
+        let scale = min(1.0, 160.0 / Double(longEdge))
+        let width = max(2, Int((Double(fullW) * scale).rounded()) & ~1)
+        let height = max(2, Int((Double(fullH) * scale).rounded()) & ~1)
+
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferMetalCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+        ]
+        var outPB: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            attrs as CFDictionary,
+            &outPB
+        )
+        guard status == kCVReturnSuccess, let outPB else { return [] }
+
+        do {
+            try renderPixelBuffer(
+                pixelBuffer,
+                into: outPB,
+                outputMetalFormat: .bgra8Unorm,
+                grade: snapshot.grade,
+                orientation: snapshot.orientation,
+                clampUnormOutput: true
+            )
+        } catch {
+            return []
+        }
+
+        CVPixelBufferLockBaseAddress(outPB, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(outPB, .readOnly) }
+        guard let baseAddress = CVPixelBufferGetBaseAddress(outPB) else { return [] }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(outPB)
+        let ptr = baseAddress.assumingMemoryBound(to: UInt8.self)
+
+        var counts = [Int](repeating: 0, count: binCount)
+        let binScale = Double(binCount - 1) / 255.0
+        for y in 0..<height {
+            let row = ptr + y * bytesPerRow
+            for x in 0..<width {
+                let offset = x * 4
+                let b = Double(row[offset + 0])
+                let g = Double(row[offset + 1])
+                let r = Double(row[offset + 2])
+                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                let idx = min(binCount - 1, max(0, Int((luma * binScale).rounded())))
+                counts[idx] += 1
+            }
+        }
+        let maxCount = max(1, counts.max() ?? 1)
+        return counts.map { Float($0) / Float(maxCount) }
+    }
+
     public func preloadCustomLUT(id: String) {
         lutCache.preload(presetID: id)
         requestRedraw()
@@ -520,6 +658,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
                     clampUnormOutput: false,
                     visualizePointColorRange: snapshot.isVisualizingPointColorRange,
                     selectedPointColorIndex: snapshot.selectedPointColorIndex,
+                    frameSeed: UInt32(truncatingIfNeeded: drawFrameCounter),
                     toneCurveCache: liveToneCurveCache
                 )
                 let expectsCustomLUT = snapshot.grade.hasActiveLook
@@ -839,6 +978,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         clampUnormOutput: Bool,
         visualizePointColorRange: Bool,
         selectedPointColorIndex: Int32,
+        frameSeed: UInt32 = 1,
         toneCurveCache: ToneCurveTextureCache
     ) -> (uniforms: MobileGradingUniforms, lutTexture: MTLTexture, toneCurveTexture: MTLTexture) {
         let hasBasic = !grade.basic.isDefault
@@ -851,8 +991,9 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         let hasColorMixer = grade.colorMixer.isEnabled && !grade.colorMixer.isDefault
         let activeSwatches = Array(grade.pointColor.swatches.prefix(PhotoPointColorSettings.maxSwatches))
         let hasPointColor = grade.pointColor.isEnabled && !activeSwatches.isEmpty && !grade.pointColor.isDefault
+        let hasEffects = !grade.effects.isDefault
         let shouldVisualizeRange = visualizePointColorRange && !activeSwatches.isEmpty && !bypassGrading
-        let hasAnyColorOp = hasBasic || hasActiveLook || hasToneCurve || hasColorMixer || hasPointColor || shouldVisualizeRange
+        let hasAnyColorOp = hasBasic || hasActiveLook || hasToneCurve || hasColorMixer || hasPointColor || hasEffects || shouldVisualizeRange
 
         var flags: GradingFlags = []
         if descriptor.isRGBA {
@@ -893,6 +1034,9 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         }
         if hasPointColor {
             flags.insert(.hasPointColor)
+        }
+        if hasEffects {
+            flags.insert(.hasEffects)
         }
         if shouldVisualizeRange {
             flags.insert(.visualizePointColorRange)
@@ -955,9 +1099,9 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         )
         let primaryBasic3 = SIMD4<Float>(
             Float(p.clarity / 100.0),
-            0,
-            0,
-            0
+            Float(grade.effects.bloom / 100.0),
+            Float(grade.effects.grain / 100.0),
+            Float(grade.effects.vignette / 100.0)
         )
 
         let intensity = Float(min(max(grade.lutIntensity, 0.0), 1.0))
@@ -1034,7 +1178,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
             toneCurveRefineSat: Float(min(max(grade.toneCurve.refineSaturation / 100.0, 0.0), 1.0)),
             pointColorCount: UInt32(activeSwatches.count),
             selectedPointColorIndex: selectedPointColorIndex,
-            reserved0: 0,
+            reserved0: frameSeed,
             reserved1: 0,
             hslBands: hslBands,
             pointColorSamples: pointColorSamples,

@@ -24,6 +24,7 @@ public enum MobileGradingShaderSource {
     constant uint FLAG_HAS_COLOR_MIXER               = 1u << 11;
     constant uint FLAG_HAS_POINT_COLOR               = 1u << 12;
     constant uint FLAG_VISUALIZE_POINT_COLOR_RANGE   = 1u << 13;
+    constant uint FLAG_HAS_EFFECTS                   = 1u << 14;
 
     struct MobileGradingUniforms {
         float3x3 ycbcrToRGB;
@@ -33,7 +34,7 @@ public enum MobileGradingShaderSource {
         float4 primaryBasic0;       // (exposureEV, contrastNorm, highlightsNorm, shadowsNorm)
         float4 primaryBasic1;       // (tempNorm, tintNorm, saturationScale, vibranceNorm)
         float4 primaryBasic2;       // (whitesNorm, blacksNorm, dehazeNorm, textureNorm)
-        float4 primaryBasic3;       // (clarityNorm, 0, 0, 0)
+        float4 primaryBasic3;       // (clarityNorm, bloomNorm[0..1], grainNorm[0..1], vignetteNorm[-1..1])
         float4 lutDomainMin;        // (minR, minG, minB, lutIntensity)
         float4 lutDomainMax;        // (maxR, maxG, maxB, unused)
         uint flags;
@@ -711,6 +712,70 @@ public enum MobileGradingShaderSource {
                 rgb = visualizePointColorMask(rgb, u);
             } else if ((u.flags & FLAG_HAS_POINT_COLOR) != 0u) {
                 rgb = applyPointColor(rgb, u);
+            }
+
+            if ((u.flags & FLAG_HAS_EFFECTS) != 0u) {
+                constexpr float3 lumaW = float3(0.2126f, 0.7152f, 0.0722f);
+
+                // 1. Black Mist / Highlight Diffusion Bloom
+                float bloomAmt = clamp(u.primaryBasic3.y, 0.0f, 1.0f);
+                if (bloomAmt > 1e-4f) {
+                    int2 sc = int2(srcCoord);
+                    int2 maxSC = int2(max(int(srcW) - 1, 0), max(int(srcH) - 1, 0));
+                    int r1 = max(6, int(max(srcW, srcH) / 140u));
+                    int r2 = r1 * 2;
+                    float hiAcc = 0.0f;
+                    float y0 = sampleSourceLuma(lumaTex, sc + int2(-r1, 0), maxSC, u);
+                    float y1 = sampleSourceLuma(lumaTex, sc + int2( r1, 0), maxSC, u);
+                    float y2 = sampleSourceLuma(lumaTex, sc + int2(0, -r1), maxSC, u);
+                    float y3 = sampleSourceLuma(lumaTex, sc + int2(0,  r1), maxSC, u);
+                    float y4 = sampleSourceLuma(lumaTex, sc + int2(-r2, -r2), maxSC, u);
+                    float y5 = sampleSourceLuma(lumaTex, sc + int2( r2, -r2), maxSC, u);
+                    float y6 = sampleSourceLuma(lumaTex, sc + int2(-r2,  r2), maxSC, u);
+                    float y7 = sampleSourceLuma(lumaTex, sc + int2( r2,  r2), maxSC, u);
+                    hiAcc += max(0.0f, y0 - 0.60f) + max(0.0f, y1 - 0.60f)
+                           + max(0.0f, y2 - 0.60f) + max(0.0f, y3 - 0.60f);
+                    hiAcc += 0.65f * (max(0.0f, y4 - 0.60f) + max(0.0f, y5 - 0.60f)
+                                    + max(0.0f, y6 - 0.60f) + max(0.0f, y7 - 0.60f));
+                    float halo = (hiAcc / 6.6f) / 0.40f;
+                    float3 halationTint = float3(1.03f, 1.00f, 0.96f);
+                    rgb = rgb + halationTint * (halo * bloomAmt * 0.44f);
+                    // Subtle black-mist shadow veil lift
+                    float curLuma = dot(max(rgb, float3(0.0f)), lumaW);
+                    float mistVeil = (1.0f - smoothstep(0.0f, 0.42f, curLuma)) * bloomAmt * 0.022f;
+                    rgb = clamp(rgb + float3(mistVeil), 0.0f, 1.0f);
+                }
+
+                // 2. Bidirectional Vignette (negative = darken corners, positive = lift/de-vignette)
+                float vignetteAmt = clamp(u.primaryBasic3.w, -1.0f, 1.0f);
+                if (abs(vignetteAmt) > 1e-4f) {
+                    float aspect = float(outW) / max(float(outH), 1.0f);
+                    float2 centered = (ou - float2(0.5f)) * float2(min(aspect, 1.78f), 1.0f);
+                    float d = length(centered) * 1.41421356f;
+                    float vMask = smoothstep(0.32f, 1.08f, d);
+                    if (vignetteAmt < 0.0f) {
+                        float gain = max(0.12f, 1.0f + vignetteAmt * 0.78f * vMask);
+                        rgb *= gain;
+                    } else {
+                        float lift = 1.0f + vignetteAmt * 0.48f * vMask;
+                        float3 lifted = rgb * lift;
+                        rgb = mix(lifted, min(lifted, float3(1.0f)), smoothstep(0.75f, 1.0f, max(lifted.r, max(lifted.g, lifted.b))));
+                    }
+                }
+
+                // 3. Temporal Organic Film Grain
+                float grainAmt = clamp(u.primaryBasic3.z, 0.0f, 1.0f);
+                if (grainAmt > 1e-4f) {
+                    uint seed = (gid.x * 374761393u) ^ (gid.y * 668265263u) ^ (u.reserved0 * 2147483647u);
+                    seed = (seed ^ (seed >> 13u)) * 1274126177u;
+                    seed = seed ^ (seed >> 16u);
+                    float n1 = float(seed & 0xFFFFu) / 65535.0f;
+                    float n2 = float((seed >> 16u) & 0xFFFFu) / 65535.0f;
+                    float noise = (n1 + n2 - 1.0f);
+                    float gLuma = clamp(dot(rgb, lumaW), 0.0f, 1.0f);
+                    float midMask = smoothstep(0.04f, 0.24f, gLuma) * (1.0f - smoothstep(0.76f, 0.98f, gLuma));
+                    rgb = clamp(rgb + float3(noise * grainAmt * 0.13f * midMask), 0.0f, 1.0f);
+                }
             }
         }
 

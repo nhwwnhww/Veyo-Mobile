@@ -106,6 +106,54 @@ public struct VideoTrimRange: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// GPU-accelerated atmospheric effects for video grading (Black Mist Bloom, Film Grain, Bidirectional Vignette).
+public struct VideoEffectsSettings: Codable, Equatable, Hashable, Sendable {
+    /// Black Mist / highlight diffusion bloom strength (`0...100`).
+    public var bloom: Double
+    /// Organic temporal film grain strength (`0...100`).
+    public var grain: Double
+    /// Vignette (`-100...0` darkens corners; `0...100` lifts corners / de-vignettes lens falloff).
+    public var vignette: Double
+
+    public static let `default` = VideoEffectsSettings()
+
+    public var isDefault: Bool {
+        abs(bloom) < 1e-4 && abs(grain) < 1e-4 && abs(vignette) < 1e-4
+    }
+
+    public init(
+        bloom: Double = 0,
+        grain: Double = 0,
+        vignette: Double = 0
+    ) {
+        self.bloom = Self.clamp(bloom, min: 0, max: 100)
+        self.grain = Self.clamp(grain, min: 0, max: 100)
+        self.vignette = Self.clamp(vignette, min: -100, max: 100)
+    }
+
+    public mutating func reset() {
+        self = .default
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case bloom
+        case grain
+        case vignette
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.bloom = Self.clamp(try container.decodeIfPresent(Double.self, forKey: .bloom) ?? 0, min: 0, max: 100)
+        self.grain = Self.clamp(try container.decodeIfPresent(Double.self, forKey: .grain) ?? 0, min: 0, max: 100)
+        self.vignette = Self.clamp(try container.decodeIfPresent(Double.self, forKey: .vignette) ?? 0, min: -100, max: 100)
+    }
+
+    private static func clamp(_ value: Double, min low: Double, max high: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        return Swift.min(Swift.max(value, low), high)
+    }
+}
+
 /// Complete grading state for a clip in Veyo Mobile Phase 1.
 public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
     public var inputProfile: ColorInputProfile
@@ -116,6 +164,7 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
     public var toneCurve: ToneCurveSettings
     public var colorMixer: PhotoColorMixerSettings
     public var pointColor: PhotoPointColorSettings
+    public var effects: VideoEffectsSettings
     public var trimRange: VideoTrimRange
 
     public static let `default` = MobileGradeConfiguration()
@@ -132,6 +181,7 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
             && (!toneCurve.isEnabled || toneCurve.isDefault)
             && (!colorMixer.isEnabled || colorMixer.isDefault)
             && (!pointColor.isEnabled || pointColor.isDefault)
+            && effects.isDefault
             && trimRange.isDefault
     }
 
@@ -148,6 +198,7 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
         toneCurve: ToneCurveSettings = .default,
         colorMixer: PhotoColorMixerSettings = .default,
         pointColor: PhotoPointColorSettings = .default,
+        effects: VideoEffectsSettings = .default,
         trimRange: VideoTrimRange = .full
     ) {
         self.inputProfile = inputProfile
@@ -158,6 +209,7 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
         self.toneCurve = toneCurve
         self.colorMixer = colorMixer
         self.pointColor = pointColor
+        self.effects = effects
         self.trimRange = trimRange
     }
 
@@ -170,6 +222,7 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
         case toneCurve
         case colorMixer
         case pointColor
+        case effects
         case trimRange
     }
 
@@ -185,6 +238,7 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
         self.toneCurve = try container.decodeIfPresent(ToneCurveSettings.self, forKey: .toneCurve) ?? .default
         self.colorMixer = try container.decodeIfPresent(PhotoColorMixerSettings.self, forKey: .colorMixer) ?? .default
         self.pointColor = try container.decodeIfPresent(PhotoPointColorSettings.self, forKey: .pointColor) ?? .default
+        self.effects = try container.decodeIfPresent(VideoEffectsSettings.self, forKey: .effects) ?? .default
         self.trimRange = try container.decodeIfPresent(VideoTrimRange.self, forKey: .trimRange) ?? .full
     }
 

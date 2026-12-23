@@ -187,6 +187,7 @@ struct DevelopRatingPanelView: View {
 struct GradingControlsDeckView: View {
     private enum VideoDeckMode: String, CaseIterable, Identifiable {
         case lut
+        case filter
         case grade
         case trim
         case rating
@@ -196,6 +197,7 @@ struct GradingControlsDeckView: View {
         var title: String {
             switch self {
             case .lut: return "LUT"
+            case .filter: return "滤镜"
             case .grade: return "调色"
             case .trim: return "剪辑"
             case .rating: return "评分"
@@ -205,6 +207,7 @@ struct GradingControlsDeckView: View {
         var icon: String {
             switch self {
             case .lut: return "cube.transparent"
+            case .filter: return "camera.filters"
             case .grade: return "slider.horizontal.3"
             case .trim: return "scissors"
             case .rating: return "star.fill"
@@ -214,11 +217,14 @@ struct GradingControlsDeckView: View {
 
     let grade: MobileGradeConfiguration
     @Binding var selectedParameter: GradeParameter
-    @Binding var selectedGradeSubTab: PhotoGradeSubTab
+    @Binding var selectedGradeSubTab: VideoGradeSubTab
     @Binding var selectedCurveChannel: ToneCurveChannel
     @Binding var selectedHSLBand: HSLColorBand
     @Binding var selectedPointColorID: UUID?
     let importedLUTs: [ImportedVideoLUT]
+    let userVideoPresets: [VideoFilmLookPreset]
+    let videoFilterThumbnails: [String: UIImage]
+    let videoHistogram: [Float]
     let rating: Int
     let durationSeconds: Double
     let currentTimeSeconds: Double
@@ -241,7 +247,7 @@ struct GradingControlsDeckView: View {
     let onChangeValue: (Double) -> Void
     let onResetSelected: () -> Void
     let onResetAll: () -> Void
-    let onSelectGradeSubTab: (PhotoGradeSubTab) -> Void
+    let onSelectGradeSubTab: (VideoGradeSubTab) -> Void
     let onChangeToneCurve: (ToneCurveSettings) -> Void
     let onChangeColorMixer: (PhotoColorMixerSettings) -> Void
     let onChangePointColor: (PhotoPointColorSettings) -> Void
@@ -251,6 +257,9 @@ struct GradingControlsDeckView: View {
     let onDeletePointColorSwatch: (UUID) -> Void
     let onResetPointColor: () -> Void
     let onCommitColorTools: () -> Void
+    let onUpdateEffects: ((inout VideoEffectsSettings) -> Void) -> Void
+    let onResetEffects: () -> Void
+    let onCommitEffects: () -> Void
     let onLoadTrimFilmstrip: () -> Void
     let onTogglePlay: () -> Void
     let onUpdateTrimRange: (Double, Double, Double?) -> Void
@@ -265,11 +274,21 @@ struct GradingControlsDeckView: View {
     let filmLookIntensity: Double
     let filmLookPreserveBalance: Bool
     let onSelectFilmLook: (VideoFilmLookPreset) -> Void
+    let onClearFilmLook: () -> Void
     let onChangeFilmLookIntensity: (Double) -> Void
     let onToggleFilmLookPreserveBalance: () -> Void
+    let onSaveCustomVideoPreset: (String) -> Void
+    let onRenameCustomVideoPreset: (UUID, String) -> Void
+    let onDeleteCustomVideoPreset: (UUID) -> Void
+    let onEnsureVideoFilterThumbnails: () -> Void
     let onOpenSmartGrade: () -> Void
 
     @State private var activeMode: VideoDeckMode = .lut
+    @State private var selectedFilterCategory: VideoFilmLookCategory? = nil
+    @State private var isShowingSavePresetAlert: Bool = false
+    @State private var newPresetNameInput: String = ""
+    @State private var renamingPreset: VideoFilmLookPreset? = nil
+    @State private var renamePresetInput: String = ""
     @Namespace private var videoDeckModeNamespace
     @Namespace private var videoGradeSubTabNamespace
 
@@ -278,7 +297,11 @@ struct GradingControlsDeckView: View {
     }
 
     private var hasAnyLUTChange: Bool {
-        grade.inputProfile != .off || grade.lookPresetID != nil || activeFilmLookID != nil
+        grade.inputProfile != .off || grade.lookPresetID != nil
+    }
+
+    private var hasAnyFilterChange: Bool {
+        activeFilmLookID != nil
     }
 
     private var isVideoTrimmed: Bool {
@@ -290,12 +313,20 @@ struct GradingControlsDeckView: View {
             || grade.toneCurve != .default
             || grade.colorMixer != .default
             || grade.pointColor != .default
+            || !grade.effects.isDefault
         return [
             DevelopToolbarItem(
                 id: VideoDeckMode.lut.rawValue,
                 title: "LUT",
                 icon: "cube.transparent",
                 isModified: hasAnyLUTChange,
+                isDisabled: !isEnabled
+            ),
+            DevelopToolbarItem(
+                id: VideoDeckMode.filter.rawValue,
+                title: "滤镜",
+                icon: "camera.filters",
+                isModified: hasAnyFilterChange,
                 isDisabled: !isEnabled
             ),
             DevelopToolbarItem(
@@ -326,6 +357,9 @@ struct GradingControlsDeckView: View {
     private func selectVideoDeckMode(_ mode: VideoDeckMode) {
         withAnimation(.developPanelSpring) {
             activeMode = mode
+        }
+        if mode == .filter {
+            onEnsureVideoFilterThumbnails()
         }
         if mode == .trim {
             onLoadTrimFilmstrip()
@@ -390,6 +424,16 @@ struct GradingControlsDeckView: View {
                                     .foregroundStyle(hasAnyLUTChange ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
                             }
                             .disabled(!isEnabled || !hasAnyLUTChange)
+                        } else if activeMode == .filter {
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                onClearFilmLook()
+                            } label: {
+                                Label("清除滤镜", systemImage: "arrow.counterclockwise")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(hasAnyFilterChange ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                            }
+                            .disabled(!isEnabled || !hasAnyFilterChange)
                         } else if activeMode == .grade && selectedGradeSubTab == .basic {
                             Button {
                                 onResetAll()
@@ -399,6 +443,16 @@ struct GradingControlsDeckView: View {
                                     .foregroundStyle(!grade.basic.isDefault ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
                             }
                             .disabled(!isEnabled || grade.basic.isDefault)
+                        } else if activeMode == .grade && selectedGradeSubTab == .effects {
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                onResetEffects()
+                            } label: {
+                                Label("重置特效", systemImage: "arrow.counterclockwise")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(!grade.effects.isDefault ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                            }
+                            .disabled(!isEnabled || grade.effects.isDefault)
                         } else if activeMode == .trim {
                             Button {
                                 onResetTrimRange()
@@ -415,6 +469,9 @@ struct GradingControlsDeckView: View {
                     switch activeMode {
                     case .lut:
                         videoLUTContent
+                            .transition(.opacity)
+                    case .filter:
+                        videoFilterContent
                             .transition(.opacity)
                     case .grade:
                         videoGradingContent
@@ -468,6 +525,32 @@ struct GradingControlsDeckView: View {
                 .transition(.opacity)
             }
         }
+        .alert("保存为视频预设", isPresented: $isShowingSavePresetAlert) {
+            TextField("输入预设名称", text: $newPresetNameInput)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                onSaveCustomVideoPreset(newPresetNameInput)
+                newPresetNameInput = ""
+            }
+        } message: {
+            Text("将当前调色参数（含曲线、混色器及黑柔/颗粒/暗角特效）保存为我的视频预设")
+        }
+        .alert(
+            "重命名预设",
+            isPresented: Binding(
+                get: { renamingPreset != nil },
+                set: { if !$0 { renamingPreset = nil } }
+            )
+        ) {
+            TextField("新名称", text: $renamePresetInput)
+            Button("取消", role: .cancel) { renamingPreset = nil }
+            Button("确定") {
+                if let preset = renamingPreset {
+                    onRenameCustomVideoPreset(preset.id, renamePresetInput)
+                }
+                renamingPreset = nil
+            }
+        }
         .padding(.horizontal, 10)
         .padding(.top, isDrawerExpanded ? 4 : 2)
         .padding(.bottom, isDrawerExpanded ? 10 : 2)
@@ -481,7 +564,7 @@ struct GradingControlsDeckView: View {
 
     private var videoLUTContent: some View {
         VStack(spacing: 10) {
-            // Row 0: Smart Auto-Grade & Balance-Preserve Toggle
+            // Row 0: Smart Auto-Grade & Technical LUT Hint
             HStack(spacing: 8) {
                 Button {
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -497,33 +580,11 @@ struct GradingControlsDeckView: View {
                 .buttonStyle(.plain)
                 .disabled(!isEnabled)
 
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    onToggleFilmLookPreserveBalance()
-                } label: {
-                    Label(
-                        filmLookPreserveBalance ? "保留平衡" : "覆盖平衡",
-                        systemImage: filmLookPreserveBalance ? "lock.fill" : "lock.open"
-                    )
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(filmLookPreserveBalance ? VeyoTheme.accent : VeyoTheme.textSecondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(
-                        filmLookPreserveBalance ? VeyoTheme.accent.opacity(0.14) : VeyoTheme.controlSurface,
-                        in: Capsule()
-                    )
-                    .overlay(
-                        Capsule().stroke(
-                            filmLookPreserveBalance ? VeyoTheme.accent.opacity(0.6) : VeyoTheme.border,
-                            lineWidth: 1
-                        )
-                    )
-                }
-                .buttonStyle(.plain)
-                .disabled(!isEnabled)
-
                 Spacer()
+
+                Text("色彩空间还原 / 3D LUT")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(VeyoTheme.textMuted)
             }
 
             // Row 1: Technical CST One-Tap Profile Switcher
@@ -551,11 +612,11 @@ struct GradingControlsDeckView: View {
                 }
             }
 
-            // Row 2: Style Look & Custom .cube LUT Horizontal Card Strip
+            // Row 2: Technical .cube 3D LUT Horizontal Card Strip
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    // None / No Look card
-                    let isNoneSelected = grade.lookPresetID == nil && activeFilmLookID == nil
+                    // None / No LUT card
+                    let isNoneSelected = grade.lookPresetID == nil
                     Button {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         onSelectLookPreset(nil)
@@ -564,12 +625,12 @@ struct GradingControlsDeckView: View {
                             Image(systemName: "slash.circle")
                                 .font(.system(size: 16, weight: .semibold))
                                 .foregroundStyle(isNoneSelected ? VeyoTheme.accent : VeyoTheme.textSecondary)
-                            Text("无风格")
+                            Text("无 LUT")
                                 .font(.caption2.weight(isNoneSelected ? .semibold : .medium))
                                 .foregroundStyle(isNoneSelected ? VeyoTheme.textPrimary : VeyoTheme.textSecondary)
                                 .lineLimit(1)
                         }
-                        .frame(width: 68, height: 54)
+                        .frame(width: 72, height: 54)
                         .background(
                             isNoneSelected ? VeyoTheme.accent.opacity(0.14) : VeyoTheme.controlSurface,
                             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -581,93 +642,6 @@ struct GradingControlsDeckView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(!isEnabled)
-
-                    // 6 Modern Parametric Film Looks (macOS Parity)
-                    ForEach(VideoFilmLookPreset.builtInPresets) { preset in
-                        let isSelected = activeFilmLookID == preset.id
-                        let swatchColors = preset.swatchHexes.map { Color(hex: $0) }
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            onSelectFilmLook(preset)
-                        } label: {
-                            VStack(spacing: 5) {
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .fill(
-                                        LinearGradient(
-                                            colors: swatchColors.isEmpty ? [VeyoTheme.accent] : swatchColors,
-                                            startPoint: .leading,
-                                            endPoint: .trailing
-                                        )
-                                    )
-                                    .frame(width: 60, height: 18)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                            .stroke(VeyoTheme.border.opacity(0.8), lineWidth: 0.75)
-                                    )
-
-                                Text(preset.name)
-                                    .font(.caption2.weight(isSelected ? .semibold : .medium))
-                                    .foregroundStyle(isSelected ? VeyoTheme.textPrimary : VeyoTheme.textSecondary)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.72)
-                                    .padding(.horizontal, 4)
-                            }
-                            .frame(width: 82, height: 54)
-                            .background(
-                                isSelected ? VeyoTheme.accent.opacity(0.14) : VeyoTheme.controlSurface,
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .stroke(isSelected ? VeyoTheme.accent : VeyoTheme.border, lineWidth: isSelected ? 1.5 : 1)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!isEnabled)
-                    }
-
-                    // 5 Built-in Cinema Looks
-                    ForEach(VideoBuiltInLook.allCases) { look in
-                        let isSelected = grade.lookPresetID == look.id
-                        let swatch = look.swatchHexPair
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            onSelectLookPreset(look.id)
-                        } label: {
-                            VStack(spacing: 5) {
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .fill(
-                                        LinearGradient(
-                                            colors: [Color(hex: swatch.0), Color(hex: swatch.1)],
-                                            startPoint: .leading,
-                                            endPoint: .trailing
-                                        )
-                                    )
-                                    .frame(width: 52, height: 18)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                            .stroke(VeyoTheme.border.opacity(0.8), lineWidth: 0.75)
-                                    )
-
-                                Text(look.displayName)
-                                    .font(.caption2.weight(isSelected ? .semibold : .medium))
-                                    .foregroundStyle(isSelected ? VeyoTheme.textPrimary : VeyoTheme.textSecondary)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.8)
-                            }
-                            .frame(width: 72, height: 54)
-                            .background(
-                                isSelected ? VeyoTheme.accent.opacity(0.14) : VeyoTheme.controlSurface,
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .stroke(isSelected ? VeyoTheme.accent : VeyoTheme.border, lineWidth: isSelected ? 1.5 : 1)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!isEnabled)
-                    }
 
                     // User-Imported .cube 3D LUTs (long-press context menu to delete)
                     ForEach(importedLUTs) { lut in
@@ -692,7 +666,7 @@ struct GradingControlsDeckView: View {
                                     .truncationMode(.tail)
                                     .padding(.horizontal, 5)
                             }
-                            .frame(width: 76, height: 54)
+                            .frame(width: 82, height: 54)
                             .background(
                                 isSelected ? VeyoTheme.accent.opacity(0.14) : VeyoTheme.controlSurface,
                                 in: RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -726,7 +700,7 @@ struct GradingControlsDeckView: View {
                                 .foregroundStyle(VeyoTheme.textPrimary)
                                 .lineLimit(1)
                         }
-                        .frame(width: 74, height: 54)
+                        .frame(width: 78, height: 54)
                         .background(
                             VeyoTheme.canvas.opacity(0.55),
                             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -741,40 +715,32 @@ struct GradingControlsDeckView: View {
                 .padding(.horizontal, 2)
             }
 
-            // Row 3: Film Look / LUT Intensity Slider (0%–100%), always rendered to keep drawer height fixed
-            let hasActiveFilmLook = activeFilmLookID != nil
-            let hasActiveLook = hasActiveFilmLook || grade.lookPresetID != nil
-            let activeIntensity = hasActiveFilmLook ? filmLookIntensity : grade.lutIntensity
+            // Row 3: Technical LUT Intensity Slider (0%–100%)
+            let hasActiveLUT = grade.lookPresetID != nil
             VStack(spacing: 4) {
                 HStack {
-                    Text(hasActiveFilmLook ? "风格强度" : "LUT 强度")
+                    Text("LUT 强度")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(VeyoTheme.textPrimary)
 
                     Spacer()
 
-                    Text("\(Int((activeIntensity * 100).rounded()))%")
+                    Text("\(Int((grade.lutIntensity * 100).rounded()))%")
                         .font(.system(size: 13, weight: .semibold, design: .monospaced))
                         .monospacedDigit()
-                        .foregroundStyle(hasActiveLook ? VeyoTheme.accent : VeyoTheme.textMuted)
+                        .foregroundStyle(hasActiveLUT ? VeyoTheme.accent : VeyoTheme.textMuted)
                 }
 
                 VeyoPrecisionSlider(
                     value: Binding(
-                        get: { hasActiveFilmLook ? filmLookIntensity : grade.lutIntensity },
-                        set: { newVal in
-                            if hasActiveFilmLook {
-                                onChangeFilmLookIntensity(newVal)
-                            } else {
-                                onChangeLUTIntensity(newVal)
-                            }
-                        }
+                        get: { grade.lutIntensity },
+                        set: { onChangeLUTIntensity($0) }
                     ),
                     range: 0.0...1.0,
                     step: 0.01,
                     showsTicks: false
                 )
-                .disabled(!isEnabled || !hasActiveLook)
+                .disabled(!isEnabled || !hasActiveLUT)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -783,16 +749,290 @@ struct GradingControlsDeckView: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .stroke(VeyoTheme.border, lineWidth: 1)
             )
-            .opacity(hasActiveLook ? 1.0 : 0.3)
-            .disabled(!isEnabled || !hasActiveLook)
+            .opacity(hasActiveLUT ? 1.0 : 0.3)
+            .disabled(!isEnabled || !hasActiveLUT)
         }
+    }
+
+    private var filteredVideoPresets: [VideoFilmLookPreset] {
+        let allPresets = userVideoPresets + VideoFilmLookPreset.builtInPresets
+        guard let category = selectedFilterCategory else {
+            return VideoFilmLookPreset.builtInPresets + userVideoPresets
+        }
+        if category == .custom {
+            return userVideoPresets
+        }
+        return allPresets.filter { $0.category == category }
+    }
+
+    private var videoFilterContent: some View {
+        VStack(spacing: 10) {
+            // Row 0: Category Filter Pills (全部 / 胶片 / 日系人像 / 电影 / 日常 / 黑白 / 我的预设)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    filterCategoryPill(title: "全部", isSelected: selectedFilterCategory == nil) {
+                        selectedFilterCategory = nil
+                    }
+                    ForEach(VideoFilmLookCategory.allCases) { category in
+                        filterCategoryPill(
+                            title: category.displayName,
+                            isSelected: selectedFilterCategory == category
+                        ) {
+                            selectedFilterCategory = category
+                        }
+                    }
+                }
+                .padding(.horizontal, 2)
+            }
+
+            // Row 1: Preserve Balance Toggle + Save Custom Preset Action
+            HStack(spacing: 8) {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onToggleFilmLookPreserveBalance()
+                } label: {
+                    Label(
+                        filmLookPreserveBalance ? "保留平衡" : "覆盖平衡",
+                        systemImage: filmLookPreserveBalance ? "lock.fill" : "lock.open"
+                    )
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(filmLookPreserveBalance ? VeyoTheme.accent : VeyoTheme.textSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        filmLookPreserveBalance ? VeyoTheme.accent.opacity(0.14) : VeyoTheme.controlSurface,
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule().stroke(
+                            filmLookPreserveBalance ? VeyoTheme.accent.opacity(0.6) : VeyoTheme.border,
+                            lineWidth: 1
+                        )
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(!isEnabled)
+
+                Spacer()
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    newPresetNameInput = ""
+                    isShowingSavePresetAlert = true
+                } label: {
+                    Label("保存预设", systemImage: "plus.circle.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(VeyoTheme.accent.opacity(0.14), in: Capsule())
+                        .overlay(Capsule().stroke(VeyoTheme.accent.opacity(0.5), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(!isEnabled)
+            }
+
+            // Row 2: Live Video Frame Thumbnail Strip
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    // None / Original card
+                    let isNoneSelected = activeFilmLookID == nil
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        onClearFilmLook()
+                    } label: {
+                        videoFilterThumbnailCard(
+                            title: "无滤镜",
+                            thumbnail: videoFilterThumbnails["none"],
+                            swatchHexes: [],
+                            isSelected: isNoneSelected,
+                            isNoneCard: true,
+                            isCustom: false
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!isEnabled)
+
+                    if selectedFilterCategory == .custom && userVideoPresets.isEmpty {
+                        VStack(spacing: 4) {
+                            Image(systemName: "bookmark.slash")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(VeyoTheme.textMuted)
+                            Text("点击右上角保存当前调色")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(VeyoTheme.textMuted)
+                        }
+                        .frame(width: 150, height: 78)
+                        .background(VeyoTheme.canvas.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(VeyoTheme.border, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                        )
+                    } else {
+                        ForEach(filteredVideoPresets) { preset in
+                            let isSelected = activeFilmLookID == preset.id
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                onSelectFilmLook(preset)
+                            } label: {
+                                videoFilterThumbnailCard(
+                                    title: preset.name,
+                                    thumbnail: videoFilterThumbnails[preset.id.uuidString],
+                                    swatchHexes: preset.swatchHexes,
+                                    isSelected: isSelected,
+                                    isNoneCard: false,
+                                    isCustom: !preset.isBuiltIn
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!isEnabled)
+                            .contextMenu {
+                                if !preset.isBuiltIn {
+                                    Button {
+                                        renamePresetInput = preset.name
+                                        renamingPreset = preset
+                                    } label: {
+                                        Label("重命名", systemImage: "pencil")
+                                    }
+                                    Button(role: .destructive) {
+                                        onDeleteCustomVideoPreset(preset.id)
+                                    } label: {
+                                        Label("删除预设", systemImage: "trash")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 2)
+            }
+
+            // Row 3: Filter Intensity Slider (0%–100%)
+            let hasActiveFilter = activeFilmLookID != nil
+            VStack(spacing: 4) {
+                HStack {
+                    Text("滤镜强度")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+
+                    Spacer()
+
+                    Text("\(Int((filmLookIntensity * 100).rounded()))%")
+                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(hasActiveFilter ? VeyoTheme.accent : VeyoTheme.textMuted)
+                }
+
+                VeyoPrecisionSlider(
+                    value: Binding(
+                        get: { filmLookIntensity },
+                        set: { onChangeFilmLookIntensity($0) }
+                    ),
+                    range: 0.0...1.0,
+                    step: 0.01,
+                    showsTicks: false
+                )
+                .disabled(!isEnabled || !hasActiveFilter)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(VeyoTheme.canvas.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(VeyoTheme.border, lineWidth: 1)
+            )
+            .opacity(hasActiveFilter ? 1.0 : 0.3)
+            .disabled(!isEnabled || !hasActiveFilter)
+        }
+        .onAppear {
+            onEnsureVideoFilterThumbnails()
+        }
+    }
+
+    private func filterCategoryPill(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            action()
+        } label: {
+            Text(title)
+                .font(.caption2.weight(isSelected ? .bold : .medium))
+                .foregroundStyle(isSelected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(isSelected ? VeyoTheme.activePill : VeyoTheme.controlSurface, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func videoFilterThumbnailCard(
+        title: String,
+        thumbnail: UIImage?,
+        swatchHexes: [String],
+        isSelected: Bool,
+        isNoneCard: Bool,
+        isCustom: Bool
+    ) -> some View {
+        let swatchColors = swatchHexes.map { Color(hex: $0) }
+        return ZStack(alignment: .bottom) {
+            Group {
+                if let thumbnail {
+                    Image(uiImage: thumbnail)
+                        .resizable()
+                        .scaledToFill()
+                } else if isNoneCard {
+                    ZStack {
+                        VeyoTheme.controlSurface
+                        Image(systemName: "slash.circle")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(isSelected ? VeyoTheme.accent : VeyoTheme.textSecondary)
+                            .offset(y: -8)
+                    }
+                } else {
+                    LinearGradient(
+                        colors: swatchColors.isEmpty ? [VeyoTheme.controlSurface, VeyoTheme.canvas] : swatchColors,
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                }
+            }
+            .frame(width: 72, height: 78)
+            .clipped()
+
+            LinearGradient(
+                colors: [Color.clear, Color.black.opacity(0.78)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 30)
+
+            HStack(spacing: 2) {
+                if isCustom {
+                    Image(systemName: "person.fill")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(VeyoTheme.accent)
+                }
+                Text(title)
+                    .font(.system(size: 10, weight: isSelected ? .bold : .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
+            }
+            .padding(.horizontal, 4)
+            .padding(.bottom, 5)
+        }
+        .frame(width: 72, height: 78)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(isSelected ? VeyoTheme.accent : VeyoTheme.border, lineWidth: isSelected ? 2 : 1)
+        )
     }
 
     private var videoGradingContent: some View {
         VStack(spacing: 10) {
-            // Sub-tab switcher: 基础 | 曲线 | 混色器
+            // Sub-tab switcher: 基础 | 曲线 | 混色器 | 特效
             HStack(spacing: 4) {
-                ForEach(PhotoGradeSubTab.allCases) { tab in
+                ForEach(VideoGradeSubTab.allCases) { tab in
                     let isSelected = selectedGradeSubTab == tab
                     Button {
                         withAnimation(.developPanelSpring) {
@@ -830,7 +1070,7 @@ struct GradingControlsDeckView: View {
                         set: { onChangeToneCurve($0) }
                     ),
                     activeChannel: $selectedCurveChannel,
-                    histogram: [],
+                    histogram: videoHistogram,
                     onCommit: onCommitColorTools
                 )
                 .disabled(!isEnabled)
@@ -858,7 +1098,99 @@ struct GradingControlsDeckView: View {
                 )
                 .disabled(!isEnabled)
                 .transition(.opacity)
+            case .effects:
+                videoEffectsContent
+                    .transition(.opacity)
             }
+        }
+    }
+
+    private var videoEffectsContent: some View {
+        VStack(spacing: 10) {
+            // 1. 黑柔高光 (Black Mist Bloom)
+            videoEffectSliderRow(
+                title: "黑柔高光",
+                icon: "sun.haze.fill",
+                valueText: "\(Int(grade.effects.bloom.rounded()))",
+                isModified: grade.effects.bloom > 0.5,
+                value: Binding(
+                    get: { grade.effects.bloom },
+                    set: { val in onUpdateEffects { $0.bloom = val } }
+                ),
+                range: 0...100,
+                step: 1
+            )
+
+            // 2. 胶片颗粒 (Organic Film Grain)
+            videoEffectSliderRow(
+                title: "胶片颗粒",
+                icon: "circle.dotted",
+                valueText: "\(Int(grade.effects.grain.rounded()))",
+                isModified: grade.effects.grain > 0.5,
+                value: Binding(
+                    get: { grade.effects.grain },
+                    set: { val in onUpdateEffects { $0.grain = val } }
+                ),
+                range: 0...100,
+                step: 1
+            )
+
+            // 3. 暗角 / 防暗角 (Bidirectional Vignette)
+            let vigVal = Int(grade.effects.vignette.rounded())
+            let vigLabel = vigVal < 0 ? "暗角 \(vigVal)" : (vigVal > 0 ? "去暗角 +\(vigVal)" : "0")
+            videoEffectSliderRow(
+                title: "暗角 / 防暗角",
+                icon: "camera.aperture",
+                valueText: vigLabel,
+                isModified: abs(grade.effects.vignette) > 0.5,
+                value: Binding(
+                    get: { grade.effects.vignette },
+                    set: { val in onUpdateEffects { $0.vignette = val } }
+                ),
+                range: -100...100,
+                step: 1
+            )
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(VeyoTheme.canvas.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(VeyoTheme.border, lineWidth: 1)
+        )
+        .disabled(!isEnabled)
+    }
+
+    private func videoEffectSliderRow(
+        title: String,
+        icon: String,
+        valueText: String,
+        isModified: Bool,
+        value: Binding<Double>,
+        range: ClosedRange<Double>,
+        step: Double
+    ) -> some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isModified ? VeyoTheme.accent : VeyoTheme.textSecondary)
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.textPrimary)
+                Spacer()
+                Text(valueText)
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(isModified ? VeyoTheme.accent : VeyoTheme.textMuted)
+            }
+
+            VeyoPrecisionSlider(
+                value: value,
+                range: range,
+                step: step,
+                showsTicks: false
+            )
         }
     }
 

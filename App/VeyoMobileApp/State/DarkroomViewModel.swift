@@ -122,7 +122,7 @@ public final class DarkroomViewModel {
 
     public var grade: MobileGradeConfiguration = .default
     public var selectedParameter: GradeParameter = .exposure
-    public var selectedVideoGradeSubTab: PhotoGradeSubTab = .basic
+    public var selectedVideoGradeSubTab: VideoGradeSubTab = .basic
     public var selectedVideoCurveChannel: ToneCurveChannel = .rgb
     public var selectedVideoHSLBand: HSLColorBand = .red
     public var selectedVideoPointColorID: UUID?
@@ -135,6 +135,10 @@ public final class DarkroomViewModel {
     public var activeVideoFilmLookID: UUID? = nil
     public var videoFilmLookIntensity: Double = 0.85
     public var videoFilmLookPreserveBalance: Bool = true
+    public var userVideoPresets: [VideoFilmLookPreset] = []
+    public var videoFilterThumbnails: [String: UIImage] = [:]
+    public var videoFilterThumbnailsClipID: UUID? = nil
+    public var activeVideoHistogram: [Float] = []
     public var isVideoSmartGradeSheetPresented: Bool = false
     public var isAnalyzingVideoSmartGrade: Bool = false
     public var videoSmartGradeAnalysis: VideoSmartGradeAnalysis? = nil
@@ -320,6 +324,9 @@ public final class DarkroomViewModel {
     private var smartEnhanceDidCommit: Bool = false
     private var smartEnhanceClipID: UUID?
     private var videoFilmLookBaselineGrade: MobileGradeConfiguration?
+    private var videoFilterThumbTask: Task<Void, Never>?
+    private var videoFilterThumbSignature: String?
+    private var videoHistogramTask: Task<Void, Never>?
     private var videoSmartGradeTask: Task<Void, Never>?
     private var videoSmartGradeBaselineGrade: MobileGradeConfiguration?
     private var videoSmartGradeClipID: UUID?
@@ -354,6 +361,7 @@ public final class DarkroomViewModel {
         self.exportPreset = savedExport.videoExportPreset
         self.userPresets = PhotoPresetStore.loadUserPresets()
         self.importedVideoLUTs = VideoLUTStore.loadImportedLUTs()
+        self.userVideoPresets = VideoPresetStore.loadUserPresets()
         refreshProjectsList()
         lanSync.onProjectsDidUpdate = { [weak self] in
             self?.handleRemoteProjectsDidUpdate()
@@ -868,6 +876,10 @@ public final class DarkroomViewModel {
         probeTask = nil
         neighborPreloadTask?.cancel()
         neighborPreloadTask = nil
+        videoFilterThumbTask?.cancel()
+        videoFilterThumbTask = nil
+        videoHistogramTask?.cancel()
+        videoHistogramTask = nil
         activeDevelopLoadTask?.cancel()
         activeDevelopLoadTask = nil
         presetThumbTask?.cancel()
@@ -949,6 +961,10 @@ public final class DarkroomViewModel {
         resetVideoSmartGradeState(revertIfNeeded: false)
         activeVideoFilmLookID = nil
         videoFilmLookBaselineGrade = nil
+        videoFilterThumbnails.removeAll()
+        videoFilterThumbnailsClipID = nil
+        videoFilterThumbSignature = nil
+        activeVideoHistogram = []
         isTransitioningVideoFrame = false
         gradesByClipID.removeAll()
         photoGradesByClipID.removeAll()
@@ -1858,6 +1874,14 @@ public final class DarkroomViewModel {
         resetVideoSmartGradeState(revertIfNeeded: true)
         activeVideoFilmLookID = nil
         videoFilmLookBaselineGrade = nil
+        videoFilterThumbTask?.cancel()
+        videoFilterThumbTask = nil
+        videoFilterThumbnails.removeAll()
+        videoFilterThumbnailsClipID = nil
+        videoFilterThumbSignature = nil
+        videoHistogramTask?.cancel()
+        videoHistogramTask = nil
+        activeVideoHistogram = []
         activeTab = .develop
 
         if item.assetType == .photo {
@@ -3093,6 +3117,8 @@ public final class DarkroomViewModel {
         if let selectedClipID { gradesByClipID[selectedClipID] = grade }
         renderer?.updateGrade(grade)
         persistActiveProject()
+        generateVideoFilterThumbnailsIfNeeded(force: true)
+        refreshVideoHistogram(immediate: true)
     }
 
     public func updateSelectedParameterValue(_ newValue: Double) {
@@ -3100,6 +3126,9 @@ public final class DarkroomViewModel {
         if let selectedClipID { gradesByClipID[selectedClipID] = grade }
         renderer?.updateGrade(grade)
         persistActiveProject()
+        if selectedVideoGradeSubTab == .curve {
+            refreshVideoHistogram()
+        }
     }
 
     public func resetSelectedParameter() {
@@ -3107,6 +3136,9 @@ public final class DarkroomViewModel {
         if let selectedClipID { gradesByClipID[selectedClipID] = grade }
         renderer?.updateGrade(grade)
         persistActiveProject()
+        if selectedVideoGradeSubTab == .curve {
+            refreshVideoHistogram(immediate: true)
+        }
     }
 
     public func resetAllParameters() {
@@ -3114,12 +3146,18 @@ public final class DarkroomViewModel {
         if let selectedClipID { gradesByClipID[selectedClipID] = grade }
         renderer?.updateGrade(grade)
         persistActiveProject()
+        if selectedVideoGradeSubTab == .curve {
+            refreshVideoHistogram(immediate: true)
+        }
     }
 
-    // MARK: - Video Tone Curve, HSL Color Mixer & Point Color
+    // MARK: - Video Tone Curve, HSL Color Mixer, Point Color & Atmosphere Effects
 
-    public func setVideoGradeSubTab(_ tab: PhotoGradeSubTab) {
+    public func setVideoGradeSubTab(_ tab: VideoGradeSubTab) {
         selectedVideoGradeSubTab = tab
+        if tab == .curve {
+            refreshVideoHistogram(immediate: true)
+        }
         if tab != .mixer {
             if isSamplingVideoPointColor {
                 isSamplingVideoPointColor = false
@@ -3132,10 +3170,30 @@ public final class DarkroomViewModel {
         }
     }
 
+    public func updateVideoEffects(_ update: (inout VideoEffectsSettings) -> Void) {
+        update(&grade.effects)
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        renderer?.updateGrade(grade)
+        schedulePersistActiveProject()
+    }
+
+    public func resetVideoEffects() {
+        grade.effects.reset()
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        renderer?.updateGrade(grade)
+        persistActiveProject()
+    }
+
+    public func commitVideoEffects() {
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        persistActiveProject()
+    }
+
     public func setVideoToneCurve(_ curve: ToneCurveSettings) {
         grade.toneCurve = curve
         if let selectedClipID { gradesByClipID[selectedClipID] = grade }
         renderer?.updateGrade(grade)
+        refreshVideoHistogram()
     }
 
     public func setVideoColorMixer(_ mixer: PhotoColorMixerSettings) {
@@ -3257,16 +3315,6 @@ public final class DarkroomViewModel {
 
     public func setVideoLookPreset(_ presetID: String?) {
         let normalizedID = (presetID?.isEmpty == true) ? nil : presetID
-        let hadFilmLook = activeVideoFilmLookID != nil
-        activeVideoFilmLookID = nil
-        if hadFilmLook, let baseline = videoFilmLookBaselineGrade {
-            let preservedInput = grade.inputProfile
-            let preservedTrim = grade.trimRange
-            grade = baseline
-            grade.inputProfile = preservedInput
-            grade.trimRange = preservedTrim
-        }
-        videoFilmLookBaselineGrade = nil
         grade.lookPresetID = normalizedID
         if normalizedID != nil && grade.lutIntensity <= 1e-4 {
             grade.lutIntensity = 1.0
@@ -3277,6 +3325,8 @@ public final class DarkroomViewModel {
         if let selectedClipID { gradesByClipID[selectedClipID] = grade }
         renderer?.updateGrade(grade)
         persistActiveProject()
+        generateVideoFilterThumbnailsIfNeeded(force: true)
+        refreshVideoHistogram(immediate: true)
     }
 
     public func updateVideoLUTIntensity(_ newValue: Double) {
@@ -3285,32 +3335,23 @@ public final class DarkroomViewModel {
         if let selectedClipID { gradesByClipID[selectedClipID] = grade }
         renderer?.updateGrade(grade)
         schedulePersistActiveProject()
+        if selectedVideoGradeSubTab == .curve {
+            refreshVideoHistogram()
+        }
     }
 
     public func resetVideoLUT() {
-        let hadFilmLook = activeVideoFilmLookID != nil
-        activeVideoFilmLookID = nil
-        if hadFilmLook {
-            if let baseline = videoFilmLookBaselineGrade {
-                let preservedTrim = grade.trimRange
-                grade = baseline
-                grade.trimRange = preservedTrim
-            } else {
-                grade.basic = .default
-                grade.toneCurve = .default
-                grade.colorMixer = .default
-            }
-        }
-        videoFilmLookBaselineGrade = nil
         grade.inputProfile = .off
         grade.lookPresetID = nil
         grade.lutIntensity = 1.0
         if let selectedClipID { gradesByClipID[selectedClipID] = grade }
         renderer?.updateGrade(grade)
         persistActiveProject()
+        generateVideoFilterThumbnailsIfNeeded(force: true)
+        refreshVideoHistogram(immediate: true)
     }
 
-    // MARK: - Modern Film Look Presets & Video Smart Auto-Grade (macOS Parity)
+    // MARK: - Creative Video Filters, Custom Presets & Live Thumbnails
 
     public func applyVideoFilmLook(_ preset: VideoFilmLookPreset) {
         guard hasPlayableVideo else { return }
@@ -3320,6 +3361,8 @@ public final class DarkroomViewModel {
         let base = videoFilmLookBaselineGrade ?? grade
         var updatedBase = base
         updatedBase.inputProfile = grade.inputProfile
+        updatedBase.lookPresetID = grade.lookPresetID
+        updatedBase.lutIntensity = grade.lutIntensity
         updatedBase.trimRange = grade.trimRange
         updatedBase.pointColor = grade.pointColor
         videoFilmLookBaselineGrade = updatedBase
@@ -3334,16 +3377,51 @@ public final class DarkroomViewModel {
         if let selectedClipID { gradesByClipID[selectedClipID] = grade }
         renderer?.updateGrade(grade)
         persistActiveProject()
+        if selectedVideoGradeSubTab == .curve {
+            refreshVideoHistogram(immediate: true)
+        }
+    }
+
+    public func clearVideoFilmLook() {
+        guard hasPlayableVideo else { return }
+        let preservedInput = grade.inputProfile
+        let preservedLook = grade.lookPresetID
+        let preservedLUTIntensity = grade.lutIntensity
+        let preservedTrim = grade.trimRange
+        let preservedPointColor = grade.pointColor
+        if let baseline = videoFilmLookBaselineGrade {
+            grade = baseline
+        } else {
+            grade.basic = .default
+            grade.toneCurve = .default
+            grade.colorMixer = .default
+            grade.effects = .default
+        }
+        grade.inputProfile = preservedInput
+        grade.lookPresetID = preservedLook
+        grade.lutIntensity = preservedLUTIntensity
+        grade.trimRange = preservedTrim
+        grade.pointColor = preservedPointColor
+        activeVideoFilmLookID = nil
+        videoFilmLookBaselineGrade = nil
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        renderer?.updateGrade(grade)
+        persistActiveProject()
+        if selectedVideoGradeSubTab == .curve {
+            refreshVideoHistogram(immediate: true)
+        }
     }
 
     public func updateVideoFilmLookIntensity(_ newValue: Double) {
         let clamped = min(max(newValue, 0.0), 1.0)
         videoFilmLookIntensity = clamped
         guard let activeID = activeVideoFilmLookID,
-              let preset = VideoFilmLookPreset.preset(id: activeID) else { return }
+              let preset = VideoFilmLookPreset.preset(id: activeID, userPresets: userVideoPresets) else { return }
         let base = videoFilmLookBaselineGrade ?? grade
         var updatedBase = base
         updatedBase.inputProfile = grade.inputProfile
+        updatedBase.lookPresetID = grade.lookPresetID
+        updatedBase.lutIntensity = grade.lutIntensity
         updatedBase.trimRange = grade.trimRange
         updatedBase.pointColor = grade.pointColor
         grade = preset.apply(
@@ -3354,15 +3432,20 @@ public final class DarkroomViewModel {
         if let selectedClipID { gradesByClipID[selectedClipID] = grade }
         renderer?.updateGrade(grade)
         schedulePersistActiveProject()
+        if selectedVideoGradeSubTab == .curve {
+            refreshVideoHistogram()
+        }
     }
 
     public func toggleVideoFilmLookPreserveBalance() {
         videoFilmLookPreserveBalance.toggle()
         guard let activeID = activeVideoFilmLookID,
-              let preset = VideoFilmLookPreset.preset(id: activeID) else { return }
+              let preset = VideoFilmLookPreset.preset(id: activeID, userPresets: userVideoPresets) else { return }
         let base = videoFilmLookBaselineGrade ?? grade
         var updatedBase = base
         updatedBase.inputProfile = grade.inputProfile
+        updatedBase.lookPresetID = grade.lookPresetID
+        updatedBase.lutIntensity = grade.lutIntensity
         updatedBase.trimRange = grade.trimRange
         updatedBase.pointColor = grade.pointColor
         grade = preset.apply(
@@ -3373,6 +3456,117 @@ public final class DarkroomViewModel {
         if let selectedClipID { gradesByClipID[selectedClipID] = grade }
         renderer?.updateGrade(grade)
         persistActiveProject()
+    }
+
+    public func saveCurrentVideoGradeAsPreset(name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let newPreset = VideoFilmLookPreset(
+            id: UUID(),
+            name: trimmed,
+            category: .custom,
+            summary: "自定义视频预设",
+            swatchHexes: ["#23262B", "#8F96A3", "#E8E6E1"],
+            basic: grade.basic,
+            toneCurve: grade.toneCurve,
+            colorMixer: grade.colorMixer,
+            effects: grade.effects,
+            isBuiltIn: false
+        )
+        userVideoPresets.insert(newPreset, at: 0)
+        VideoPresetStore.saveUserPresets(userVideoPresets)
+        activeVideoFilmLookID = newPreset.id
+        videoFilmLookIntensity = 1.0
+        generateVideoFilterThumbnailsIfNeeded(force: true)
+        showToast("已保存视频预设「\(trimmed)」")
+    }
+
+    public func renameUserVideoPreset(id: UUID, newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let idx = userVideoPresets.firstIndex(where: { $0.id == id }) else { return }
+        let old = userVideoPresets[idx]
+        userVideoPresets[idx] = VideoFilmLookPreset(
+            id: old.id,
+            name: trimmed,
+            category: .custom,
+            summary: old.summary,
+            swatchHexes: old.swatchHexes,
+            basic: old.basic,
+            toneCurve: old.toneCurve,
+            colorMixer: old.colorMixer,
+            effects: old.effects,
+            isBuiltIn: false
+        )
+        VideoPresetStore.saveUserPresets(userVideoPresets)
+        showToast("已重命名为「\(trimmed)」")
+    }
+
+    public func deleteUserVideoPreset(id: UUID) {
+        guard let idx = userVideoPresets.firstIndex(where: { $0.id == id }) else { return }
+        let removed = userVideoPresets.remove(at: idx)
+        VideoPresetStore.saveUserPresets(userVideoPresets)
+        if activeVideoFilmLookID == id {
+            activeVideoFilmLookID = nil
+        }
+        videoFilterThumbnails.removeValue(forKey: id.uuidString)
+        showToast("已删除预设「\(removed.name)」")
+    }
+
+    public func generateVideoFilterThumbnailsIfNeeded(force: Bool = false) {
+        guard hasPlayableVideo, let clipID = selectedClipID, let renderer else { return }
+        let signature = "\(clipID.uuidString)|\(grade.inputProfile.rawValue)|\(grade.lookPresetID ?? "none")|\(userVideoPresets.map { $0.id.uuidString }.joined(separator: ","))"
+        if !force && videoFilterThumbSignature == signature && !videoFilterThumbnails.isEmpty {
+            return
+        }
+        videoFilterThumbSignature = signature
+        videoFilterThumbnailsClipID = clipID
+        videoFilterThumbTask?.cancel()
+
+        var baseGrade = MobileGradeConfiguration.default
+        baseGrade.inputProfile = grade.inputProfile
+        baseGrade.lookPresetID = grade.lookPresetID
+        baseGrade.lutIntensity = grade.lutIntensity
+        let allPresets = VideoFilmLookPreset.builtInPresets + userVideoPresets
+
+        videoFilterThumbTask = Task.detached(priority: .utility) { [weak self] in
+            if let noneCG = renderer.renderFilterThumbnailCGImage(for: baseGrade, maxLongEdge: 150) {
+                let img = UIImage(cgImage: noneCG)
+                await MainActor.run { [weak self] in
+                    guard let self, !Task.isCancelled, self.selectedClipID == clipID else { return }
+                    self.videoFilterThumbnails["none"] = img
+                }
+            }
+            for preset in allPresets {
+                if Task.isCancelled { return }
+                let previewGrade = preset.apply(to: baseGrade, intensity: 0.85, preserveBalance: false)
+                if let cg = renderer.renderFilterThumbnailCGImage(for: previewGrade, maxLongEdge: 150) {
+                    let img = UIImage(cgImage: cg)
+                    let key = preset.id.uuidString
+                    await MainActor.run { [weak self] in
+                        guard let self, !Task.isCancelled, self.selectedClipID == clipID else { return }
+                        self.videoFilterThumbnails[key] = img
+                    }
+                }
+            }
+        }
+    }
+
+    public func refreshVideoHistogram(immediate: Bool = false) {
+        guard hasPlayableVideo, let clipID = selectedClipID, let renderer else { return }
+        videoHistogramTask?.cancel()
+        videoHistogramTask = Task.detached(priority: .utility) { [weak self] in
+            if !immediate {
+                try? await Task.sleep(for: .milliseconds(45))
+            }
+            guard !Task.isCancelled else { return }
+            let bins = renderer.computeCurrentFrameLuminanceHistogram(bins: 64)
+            guard !Task.isCancelled, !bins.isEmpty else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.selectedClipID == clipID else { return }
+                self.activeVideoHistogram = bins
+            }
+        }
     }
 
     public func openVideoSmartGradeSheet() {

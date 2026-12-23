@@ -306,6 +306,9 @@ struct DarkroomRootView: View {
                 selectedHSLBand: $viewModel.selectedVideoHSLBand,
                 selectedPointColorID: $viewModel.selectedVideoPointColorID,
                 importedLUTs: viewModel.importedVideoLUTs,
+                userVideoPresets: viewModel.userVideoPresets,
+                videoFilterThumbnails: viewModel.videoFilterThumbnails,
+                videoHistogram: viewModel.activeVideoHistogram,
                 rating: viewModel.activeItemRating,
                 durationSeconds: viewModel.durationSeconds,
                 currentTimeSeconds: viewModel.currentTimeSeconds,
@@ -347,6 +350,9 @@ struct DarkroomRootView: View {
                 onDeletePointColorSwatch: { viewModel.deleteVideoPointColorSwatch(id: $0) },
                 onResetPointColor: { viewModel.resetAllVideoPointColor() },
                 onCommitColorTools: { viewModel.commitVideoColorTools() },
+                onUpdateEffects: { viewModel.updateVideoEffects($0) },
+                onResetEffects: { viewModel.resetVideoEffects() },
+                onCommitEffects: { viewModel.commitVideoEffects() },
                 onLoadTrimFilmstrip: { viewModel.ensureVideoTrimFilmstripLoaded() },
                 onTogglePlay: { viewModel.togglePlayPause() },
                 onUpdateTrimRange: { start, end, preview in
@@ -365,8 +371,13 @@ struct DarkroomRootView: View {
                 filmLookIntensity: viewModel.videoFilmLookIntensity,
                 filmLookPreserveBalance: viewModel.videoFilmLookPreserveBalance,
                 onSelectFilmLook: { viewModel.applyVideoFilmLook($0) },
+                onClearFilmLook: { viewModel.clearVideoFilmLook() },
                 onChangeFilmLookIntensity: { viewModel.updateVideoFilmLookIntensity($0) },
                 onToggleFilmLookPreserveBalance: { viewModel.toggleVideoFilmLookPreserveBalance() },
+                onSaveCustomVideoPreset: { viewModel.saveCurrentVideoGradeAsPreset(name: $0) },
+                onRenameCustomVideoPreset: { id, name in viewModel.renameUserVideoPreset(id: id, newName: name) },
+                onDeleteCustomVideoPreset: { viewModel.deleteUserVideoPreset(id: $0) },
+                onEnsureVideoFilterThumbnails: { viewModel.generateVideoFilterThumbnailsIfNeeded() },
                 onOpenSmartGrade: { viewModel.openVideoSmartGradeSheet() }
             )
             .padding(.horizontal, 12)

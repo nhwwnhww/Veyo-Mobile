@@ -955,23 +955,15 @@ struct WorkspaceTimelineView: View {
     }
 
     /// Redesigned right-side studio panel freed from navigation chrome:
-    /// Sticky transport + history header, hairline divider, contextual selection strip, and spacious adaptive tool grid.
+    /// Contextual selection strip + spacious adaptive tool grid on top,
+    /// with the transport & history bar docked at the bottom right above the timeline for natural thumb reach.
     private func landscapeRightInspectorPanel(rightWidth: CGFloat) -> some View {
         VStack(spacing: 0) {
-            // Sticky Studio Transport & History Header
-            landscapeRightTransportHeader
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-
-            Rectangle()
-                .fill(VeyoTheme.border.opacity(0.65))
-                .frame(height: 0.75)
-
             // Contextual Selection Strip (Clip / Audio / Text mode) + Quick Add / Done
             landscapeSelectionHeaderStrip
                 .padding(.horizontal, 10)
-                .padding(.top, 7)
-                .padding(.bottom, 5)
+                .padding(.top, 8)
+                .padding(.bottom, 6)
 
             // Main Tool Grid or Active Inline Parameter Bar
             Group {
@@ -996,7 +988,16 @@ struct WorkspaceTimelineView: View {
                 }
             }
             .padding(.horizontal, 8)
-            .padding(.bottom, 8)
+            .padding(.bottom, 6)
+
+            Rectangle()
+                .fill(VeyoTheme.border.opacity(0.65))
+                .frame(height: 0.75)
+
+            // Sticky Bottom Studio Transport & History Footer (docked above timeline)
+            landscapeRightTransportHeader
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
         }
         .frame(width: rightWidth)
         .frame(maxHeight: .infinity)

@@ -62,17 +62,47 @@ struct PhotoDevelopView: View {
     @Namespace private var maskSubTabNamespace
 
     var body: some View {
-        VStack(spacing: 8) {
-            photoHeader
-                .padding(.horizontal, 14)
+        GeometryReader { geo in
+            let isLandscape = geo.size.width > geo.size.height
+            Group {
+                if isLandscape {
+                    HStack(spacing: 10) {
+                        VStack(spacing: 6) {
+                            photoHeader(isLandscape: true)
+                            photoCanvas
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            photoCanvas
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(.horizontal, 12)
+                        ScrollView(.vertical, showsIndicators: false) {
+                            photoControlsDeck
+                        }
+                        .frame(width: min(356, max(296, geo.size.width * 0.39)))
+                        .frame(maxHeight: .infinity)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                } else {
+                    VStack(spacing: 8) {
+                        photoHeader(isLandscape: false)
+                            .padding(.horizontal, 14)
 
-            photoControlsDeck
-                .padding(.horizontal, 12)
-                .padding(.bottom, 6)
+                        photoCanvas
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .padding(.horizontal, 12)
+
+                        photoControlsDeck
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 6)
+                    }
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .onChange(of: isLandscape) { _, landscape in
+                if landscape && !viewModel.isDevelopDrawerExpanded {
+                    viewModel.setDevelopDrawerExpanded(true)
+                }
+            }
         }
         .onChange(of: viewModel.selectedClipID) { _, _ in
             zoomScale = 1.0
@@ -142,7 +172,7 @@ struct PhotoDevelopView: View {
 
     // MARK: - Header
 
-    private var photoHeader: some View {
+    private func photoHeader(isLandscape: Bool) -> some View {
         HStack(spacing: 8) {
             Button {
                 viewModel.switchTab(to: .mediaBin)
@@ -223,6 +253,33 @@ struct PhotoDevelopView: View {
                     .background(VeyoTheme.controlSurface, in: Circle())
             }
             .buttonStyle(.plain)
+
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                OrientationManager.shared.toggleManualLandscape(currentlyLandscape: isLandscape)
+            } label: {
+                Image(systemName: isLandscape ? "rectangle.portrait.rotate" : "rectangle.landscape.rotate")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(isLandscape ? VeyoTheme.accent : VeyoTheme.textSecondary)
+                    .frame(width: 26, height: 26)
+                    .background(VeyoTheme.controlSurface, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isLandscape ? "切换竖屏" : "切换横屏")
+
+            if isLandscape && viewModel.canExport {
+                Button {
+                    viewModel.prepareExportSheet()
+                } label: {
+                    Text("导出")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(VeyoTheme.onAccent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(VeyoTheme.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 

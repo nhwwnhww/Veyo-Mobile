@@ -1034,6 +1034,7 @@ public final class DarkroomViewModel {
             exportedPhotoURL = nil
         }
         activeProject = nil
+        syncOrientationLock()
 
         refreshProjectsList()
     }
@@ -1207,6 +1208,7 @@ public final class DarkroomViewModel {
             flushPendingPersist()
         }
         activeTab = tab
+        syncOrientationLock()
         if tab == .workspace || (tab == .export && activeProjectWorkflowMode == .video) {
             prepareWorkspaceOnEnter()
         } else if tab == .develop {
@@ -1285,16 +1287,18 @@ public final class DarkroomViewModel {
             renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
         }
         isFullscreenPreviewPresented = true
-        OrientationManager.shared.setAllowLandscape(true)
+        syncOrientationLock()
     }
 
     public func exitFullscreenPreview() {
-        guard isFullscreenPreviewPresented || OrientationManager.shared.allowedOrientations != .portrait else {
-            isFullscreenPreviewPresented = false
-            return
-        }
         isFullscreenPreviewPresented = false
-        OrientationManager.shared.setAllowLandscape(false)
+        syncOrientationLock()
+    }
+
+    public func syncOrientationLock() {
+        let allowLandscape = isFullscreenPreviewPresented
+            || (activeProject != nil && (activeTab == .develop || activeTab == .workspace))
+        OrientationManager.shared.setAllowLandscape(allowLandscape)
     }
 
     // MARK: - Media Bin Rating & Sorting
@@ -1890,6 +1894,7 @@ public final class DarkroomViewModel {
         videoHistogramTask = nil
         activeVideoHistogram = []
         activeTab = .develop
+        syncOrientationLock()
 
         if item.assetType == .photo {
             isTransitioningVideoFrame = false

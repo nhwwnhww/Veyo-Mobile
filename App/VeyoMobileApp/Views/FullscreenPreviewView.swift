@@ -41,7 +41,7 @@ struct FullscreenPreviewView: View {
         }
         .onDisappear {
             if !viewModel.isFullscreenPreviewPresented {
-                OrientationManager.shared.setAllowLandscape(false)
+                viewModel.syncOrientationLock()
             }
         }
     }

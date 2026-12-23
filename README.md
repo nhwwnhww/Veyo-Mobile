@@ -95,8 +95,9 @@ xcodegen generate
 ## 更新日志 (Changelog)
 
 ### Unreleased（v1.3.0 之后持续迭代）
-*Video Grading Overhaul, T1 Text Track, Batch Copy/Paste Grade & Cross-Device Parity*
+*Landscape Studio Editing, Video Grading Overhaul, T1 Text Track, Batch Copy/Paste Grade & Cross-Device Parity*
 
+- **Develop 与视频工作台横屏编辑 + 横屏全屏预览**：照片暗房与视频暗房支持横屏左右分栏工作台（左侧大画布 + 缩放时间线，右侧独立可滚动调色面板，自动隐藏顶栏最大化视野）；视频剪辑工作台支持横屏宽屏编辑布局（宽屏监视器 + 侧边操作区 + 通栏超宽时间线）与一键横屏全屏预览（含实时 `T1` 字幕叠加与悬浮播放条）；头部/播控条均内置一键旋屏按钮（无视系统竖屏方向锁直达横屏）。
 - **视频暗房全面重构（LUT/滤镜分离 + GPU 氛围特效 + 悬浮直方图）**：5-Tab 独立解耦 `LUT` 与 `滤镜`（12 款创意电影滤镜 + 实时视频帧缩略图 + 自定义视频预设保存/管理）；新增 GPU 氛围特效（黑柔高光 Bloom、胶片颗粒、暗角/防暗角）、Tone Curve 实时 64-bin 亮度直方图与预览区可拖拽缩放实时直方图，并与 macOS Veyo 完成 `bloom`/`grain`/`vignette` 全链路双向同步。
 - **照片与视频批量复制/粘贴调色**：暗房头部支持一键复制/粘贴当前照片或视频调色，Media Bin 多选栏支持批量粘贴调色（自动保留每张照片独立裁切/旋转与每段视频独立剪辑入出点）。
 - **视频工作台独立 `T1` 文字/字幕轨**：支持多条时间轴字幕、字号/颜色/位置/半透明底框调节、监视器画布实时预览与 CoreText 硬件导出烧录。

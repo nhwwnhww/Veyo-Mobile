@@ -24,6 +24,20 @@ public final class OrientationManager {
         }
     }
 
+    /// Manually flips between landscape and portrait even when iOS Control Center Rotation Lock is active.
+    public func toggleManualLandscape(currentlyLandscape: Bool) {
+        if !currentlyLandscape && allowedOrientations == .portrait {
+            setAllowLandscape(true)
+        }
+        let target: UIInterfaceOrientationMask = currentlyLandscape ? .portrait : .landscapeRight
+        for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+            for window in scene.windows {
+                notifySupportedOrientationsUpdated(from: window.rootViewController)
+            }
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
+        }
+    }
+
     private func notifySupportedOrientationsUpdated(from root: UIViewController?) {
         var current = root
         while let vc = current {

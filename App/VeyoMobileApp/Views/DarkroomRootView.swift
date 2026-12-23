@@ -198,79 +198,59 @@ struct DarkroomRootView: View {
     }
 
     private func projectWorkspace(project: VeyoProject) -> some View {
-        VStack(spacing: 8) {
-            TopBarInfoView(
-                projectName: project.name,
-                activeTab: Binding(
-                    get: { viewModel.activeTab },
-                    set: { viewModel.switchTab(to: $0) }
-                ),
-                availableTabs: viewModel.availableWorkspaceTabs,
-                itemCount: viewModel.mediaItems.count,
-                canExport: viewModel.canExport,
-                showSmartFilter: viewModel.activeTab == .mediaBin
-                    && (viewModel.activeProjectWorkflowMode == .photo || viewModel.mediaItems.contains { $0.assetType == .photo }),
-                onBackToProjects: {
-                    viewModel.closeActiveProject()
-                },
-                onImportFiles: {
-                    isPickingCompanionProxy = false
-                    isRelinkingFolder = false
-                    isImportingCubeLUT = false
-                    isShowingFileImporter = true
-                },
-                onImportPhotos: {
-                    isShowingPhotosPicker = true
-                },
-                onOpenSmartFilter: {
-                    isShowingSmartFilter = true
-                },
-                onExport: {
-                    viewModel.prepareExportSheet()
-                }
-            )
-            .padding(.horizontal, 14)
-            .padding(.top, 6)
+        GeometryReader { screenGeo in
+            let isLandscape = screenGeo.size.width > screenGeo.size.height
+            let hideTopBar = isLandscape && (viewModel.activeTab == .develop || viewModel.activeTab == .workspace)
 
-            switch viewModel.activeTab {
-            case .mediaBin:
-                MediaBinView(
-                    viewModel: viewModel,
-                    onImportFolderOrFiles: {
-                        isPickingCompanionProxy = false
-                        isRelinkingFolder = false
-                        isImportingCubeLUT = false
-                        isShowingFileImporter = true
-                    },
-                    onImportPhotos: {
-                        isShowingPhotosPicker = true
-                    },
-                    onRelinkFolder: {
-                        isPickingCompanionProxy = false
-                        isRelinkingFolder = true
-                        isImportingCubeLUT = false
-                        isShowingFileImporter = true
-                    }
-                )
-                .transition(.opacity)
-            case .develop:
-                if viewModel.activeAssetType == .photo {
-                    PhotoDevelopView(viewModel: viewModel, offlineOverlay: AnyView(offlineOverlayCard))
-                        .transition(.opacity)
-                } else {
-                    developWorkspace
-                        .transition(.opacity)
+            VStack(spacing: hideTopBar ? 0 : 8) {
+                if !hideTopBar {
+                    TopBarInfoView(
+                        projectName: project.name,
+                        activeTab: Binding(
+                            get: { viewModel.activeTab },
+                            set: { viewModel.switchTab(to: $0) }
+                        ),
+                        availableTabs: viewModel.availableWorkspaceTabs,
+                        itemCount: viewModel.mediaItems.count,
+                        canExport: viewModel.canExport,
+                        showSmartFilter: viewModel.activeTab == .mediaBin
+                            && (viewModel.activeProjectWorkflowMode == .photo || viewModel.mediaItems.contains { $0.assetType == .photo }),
+                        onBackToProjects: {
+                            viewModel.closeActiveProject()
+                        },
+                        onImportFiles: {
+                            isPickingCompanionProxy = false
+                            isRelinkingFolder = false
+                            isImportingCubeLUT = false
+                            isShowingFileImporter = true
+                        },
+                        onImportPhotos: {
+                            isShowingPhotosPicker = true
+                        },
+                        onOpenSmartFilter: {
+                            isShowingSmartFilter = true
+                        },
+                        onExport: {
+                            viewModel.prepareExportSheet()
+                        }
+                    )
+                    .padding(.horizontal, 14)
+                    .padding(.top, 6)
                 }
-            case .workspace:
-                WorkspaceTimelineView(viewModel: viewModel)
-                    .transition(.opacity)
-            case .export:
-                if viewModel.activeProjectWorkflowMode == .video {
-                    VideoWorkflowExportView(viewModel: viewModel)
-                        .transition(.opacity)
-                } else {
-                    ExportHubView(
+
+                switch viewModel.activeTab {
+                case .mediaBin:
+                    MediaBinView(
                         viewModel: viewModel,
+                        onImportFolderOrFiles: {
+                            isPickingCompanionProxy = false
+                            isRelinkingFolder = false
+                            isImportingCubeLUT = false
+                            isShowingFileImporter = true
+                        },
+                        onImportPhotos: {
+                            isShowingPhotosPicker = true
+                        },
                         onRelinkFolder: {
                             isPickingCompanionProxy = false
                             isRelinkingFolder = true
@@ -279,113 +259,174 @@ struct DarkroomRootView: View {
                         }
                     )
                     .transition(.opacity)
+                case .develop:
+                    if viewModel.activeAssetType == .photo {
+                        PhotoDevelopView(viewModel: viewModel, offlineOverlay: AnyView(offlineOverlayCard))
+                            .transition(.opacity)
+                    } else {
+                        developWorkspace(isLandscape: isLandscape, containerWidth: screenGeo.size.width)
+                            .transition(.opacity)
+                    }
+                case .workspace:
+                    WorkspaceTimelineView(viewModel: viewModel)
+                        .transition(.opacity)
+                case .export:
+                    if viewModel.activeProjectWorkflowMode == .video {
+                        VideoWorkflowExportView(viewModel: viewModel)
+                            .transition(.opacity)
+                    } else {
+                        ExportHubView(
+                            viewModel: viewModel,
+                            onRelinkFolder: {
+                                isPickingCompanionProxy = false
+                                isRelinkingFolder = true
+                                isImportingCubeLUT = false
+                                isShowingFileImporter = true
+                            }
+                        )
+                        .transition(.opacity)
+                    }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
     @ViewBuilder
-    private var developWorkspace: some View {
-        VStack(spacing: 8) {
-            if let meta = viewModel.metadata {
-                developClipHeader(meta: meta)
-                    .padding(.horizontal, 14)
-            }
-
-            viewportArea
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(.horizontal, 12)
-
-            DevelopZoomableTimelineView(viewModel: viewModel)
-
-            GradingControlsDeckView(
-                grade: viewModel.grade,
-                selectedParameter: $viewModel.selectedParameter,
-                selectedGradeSubTab: $viewModel.selectedVideoGradeSubTab,
-                selectedCurveChannel: $viewModel.selectedVideoCurveChannel,
-                selectedHSLBand: $viewModel.selectedVideoHSLBand,
-                selectedPointColorID: $viewModel.selectedVideoPointColorID,
-                importedLUTs: viewModel.importedVideoLUTs,
-                userVideoPresets: viewModel.userVideoPresets,
-                videoFilterThumbnails: viewModel.videoFilterThumbnails,
-                videoHistogram: viewModel.activeVideoHistogram,
-                rating: viewModel.activeItemRating,
-                durationSeconds: viewModel.durationSeconds,
-                currentTimeSeconds: viewModel.currentTimeSeconds,
-                fps: viewModel.metadata?.nominalFrameRate ?? 24.0,
-                isPlaying: viewModel.isPlaying,
-                trimFilmstrip: viewModel.videoTrimFilmstrip,
-                isDrawerExpanded: viewModel.isDevelopDrawerExpanded,
-                isEnabled: viewModel.hasPlayableVideo,
-                hasSelectedItem: viewModel.selectedClipID != nil,
-                isSamplingPointColor: viewModel.isSamplingVideoPointColor,
-                isVisualizingPointColorRange: viewModel.isVisualizingVideoPointColorRange,
-                onToggleDrawer: { expanded in
-                    withAnimation(.developPanelSpring) {
-                        viewModel.setDevelopDrawerExpanded(expanded)
+    private func developWorkspace(isLandscape: Bool, containerWidth: CGFloat) -> some View {
+        if isLandscape {
+            HStack(spacing: 10) {
+                VStack(spacing: 6) {
+                    if let meta = viewModel.metadata {
+                        developClipHeader(meta: meta, isLandscape: true)
                     }
-                },
-                onSetRating: { viewModel.setActiveItemRating($0) },
-                onSelectProfile: { viewModel.setInputProfile($0) },
-                onSelectLookPreset: { viewModel.setVideoLookPreset($0) },
-                onChangeLUTIntensity: { viewModel.updateVideoLUTIntensity($0) },
-                onResetLUT: { viewModel.resetVideoLUT() },
-                onImportCubeLUT: {
-                    isPickingCompanionProxy = false
-                    isRelinkingFolder = false
-                    isImportingCubeLUT = true
-                    isShowingFileImporter = true
-                },
-                onDeleteCustomLUT: { viewModel.deleteImportedVideoLUT($0) },
-                onChangeValue: { viewModel.updateSelectedParameterValue($0) },
-                onResetSelected: { viewModel.resetSelectedParameter() },
-                onResetAll: { viewModel.resetAllParameters() },
-                onSelectGradeSubTab: { viewModel.setVideoGradeSubTab($0) },
-                onChangeToneCurve: { viewModel.setVideoToneCurve($0) },
-                onChangeColorMixer: { viewModel.setVideoColorMixer($0) },
-                onChangePointColor: { viewModel.setVideoPointColor($0) },
-                onToggleSamplingPointColor: { viewModel.setSamplingVideoPointColor($0) },
-                onToggleVisualizePointColorRange: { viewModel.toggleVisualizeVideoPointColorRange() },
-                onSelectPointColorSwatch: { viewModel.selectVideoPointColorSwatch(id: $0) },
-                onDeletePointColorSwatch: { viewModel.deleteVideoPointColorSwatch(id: $0) },
-                onResetPointColor: { viewModel.resetAllVideoPointColor() },
-                onCommitColorTools: { viewModel.commitVideoColorTools() },
-                onUpdateEffects: { viewModel.updateVideoEffects($0) },
-                onResetEffects: { viewModel.resetVideoEffects() },
-                onCommitEffects: { viewModel.commitVideoEffects() },
-                onLoadTrimFilmstrip: { viewModel.ensureVideoTrimFilmstripLoaded() },
-                onTogglePlay: { viewModel.togglePlayPause() },
-                onUpdateTrimRange: { start, end, preview in
-                    viewModel.updateVideoTrimRange(start: start, end: end, previewTime: preview)
-                },
-                onCommitTrimRange: { preview in
-                    viewModel.commitVideoTrimRange(previewTime: preview)
-                },
-                onScrubStart: { viewModel.beginScrubbing() },
-                onScrubChange: { viewModel.scrub(to: $0) },
-                onScrubEnd: { viewModel.endScrubbing(at: $0) },
-                onSetTrimStartToCurrent: { viewModel.setVideoTrimStartToCurrentTime() },
-                onSetTrimEndToCurrent: { viewModel.setVideoTrimEndToCurrentTime() },
-                onResetTrimRange: { viewModel.resetVideoTrimRange() },
-                activeFilmLookID: viewModel.activeVideoFilmLookID,
-                filmLookIntensity: viewModel.videoFilmLookIntensity,
-                filmLookPreserveBalance: viewModel.videoFilmLookPreserveBalance,
-                onSelectFilmLook: { viewModel.applyVideoFilmLook($0) },
-                onClearFilmLook: { viewModel.clearVideoFilmLook() },
-                onChangeFilmLookIntensity: { viewModel.updateVideoFilmLookIntensity($0) },
-                onToggleFilmLookPreserveBalance: { viewModel.toggleVideoFilmLookPreserveBalance() },
-                onSaveCustomVideoPreset: { viewModel.saveCurrentVideoGradeAsPreset(name: $0) },
-                onRenameCustomVideoPreset: { id, name in viewModel.renameUserVideoPreset(id: id, newName: name) },
-                onDeleteCustomVideoPreset: { viewModel.deleteUserVideoPreset(id: $0) },
-                onEnsureVideoFilterThumbnails: { viewModel.generateVideoFilterThumbnailsIfNeeded() },
-                onOpenSmartGrade: { viewModel.openVideoSmartGradeSheet() }
-            )
-            .padding(.horizontal, 12)
-            .padding(.bottom, 6)
+
+                    viewportArea
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    DevelopZoomableTimelineView(viewModel: viewModel)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                ScrollView(.vertical, showsIndicators: false) {
+                    videoGradingControlsDeck(forceExpanded: true)
+                }
+                .frame(width: min(356, max(296, containerWidth * 0.39)))
+                .frame(maxHeight: .infinity)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .onAppear {
+                if !viewModel.isDevelopDrawerExpanded {
+                    viewModel.setDevelopDrawerExpanded(true)
+                }
+            }
+        } else {
+            VStack(spacing: 8) {
+                if let meta = viewModel.metadata {
+                    developClipHeader(meta: meta, isLandscape: false)
+                        .padding(.horizontal, 14)
+                }
+
+                viewportArea
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.horizontal, 12)
+
+                DevelopZoomableTimelineView(viewModel: viewModel)
+
+                videoGradingControlsDeck(forceExpanded: false)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 6)
+            }
         }
     }
 
-    private func developClipHeader(meta: VideoClipMetadata) -> some View {
+    private func videoGradingControlsDeck(forceExpanded: Bool) -> some View {
+        GradingControlsDeckView(
+            grade: viewModel.grade,
+            selectedParameter: $viewModel.selectedParameter,
+            selectedGradeSubTab: $viewModel.selectedVideoGradeSubTab,
+            selectedCurveChannel: $viewModel.selectedVideoCurveChannel,
+            selectedHSLBand: $viewModel.selectedVideoHSLBand,
+            selectedPointColorID: $viewModel.selectedVideoPointColorID,
+            importedLUTs: viewModel.importedVideoLUTs,
+            userVideoPresets: viewModel.userVideoPresets,
+            videoFilterThumbnails: viewModel.videoFilterThumbnails,
+            videoHistogram: viewModel.activeVideoHistogram,
+            rating: viewModel.activeItemRating,
+            durationSeconds: viewModel.durationSeconds,
+            currentTimeSeconds: viewModel.currentTimeSeconds,
+            fps: viewModel.metadata?.nominalFrameRate ?? 24.0,
+            isPlaying: viewModel.isPlaying,
+            trimFilmstrip: viewModel.videoTrimFilmstrip,
+            isDrawerExpanded: forceExpanded ? true : viewModel.isDevelopDrawerExpanded,
+            isEnabled: viewModel.hasPlayableVideo,
+            hasSelectedItem: viewModel.selectedClipID != nil,
+            isSamplingPointColor: viewModel.isSamplingVideoPointColor,
+            isVisualizingPointColorRange: viewModel.isVisualizingVideoPointColorRange,
+            onToggleDrawer: { expanded in
+                withAnimation(.developPanelSpring) {
+                    viewModel.setDevelopDrawerExpanded(expanded)
+                }
+            },
+            onSetRating: { viewModel.setActiveItemRating($0) },
+            onSelectProfile: { viewModel.setInputProfile($0) },
+            onSelectLookPreset: { viewModel.setVideoLookPreset($0) },
+            onChangeLUTIntensity: { viewModel.updateVideoLUTIntensity($0) },
+            onResetLUT: { viewModel.resetVideoLUT() },
+            onImportCubeLUT: {
+                isPickingCompanionProxy = false
+                isRelinkingFolder = false
+                isImportingCubeLUT = true
+                isShowingFileImporter = true
+            },
+            onDeleteCustomLUT: { viewModel.deleteImportedVideoLUT($0) },
+            onChangeValue: { viewModel.updateSelectedParameterValue($0) },
+            onResetSelected: { viewModel.resetSelectedParameter() },
+            onResetAll: { viewModel.resetAllParameters() },
+            onSelectGradeSubTab: { viewModel.setVideoGradeSubTab($0) },
+            onChangeToneCurve: { viewModel.setVideoToneCurve($0) },
+            onChangeColorMixer: { viewModel.setVideoColorMixer($0) },
+            onChangePointColor: { viewModel.setVideoPointColor($0) },
+            onToggleSamplingPointColor: { viewModel.setSamplingVideoPointColor($0) },
+            onToggleVisualizePointColorRange: { viewModel.toggleVisualizeVideoPointColorRange() },
+            onSelectPointColorSwatch: { viewModel.selectVideoPointColorSwatch(id: $0) },
+            onDeletePointColorSwatch: { viewModel.deleteVideoPointColorSwatch(id: $0) },
+            onResetPointColor: { viewModel.resetAllVideoPointColor() },
+            onCommitColorTools: { viewModel.commitVideoColorTools() },
+            onUpdateEffects: { viewModel.updateVideoEffects($0) },
+            onResetEffects: { viewModel.resetVideoEffects() },
+            onCommitEffects: { viewModel.commitVideoEffects() },
+            onLoadTrimFilmstrip: { viewModel.ensureVideoTrimFilmstripLoaded() },
+            onTogglePlay: { viewModel.togglePlayPause() },
+            onUpdateTrimRange: { start, end, preview in
+                viewModel.updateVideoTrimRange(start: start, end: end, previewTime: preview)
+            },
+            onCommitTrimRange: { preview in
+                viewModel.commitVideoTrimRange(previewTime: preview)
+            },
+            onScrubStart: { viewModel.beginScrubbing() },
+            onScrubChange: { viewModel.scrub(to: $0) },
+            onScrubEnd: { viewModel.endScrubbing(at: $0) },
+            onSetTrimStartToCurrent: { viewModel.setVideoTrimStartToCurrentTime() },
+            onSetTrimEndToCurrent: { viewModel.setVideoTrimEndToCurrentTime() },
+            onResetTrimRange: { viewModel.resetVideoTrimRange() },
+            activeFilmLookID: viewModel.activeVideoFilmLookID,
+            filmLookIntensity: viewModel.videoFilmLookIntensity,
+            filmLookPreserveBalance: viewModel.videoFilmLookPreserveBalance,
+            onSelectFilmLook: { viewModel.applyVideoFilmLook($0) },
+            onClearFilmLook: { viewModel.clearVideoFilmLook() },
+            onChangeFilmLookIntensity: { viewModel.updateVideoFilmLookIntensity($0) },
+            onToggleFilmLookPreserveBalance: { viewModel.toggleVideoFilmLookPreserveBalance() },
+            onSaveCustomVideoPreset: { viewModel.saveCurrentVideoGradeAsPreset(name: $0) },
+            onRenameCustomVideoPreset: { id, name in viewModel.renameUserVideoPreset(id: id, newName: name) },
+            onDeleteCustomVideoPreset: { viewModel.deleteUserVideoPreset(id: $0) },
+            onEnsureVideoFilterThumbnails: { viewModel.generateVideoFilterThumbnailsIfNeeded() },
+            onOpenSmartGrade: { viewModel.openVideoSmartGradeSheet() }
+        )
+    }
+
+    private func developClipHeader(meta: VideoClipMetadata, isLandscape: Bool) -> some View {
         HStack(spacing: 8) {
             Button {
                 viewModel.switchTab(to: .mediaBin)
@@ -447,6 +488,34 @@ struct DarkroomRootView: View {
                     .background(VeyoTheme.controlSurface, in: Circle())
             }
             .buttonStyle(.plain)
+
+            Button {
+                OrientationManager.shared.toggleManualLandscape(currentlyLandscape: isLandscape)
+            } label: {
+                Image(systemName: isLandscape ? "rectangle.portrait.rotate" : "rectangle.landscape.rotate")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(isLandscape ? VeyoTheme.accent : VeyoTheme.textSecondary)
+                    .frame(width: 26, height: 26)
+                    .background(VeyoTheme.controlSurface, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isLandscape ? "切换竖屏" : "横屏编辑")
+
+            if isLandscape {
+                Button {
+                    viewModel.prepareExportSheet()
+                } label: {
+                    Label("导出", systemImage: "square.and.arrow.up")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.onAccent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(VeyoTheme.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!viewModel.canExport)
+                .opacity(viewModel.canExport ? 1 : 0.45)
+            }
         }
     }
 

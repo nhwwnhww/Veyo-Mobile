@@ -502,6 +502,7 @@ struct WorkspaceTimelineView: View {
     @State private var isUserScrollingTimeline: Bool = false
     @State private var isProgrammaticScroll: Bool = false
     @State private var lastCrossedClipID: UUID? = nil
+    @State private var isLandscapePreviewFullscreen: Bool = false
 
     private enum WorkspaceInlineTool: Equatable {
         case speed
@@ -517,41 +518,59 @@ struct WorkspaceTimelineView: View {
 
     var body: some View {
         let isEditingTransition = viewModel.activeTransitionEditClipID != nil
-        VStack(spacing: 0) {
-            monitorSection
-                .frame(maxWidth: .infinity)
-                .frame(maxHeight: .infinity)
+        GeometryReader { geo in
+            let isLandscape = geo.size.width > geo.size.height
+            Group {
+                if isLandscape && isLandscapePreviewFullscreen {
+                    landscapeFullscreenMonitor
+                } else if isLandscape {
+                    landscapeStudioLayout(geo: geo, isEditingTransition: isEditingTransition)
+                } else {
+                    VStack(spacing: 0) {
+                        monitorSection
+                            .frame(maxWidth: .infinity)
+                            .frame(maxHeight: .infinity)
 
-            transportBar
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+                        transportBar(isLandscape: false)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
 
-            if isEditingTransition {
-                WorkspaceTransitionDockView(viewModel: viewModel)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            } else {
-                timelineCanvas
-                    .frame(height: viewModel.workspaceTimeline.textOverlays.isEmpty ? 164 : 200)
+                        if isEditingTransition {
+                            WorkspaceTransitionDockView(viewModel: viewModel)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        } else {
+                            timelineCanvas
+                                .frame(height: viewModel.workspaceTimeline.textOverlays.isEmpty ? 164 : 200)
 
-                if let tool = activeInlineTool {
-                    if let audioClip = viewModel.selectedWorkspaceAudioClip,
-                       (tool == .audioVolume || tool == .audioFade) {
-                        audioInlineToolBar(tool: tool, clip: audioClip)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    } else if let clip = viewModel.selectedWorkspaceClip,
-                              (tool == .speed || tool == .volume || tool == .duration) {
-                        inlineToolBar(tool: tool, clip: clip)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                            if let tool = activeInlineTool {
+                                if let audioClip = viewModel.selectedWorkspaceAudioClip,
+                                   (tool == .audioVolume || tool == .audioFade) {
+                                    audioInlineToolBar(tool: tool, clip: audioClip)
+                                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                                } else if let clip = viewModel.selectedWorkspaceClip,
+                                          (tool == .speed || tool == .volume || tool == .duration) {
+                                    inlineToolBar(tool: tool, clip: clip)
+                                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                                }
+                            }
+
+                            bottomActionToolbar
+                                .padding(.top, 8)
+                                .padding(.bottom, 10)
+                                .background(VeyoTheme.surface.opacity(0.95))
+                        }
                     }
                 }
-
-                bottomActionToolbar
-                    .padding(.top, 8)
-                    .padding(.bottom, 10)
-                    .background(VeyoTheme.surface.opacity(0.95))
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .onChange(of: isLandscape) { _, landscape in
+                if !landscape && isLandscapePreviewFullscreen {
+                    isLandscapePreviewFullscreen = false
+                }
             }
         }
         .animation(.developPanelSpring, value: isEditingTransition)
+        .animation(.easeInOut(duration: 0.2), value: isLandscapePreviewFullscreen)
         .background(VeyoTheme.canvas)
         .sheet(isPresented: $viewModel.isShowingWorkspaceTextSheet) {
             WorkspaceTextEditorSheet(viewModel: viewModel)
@@ -702,20 +721,195 @@ struct WorkspaceTimelineView: View {
         .padding(.top, 6)
     }
 
+    // MARK: - Landscape Studio & Fullscreen Preview Layouts
+
+    private var landscapeFullscreenMonitor: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            monitorSection
+                .padding(.horizontal, -12)
+                .padding(.top, -6)
+
+            VStack {
+                HStack {
+                    Spacer()
+                    Button {
+                        isLandscapePreviewFullscreen = false
+                    } label: {
+                        Image(systemName: "arrow.down.right.and.arrow.up.left")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background(.black.opacity(0.62), in: Circle())
+                            .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+
+                Spacer()
+
+                HStack(spacing: 12) {
+                    Button {
+                        viewModel.toggleWorkspacePlayback()
+                    } label: {
+                        Image(systemName: viewModel.isWorkspacePlaying ? "pause.fill" : "play.fill")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(VeyoTheme.onAccent)
+                            .frame(width: 32, height: 32)
+                            .background(VeyoTheme.accent, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+
+                    VeyoPrecisionSlider(
+                        value: Binding(
+                            get: { min(max(0, viewModel.workspacePlayheadSeconds), max(viewModel.workspaceTotalDuration, 0.01)) },
+                            set: { viewModel.seekWorkspace(to: $0, accurate: false) }
+                        ),
+                        range: 0...max(viewModel.workspaceTotalDuration, 0.01),
+                        showsTicks: false,
+                        onEditingChanged: { editing in
+                            if editing {
+                                viewModel.pauseWorkspacePlayback()
+                            } else {
+                                viewModel.seekWorkspace(to: viewModel.workspacePlayheadSeconds, accurate: true)
+                            }
+                        }
+                    )
+
+                    Text("\(formatMMSS(viewModel.workspacePlayheadSeconds)) / \(formatMMSS(viewModel.workspaceTotalDuration))")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.9))
+                        .fixedSize()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.black.opacity(0.68), in: Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+                .padding(.horizontal, 20)
+                .padding(.bottom, 12)
+            }
+        }
+    }
+
+    private func landscapeStudioLayout(geo: GeometryProxy, isEditingTransition: Bool) -> some View {
+        let topHeight = max(144, min(geo.size.height * 0.48, geo.size.height - (viewModel.workspaceTimeline.textOverlays.isEmpty ? 168 : 204)))
+        let rightWidth = min(320, max(246, geo.size.width * 0.34))
+        return VStack(spacing: 4) {
+            HStack(spacing: 8) {
+                monitorSection
+                    .overlay(alignment: .bottomTrailing) {
+                        if !viewModel.workspaceTimeline.clips.isEmpty {
+                            Button {
+                                isLandscapePreviewFullscreen = true
+                            } label: {
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 28, height: 28)
+                                    .background(.black.opacity(0.62), in: Circle())
+                                    .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.trailing, 20)
+                            .padding(.bottom, 10)
+                            .accessibilityLabel("横屏全屏预览")
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                VStack(spacing: 6) {
+                    HStack(spacing: 6) {
+                        Button {
+                            viewModel.switchTab(to: .mediaBin)
+                        } label: {
+                            Label("素材", systemImage: "chevron.left")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(VeyoTheme.controlSurface, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            OrientationManager.shared.toggleManualLandscape(currentlyLandscape: true)
+                        } label: {
+                            Image(systemName: "rectangle.portrait.rotate")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(VeyoTheme.accent)
+                                .frame(width: 26, height: 26)
+                                .background(VeyoTheme.controlSurface, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("切换竖屏")
+
+                        if viewModel.canExport {
+                            Button {
+                                viewModel.prepareExportSheet()
+                            } label: {
+                                Text("导出")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(VeyoTheme.onAccent)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(VeyoTheme.accent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    transportBar(isLandscape: true)
+
+                    if let tool = activeInlineTool {
+                        if let audioClip = viewModel.selectedWorkspaceAudioClip,
+                           (tool == .audioVolume || tool == .audioFade) {
+                            audioInlineToolBar(tool: tool, clip: audioClip)
+                        } else if let clip = viewModel.selectedWorkspaceClip,
+                                  (tool == .speed || tool == .volume || tool == .duration) {
+                            inlineToolBar(tool: tool, clip: clip)
+                        }
+                    } else {
+                        bottomActionToolbar
+                            .padding(.vertical, 4)
+                            .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+                .frame(width: rightWidth)
+                .padding(.trailing, 10)
+                .padding(.top, 6)
+            }
+            .frame(height: topHeight)
+
+            if isEditingTransition {
+                WorkspaceTransitionDockView(viewModel: viewModel)
+                    .frame(maxHeight: .infinity)
+            } else {
+                timelineCanvas
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+
     // MARK: - Middle Transport Bar
 
-    private var transportBar: some View {
+    private func transportBar(isLandscape: Bool) -> some View {
         let isEditingTransition = viewModel.activeTransitionEditClipID != nil
-        return HStack {
-            HStack(spacing: 14) {
+        return HStack(spacing: 8) {
+            HStack(spacing: isLandscape ? 8 : 14) {
                 if !isEditingTransition {
                     Button {
                         viewModel.undoWorkspaceEdit()
                     } label: {
                         Image(systemName: "arrow.uturn.backward")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.system(size: isLandscape ? 13 : 15, weight: .semibold))
                             .foregroundStyle(viewModel.canUndoWorkspace ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
-                            .frame(width: 32, height: 32)
+                            .frame(width: isLandscape ? 26 : 32, height: isLandscape ? 26 : 32)
                     }
                     .disabled(!viewModel.canUndoWorkspace)
 
@@ -723,9 +917,9 @@ struct WorkspaceTimelineView: View {
                         viewModel.redoWorkspaceEdit()
                     } label: {
                         Image(systemName: "arrow.uturn.forward")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.system(size: isLandscape ? 13 : 15, weight: .semibold))
                             .foregroundStyle(viewModel.canRedoWorkspace ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
-                            .frame(width: 32, height: 32)
+                            .frame(width: isLandscape ? 26 : 32, height: isLandscape ? 26 : 32)
                     }
                     .disabled(!viewModel.canRedoWorkspace)
                 }
@@ -736,17 +930,35 @@ struct WorkspaceTimelineView: View {
                 viewModel.toggleWorkspacePlayback()
             } label: {
                 Image(systemName: viewModel.isWorkspacePlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 20, weight: .bold))
+                    .font(.system(size: isLandscape ? 18 : 20, weight: .bold))
                     .foregroundStyle(viewModel.workspaceTimeline.clips.isEmpty ? VeyoTheme.textMuted : VeyoTheme.textPrimary)
-                    .frame(width: 44, height: 36)
+                    .frame(width: isLandscape ? 36 : 44, height: isLandscape ? 30 : 36)
             }
             .disabled(viewModel.workspaceTimeline.clips.isEmpty)
 
-            Text("\(formatMMSS(viewModel.workspacePlayheadSeconds)) / \(formatMMSS(viewModel.workspaceTotalDuration))")
-                .font(.system(size: 13, weight: .medium, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(VeyoTheme.textPrimary)
-                .frame(maxWidth: .infinity, alignment: .trailing)
+            HStack(spacing: 6) {
+                Text("\(formatMMSS(viewModel.workspacePlayheadSeconds)) / \(formatMMSS(viewModel.workspaceTotalDuration))")
+                    .font(.system(size: isLandscape ? 11 : 13, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(VeyoTheme.textPrimary)
+                    .lineLimit(1)
+
+                if !isLandscape {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        OrientationManager.shared.toggleManualLandscape(currentlyLandscape: false)
+                    } label: {
+                        Image(systemName: "rectangle.landscape.rotate")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                            .frame(width: 28, height: 28)
+                            .background(VeyoTheme.controlSurface, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("横屏剪辑与预览")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
         }
     }
 

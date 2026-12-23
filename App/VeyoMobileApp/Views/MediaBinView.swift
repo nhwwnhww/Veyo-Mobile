@@ -417,6 +417,35 @@ struct MediaBinView: View {
             }
             .disabled(selectedIDs.isEmpty || isPerformingBatchDelete)
 
+            Menu {
+                if selectedIDs.count == 1, let singleID = selectedIDs.first {
+                    Button {
+                        viewModel.copyGradeFromMediaItem(id: singleID)
+                    } label: {
+                        Label("复制调色", systemImage: "doc.on.doc")
+                    }
+                }
+                Button {
+                    viewModel.pasteGradeToMediaItems(selectedIDs)
+                } label: {
+                    Label("粘贴调色到所选 (\(selectedIDs.count))", systemImage: "doc.on.clipboard")
+                }
+                .disabled(!viewModel.canPasteGrade(to: selectedIDs))
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "doc.on.doc")
+                        .foregroundStyle(selectedIDs.isEmpty ? VeyoTheme.textMuted : VeyoTheme.accent)
+                    Text("调色")
+                        .lineLimit(1)
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(selectedIDs.isEmpty ? VeyoTheme.textMuted : VeyoTheme.textPrimary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 11)
+                .background(VeyoTheme.controlSurface, in: Capsule())
+            }
+            .disabled(selectedIDs.isEmpty || isPerformingBatchDelete || (selectedIDs.count > 1 && !viewModel.canPasteGrade(to: selectedIDs)))
+
             if canBatchInsertToTimeline {
                 Button {
                     performBatchInsertToTimeline()

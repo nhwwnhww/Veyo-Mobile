@@ -263,28 +263,93 @@ public struct WorkspaceTimelineClip: Identifiable, Codable, Equatable, Sendable 
     }
 }
 
+/// A single non-destructive text / subtitle overlay placed on the Workspace T1 text track.
+public struct WorkspaceTextOverlayItem: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public let id: UUID
+    public var text: String
+    public var startSeconds: Double
+    public var durationSeconds: Double
+    public var fontSize: Double
+    public var colorHex: String
+    public var normalizedY: Double
+    public var hasBackground: Bool
+
+    public init(
+        id: UUID = UUID(),
+        text: String,
+        startSeconds: Double = 0,
+        durationSeconds: Double = 3.0,
+        fontSize: Double = 44,
+        colorHex: String = "#FFFFFF",
+        normalizedY: Double = 0.84,
+        hasBackground: Bool = true
+    ) {
+        self.id = id
+        self.text = text
+        self.startSeconds = max(0, startSeconds)
+        self.durationSeconds = max(0.2, durationSeconds)
+        self.fontSize = min(max(fontSize, 20), 96)
+        self.colorHex = colorHex
+        self.normalizedY = min(max(normalizedY, 0.10), 0.92)
+        self.hasBackground = hasBackground
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case text
+        case startSeconds
+        case durationSeconds
+        case fontSize
+        case colorHex
+        case normalizedY
+        case hasBackground
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.text = try container.decodeIfPresent(String.self, forKey: .text) ?? ""
+        self.startSeconds = max(0, try container.decodeIfPresent(Double.self, forKey: .startSeconds) ?? 0)
+        self.durationSeconds = max(0.2, try container.decodeIfPresent(Double.self, forKey: .durationSeconds) ?? 3.0)
+        let rawSize = try container.decodeIfPresent(Double.self, forKey: .fontSize) ?? 44
+        self.fontSize = min(max(rawSize, 20), 96)
+        self.colorHex = try container.decodeIfPresent(String.self, forKey: .colorHex) ?? "#FFFFFF"
+        let rawY = try container.decodeIfPresent(Double.self, forKey: .normalizedY) ?? 0.84
+        self.normalizedY = min(max(rawY, 0.10), 0.92)
+        self.hasBackground = try container.decodeIfPresent(Bool.self, forKey: .hasBackground) ?? true
+    }
+
+    public var endSeconds: Double {
+        startSeconds + max(0.2, durationSeconds)
+    }
+}
+
 /// Non-destructive multi-clip timeline sequence persisted inside `.veyoproj.json`.
 public struct WorkspaceTimelineSequence: Codable, Equatable, Sendable {
     public var clips: [WorkspaceTimelineClip]
     public var isOriginalAudioMuted: Bool
     public var audioClips: [WorkspaceAudioClip]
+    public var textOverlays: [WorkspaceTextOverlayItem]
 
-    public static let empty = WorkspaceTimelineSequence(clips: [], isOriginalAudioMuted: false, audioClips: [])
+    public static let empty = WorkspaceTimelineSequence(clips: [], isOriginalAudioMuted: false, audioClips: [], textOverlays: [])
 
     public init(
         clips: [WorkspaceTimelineClip] = [],
         isOriginalAudioMuted: Bool = false,
-        audioClips: [WorkspaceAudioClip] = []
+        audioClips: [WorkspaceAudioClip] = [],
+        textOverlays: [WorkspaceTextOverlayItem] = []
     ) {
         self.clips = clips
         self.isOriginalAudioMuted = isOriginalAudioMuted
         self.audioClips = audioClips
+        self.textOverlays = textOverlays
     }
 
     private enum CodingKeys: String, CodingKey {
         case clips
         case isOriginalAudioMuted
         case audioClips
+        case textOverlays
     }
 
     public init(from decoder: Decoder) throws {
@@ -292,6 +357,16 @@ public struct WorkspaceTimelineSequence: Codable, Equatable, Sendable {
         self.clips = try container.decodeIfPresent([WorkspaceTimelineClip].self, forKey: .clips) ?? []
         self.isOriginalAudioMuted = try container.decodeIfPresent(Bool.self, forKey: .isOriginalAudioMuted) ?? false
         self.audioClips = try container.decodeIfPresent([WorkspaceAudioClip].self, forKey: .audioClips) ?? []
+        self.textOverlays = try container.decodeIfPresent([WorkspaceTextOverlayItem].self, forKey: .textOverlays) ?? []
+    }
+
+    public func activeTextOverlays(at timelineSeconds: Double) -> [WorkspaceTextOverlayItem] {
+        guard timelineSeconds.isFinite, !textOverlays.isEmpty else { return [] }
+        return textOverlays.filter { item in
+            !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && timelineSeconds >= item.startSeconds
+                && timelineSeconds <= item.endSeconds
+        }
     }
 
     public var totalDurationSeconds: Double {

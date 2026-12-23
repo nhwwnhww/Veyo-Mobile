@@ -28,6 +28,7 @@ struct AssetHubView: View {
     @State private var isShowingDriveConfigSheet: Bool = false
     @State private var isShowingLUTFileImporter: Bool = false
     @State private var deletingLUT: ImportedVideoLUT? = nil
+    @State private var deletingVideoPreset: VideoFilmLookPreset? = nil
 
     private var isDriveConnected: Bool {
         !viewModel.workspaceMusicCatalogURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -99,13 +100,29 @@ struct AssetHubView: View {
                 Text("确定删除本地 3D LUT「\(lut.name)」吗？")
             }
         }
+        .alert("删除视频预设", isPresented: Binding(
+            get: { deletingVideoPreset != nil },
+            set: { if !$0 { deletingVideoPreset = nil } }
+        )) {
+            Button("取消", role: .cancel) { deletingVideoPreset = nil }
+            Button("确认删除", role: .destructive) {
+                if let preset = deletingVideoPreset {
+                    viewModel.deleteUserVideoPreset(id: preset.id)
+                }
+                deletingVideoPreset = nil
+            }
+        } message: {
+            if let preset = deletingVideoPreset {
+                Text("确定删除自定义视频预设「\(preset.name)」吗？")
+            }
+        }
     }
 
     // MARK: - Top Header & Sub-Library Switcher
 
     private var compactEmbeddedStatusBar: some View {
         HStack(spacing: 8) {
-            Text("音乐 \(viewModel.musicLibrary.items.count) · LUTs \(viewModel.importedVideoLUTs.count) · 预设 \(viewModel.activeUserPresets.count)")
+            Text("音乐 \(viewModel.musicLibrary.items.count) · LUTs \(viewModel.importedVideoLUTs.count) · 预设 \(viewModel.activeUserPresets.count + viewModel.userVideoPresets.count)")
                 .font(.system(size: 11, weight: .medium).monospacedDigit())
                 .foregroundStyle(VeyoTheme.textSecondary)
                 .lineLimit(1)
@@ -163,7 +180,7 @@ struct AssetHubView: View {
                 Text("素材库")
                     .font(.system(size: 24, weight: .bold))
                     .foregroundStyle(VeyoTheme.textPrimary)
-                Text("音乐 \(viewModel.musicLibrary.items.count) · LUTs \(viewModel.importedVideoLUTs.count) · 预设 \(viewModel.activeUserPresets.count)")
+                Text("音乐 \(viewModel.musicLibrary.items.count) · LUTs \(viewModel.importedVideoLUTs.count) · 预设 \(viewModel.activeUserPresets.count + viewModel.userVideoPresets.count)")
                     .font(.system(size: 12))
                     .foregroundStyle(VeyoTheme.textSecondary)
             }
@@ -448,10 +465,10 @@ struct AssetHubView: View {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("照片暗房预设库")
+                        Text("暗房与视频预设库")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(VeyoTheme.textPrimary)
-                        Text("内置胶片/人像预设 \(viewModel.builtInPresets.count) 个 · 自定义预设 \(viewModel.activeUserPresets.count) 个")
+                        Text("照片内置 \(viewModel.builtInPresets.count) · 视频滤镜 \(VideoFilmLookPreset.builtInPresets.count) · 自定义 \(viewModel.activeUserPresets.count + viewModel.userVideoPresets.count)")
                             .font(.system(size: 12))
                             .foregroundStyle(VeyoTheme.textSecondary)
                     }
@@ -505,7 +522,7 @@ struct AssetHubView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("我的自定义预设（\(viewModel.activeUserPresets.count)）")
+                    Text("我的照片预设（\(viewModel.activeUserPresets.count)）")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(VeyoTheme.textSecondary)
                         .padding(.horizontal, 18)
@@ -513,9 +530,9 @@ struct AssetHubView: View {
                     if viewModel.activeUserPresets.isEmpty {
                         VStack(spacing: 8) {
                             Image(systemName: "slider.horizontal.3")
-                                .font(.system(size: 30))
+                                .font(.system(size: 28))
                                 .foregroundStyle(VeyoTheme.textMuted)
-                            Text("还没有自定义预设")
+                            Text("还没有自定义照片预设")
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(VeyoTheme.textPrimary)
                             Text("在照片暗房中调色后点击「保存为预设」，会自动出现在这里并支持局域网同步到 Mac。")
@@ -524,7 +541,7 @@ struct AssetHubView: View {
                                 .multilineTextAlignment(.center)
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 28)
+                        .padding(.vertical, 22)
                         .padding(.horizontal, 18)
                         .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 14))
                         .padding(.horizontal, 18)
@@ -548,6 +565,80 @@ struct AssetHubView: View {
                                         .foregroundStyle(VeyoTheme.textSecondary)
                                 }
                                 Spacer()
+                                Text("照片")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(VeyoTheme.accent)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(VeyoTheme.accent.opacity(0.14), in: Capsule())
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .stroke(VeyoTheme.border, lineWidth: 1)
+                            )
+                            .padding(.horizontal, 18)
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("我的视频预设（\(viewModel.userVideoPresets.count)）")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                        .padding(.horizontal, 18)
+
+                    if viewModel.userVideoPresets.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "film.stack")
+                                .font(.system(size: 28))
+                                .foregroundStyle(VeyoTheme.textMuted)
+                            Text("还没有自定义视频预设")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(VeyoTheme.textPrimary)
+                            Text("在视频暗房「滤镜」页点击「存预设」，即可将当前一级调色、色轮、曲线、HSL 与氛围特效保存复用。")
+                                .font(.system(size: 12))
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 22)
+                        .padding(.horizontal, 18)
+                        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 14))
+                        .padding(.horizontal, 18)
+                    } else {
+                        ForEach(viewModel.userVideoPresets) { preset in
+                            HStack(spacing: 12) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .fill(Color.orange.opacity(0.14))
+                                        .frame(width: 38, height: 38)
+                                    Image(systemName: "camera.filters")
+                                        .font(.system(size: 15))
+                                        .foregroundStyle(.orange)
+                                }
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(preset.name)
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(VeyoTheme.textPrimary)
+                                        .lineLimit(1)
+                                    Text(preset.summary.isEmpty ? "自定义视频预设" : preset.summary)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(VeyoTheme.textSecondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Button(role: .destructive) {
+                                    deletingVideoPreset = preset
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(.red.opacity(0.85))
+                                        .frame(width: 32, height: 32)
+                                }
+                                .buttonStyle(.plain)
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 10)

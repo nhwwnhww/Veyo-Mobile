@@ -422,6 +422,31 @@ struct DarkroomRootView: View {
                 .padding(.vertical, 3)
                 .background(VeyoTheme.accent.opacity(0.14), in: Capsule())
                 .lineLimit(1)
+
+            Menu {
+                Button {
+                    viewModel.copyActiveVideoGrade()
+                } label: {
+                    Label("复制视频调色", systemImage: "doc.on.doc")
+                }
+                Button {
+                    viewModel.pasteCopiedVideoGrade()
+                } label: {
+                    if let src = viewModel.copiedVideoGradeSourceName {
+                        Label("粘贴视频调色（\(src)）", systemImage: "doc.on.clipboard")
+                    } else {
+                        Label("粘贴视频调色", systemImage: "doc.on.clipboard")
+                    }
+                }
+                .disabled(viewModel.copiedVideoGrade == nil)
+            } label: {
+                Image(systemName: "doc.on.doc")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(viewModel.copiedVideoGrade != nil ? VeyoTheme.accent : VeyoTheme.textSecondary)
+                    .frame(width: 26, height: 26)
+                    .background(VeyoTheme.controlSurface, in: Circle())
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -549,10 +574,46 @@ struct DarkroomRootView: View {
                     .allowsHitTesting(false)
                 }
 
+                if viewModel.isVideoHistogramVisible {
+                    FloatingPhotoHistogramOverlay(
+                        histogram: viewModel.activeVideoRGBHistogram,
+                        showShadowClipping: false,
+                        showHighlightClipping: false,
+                        onToggleShadowClipping: {},
+                        onToggleHighlightClipping: {}
+                    )
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                }
+
                 VStack {
                     Spacer()
                     HStack(spacing: 8) {
                         Spacer()
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                viewModel.toggleVideoHistogram()
+                            }
+                        } label: {
+                            Image(systemName: "chart.bar.xaxis")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(viewModel.isVideoHistogramVisible ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                                .frame(width: 32, height: 32)
+                                .background(
+                                    viewModel.isVideoHistogramVisible
+                                        ? VeyoTheme.accent
+                                        : VeyoTheme.surface.opacity(0.88),
+                                    in: Circle()
+                                )
+                                .overlay(
+                                    Circle().stroke(
+                                        viewModel.isVideoHistogramVisible ? VeyoTheme.accent : VeyoTheme.border,
+                                        lineWidth: 1
+                                    )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(viewModel.isVideoHistogramVisible ? "隐藏直方图" : "显示直方图")
+
                         Button {
                             viewModel.toggleBeforeAfter()
                         } label: {

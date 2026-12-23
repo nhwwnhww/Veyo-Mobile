@@ -21,10 +21,10 @@
 
 - **微影内置相机、人像美颜 v2 与冷启动体验**：普通/专业双模式、HEIF / Apple ProRAW / Live Photo、HDR、自动/手动景深光圈、实时胶片预设；Metal 实时人像美颜 v2（清透感 / 白皙 / 氧气冷白 / 电影HD、YCbCr 双边保边磨皮去黄、76 点 Vision 人脸追踪、护牙多边形唇釉与单 Pass 瘦脸微大眼）、抖音风右侧大热区工具栏、双通道硬件直出预览及全屏电影感冷启动动画（支持轻点即跳）。
 - **佳能相机无线监看与蓝牙遥控（Field Monitor）**：支持 **Canon CCAPI**（HTTPS 自签名 TLS、动态端点发现）与 **PTP/IP 双 Socket**（`en0` 直连、子网自动探测、ImageIO 极速渲染、`0x9153` DIGIC X AF 对焦框解析与实时合焦锁定 + 触感反馈、横竖屏自适应布局）；集成 Camera Connect BLE 握手唤醒与静默重连、**BR-E1 GATT 蓝牙遥控**（快门/AF/2s 定时/录像/变焦），并内置实时 LUT、峰值对焦、斑马纹、直方图与 SD 卡导入。
-- **RAW 照片暗房与 GPU Metal 液化工作台**：基于原生 `CIRAWFilter` 与 `Vision`，支持基础光影、白平衡吸管、4 通道 Tone Curve、8 色相 HSL、Point Color、AI 蒙版与双模式画笔、自动镜头校正、可拖拽缩放实时 RGB 直方图与溢出警告、人像智能增强及自定义预设库；内嵌 **非破坏性 GPU Metal 液化工作台**（高达 `512×512` 自适应网格、手动推拉/收缩/膨胀/还原画笔、多人脸 AI 美颜、Phase 3 3-signal 人体识别与骨骼对齐瘦腿/护背景拉长腿/小头、聚焦放大微调，以及 **美颜 ↔ 瘦身双向人物锁定与画布聚焦自动跟随**）。
+- **RAW 照片暗房与 GPU Metal 液化工作台**：基于原生 `CIRAWFilter` 与 `Vision`，支持基础光影、白平衡吸管、4 通道 Tone Curve、8 色相 HSL、Point Color、AI 蒙版与双模式画笔、自动镜头校正、可拖拽缩放实时 RGB 直方图与溢出警告、人像智能增强、自定义预设库及 **单张/批量复制粘贴调色**（保留各自裁切与旋转）；内嵌 **非破坏性 GPU Metal 液化工作台**（高达 `512×512` 自适应网格、手动推拉/收缩/膨胀/还原画笔、多人脸 AI 美颜、Phase 3 3-signal 人体识别与骨骼对齐瘦腿/护背景拉长腿/小头、聚焦放大微调，以及 **美颜 ↔ 瘦身双向人物锁定与画布聚焦自动跟随**）。
 - **智能选片（Smart Photo Filter）**：Leica 风格 1:1 人脸检视、3 档对焦锐度快筛、路人忽略、闭眼检测、端侧场景标签与光学特征徽章（支持两阶段极速预打标）、手势滑动快筛与本机人物注册。
-- **10-bit 视频工作台、智能模板与统一资源中心（Asset Hub）**：Metal 实时管线、Canon C-Log3 / C-Log2 / Apple Log CST、3D `.cube` LUT 与内置电影 Look、多片段缩放时间线、20 套 GPU 实时转场、`.CRM` 伴随代理适配与 Rec.709 硬件导出；支持 **Smart Templates 智能剪辑模板库**一键装配时间轴、**音乐库**（本地/视频提取/链接直下/Share Sheet 导入/Google Drive 公共曲库/原声一键静音/缓存清理）与统一资源中心（音乐 / LUTs / 预设）。
-- **Project-First 相册主页与多端局域网协同同步（VSP v3 / `_veyo-sync._tcp`）**：零拷贝 USB-C 外置盘 / 读卡器与系统相册直读、底部居中相机导航；与 macOS Veyo、Windows Veyo 字节级互通的多设备同步中心（静默 Bonjour 发现、持久化流式传输与字段级合并、一键推送 `.veyopack` 编辑包——含非破坏性液化 `liquify` 参数双向同步、原片直传、2048px 轻量预览图拉取及自定义预设双向合并）。
+- **10-bit 视频暗房、T1 字幕轨与统一资源中心（Asset Hub）**：Metal 实时 5-Tab 管线将 **LUT（还原/技术 `.cube`）与滤镜（12 款创意电影滤镜 + 实时视频帧缩略图 + 自定义视频预设）彻底解耦**，新增 GPU **氛围特效**（黑柔高光 Bloom、胶片颗粒、双向暗角/防暗角）、可拖拽缩放实时视频直方图、单段/批量复制粘贴视频调色（保留各自剪辑入出点）、多片段缩放时间线 + **独立 `T1` 文字/字幕轨（画布实时预览 + CoreText 导出烧录）**、20 套 GPU 实时转场、`.CRM` 伴随代理适配与 Rec.709 硬件导出；支持 **Smart Templates 智能剪辑模板库**、**音乐库**与统一资源中心（音乐 / LUTs / 照片与视频预设）。
+- **Project-First 相册主页与多端局域网协同同步（VSP v3 / `_veyo-sync._tcp`）**：零拷贝 USB-C 外置盘 / 读卡器与系统相册直读、底部居中相机导航；与 macOS Veyo、Windows Veyo 字节级互通的多设备同步中心（静默 Bonjour 发现、持久化流式传输与字段级合并、一键推送 `.veyopack` 编辑包——含非破坏性液化 `liquify` 与视频氛围特效 `bloom`/`grain`/`vignette` 双向无损同步、原片直传、2048px 轻量预览图拉取及自定义预设双向合并）。
 
 ## Veyo 三端生态
 
@@ -95,12 +95,14 @@ xcodegen generate
 ## 更新日志 (Changelog)
 
 ### Unreleased（v1.3.0 之后持续迭代）
-*Canon Wireless Field Monitor, GPU Liquify Studio, Smart Filter & Asset Hub*
+*Video Grading Overhaul, T1 Text Track, Batch Copy/Paste Grade & Cross-Device Parity*
 
-- **佳能无线监看与蓝牙遥控（Field Monitor）**：新增 CCAPI + PTP/IP 双协议无线图传、DIGIC X `0x9153` 实时 AF 对焦框与合焦锁定、Camera Connect BLE 握手与静默自动重连、BR-E1 GATT 蓝牙遥控、横竖屏自适应监看、实时 LUT / 峰值 / 斑马纹 / 直方图与电影感启动片头。
+- **视频暗房全面重构（LUT/滤镜分离 + GPU 氛围特效 + 悬浮直方图）**：5-Tab 独立解耦 `LUT` 与 `滤镜`（12 款创意电影滤镜 + 实时视频帧缩略图 + 自定义视频预设保存/管理）；新增 GPU 氛围特效（黑柔高光 Bloom、胶片颗粒、暗角/防暗角）、Tone Curve 实时 64-bin 亮度直方图与预览区可拖拽缩放实时直方图，并与 macOS Veyo 完成 `bloom`/`grain`/`vignette` 全链路双向同步。
+- **照片与视频批量复制/粘贴调色**：暗房头部支持一键复制/粘贴当前照片或视频调色，Media Bin 多选栏支持批量粘贴调色（自动保留每张照片独立裁切/旋转与每段视频独立剪辑入出点）。
+- **视频工作台独立 `T1` 文字/字幕轨**：支持多条时间轴字幕、字号/颜色/位置/半透明底框调节、监视器画布实时预览与 CoreText 硬件导出烧录。
+- **佳能无线监看与蓝牙遥控（Field Monitor）**：新增 CCAPI + PTP/IP 双协议无线图传、DIGIC X `0x9153` 实时 AF 对焦框与合焦锁定、Camera Connect BLE 握手与静默自动重连、BR-E1 GATT 蓝牙遥控、横竖屏自适应监看、实时 LUT / 峰值 / 斑马纹 / 直方图与可点击跳过电影感启动片头。
 - **GPU Metal 液化工作台（Phase 1–3）**：新增 `512×512` 非破坏性液化引擎、手动四笔刷、多人脸 AI 美颜、3-signal 人体识别 + 骨骼对齐胶囊瘦腿/人物蒙版护背景拉长腿/背景防畸变保护，以及「美颜 ↔ 瘦身」双向人物锁定与聚焦跟随，并打通 `.veyopack` 跨端液化同步。
-- **智能选片与场景感知**：新增 Leica 风格 1:1 人脸检视、3 档对焦快筛、闭眼检测、路人忽略、本机人物注册、手势滑动快筛与两阶段端侧场景标签预打标。
-- **灵感模板与统一资源中心**：重构底部居中相机导航，新增 Smart Templates 一键装配工作台时间线、音乐库（链接/Share Sheet/Google Drive 公共曲库 + 缓存清理）及统一资源中心（音乐 / LUTs / 预设）。
+- **智能选片、灵感模板与统一资源中心**：新增 Leica 风格 1:1 人脸检视、3 档对焦快筛、闭眼检测、路人忽略、本机人物注册、手势滑动快筛与两阶段端侧场景标签预打标；新增 Smart Templates 一键装配时间线、音乐库与统一资源中心（音乐 / LUTs / 照片与视频自定义预设）。
 
 ### v1.3.0
 *Built-In Pro Camera, Metal Beauty v2 & Multi-Device Sync*

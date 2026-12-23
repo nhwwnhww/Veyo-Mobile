@@ -198,6 +198,31 @@ struct PhotoDevelopView: View {
                     .background(VeyoTheme.surface, in: Capsule())
                     .overlay(Capsule().stroke(VeyoTheme.border, lineWidth: 1))
             }
+
+            Menu {
+                Button {
+                    viewModel.copyActivePhotoGrade()
+                } label: {
+                    Label("复制调色", systemImage: "doc.on.doc")
+                }
+                Button {
+                    viewModel.pasteCopiedPhotoGrade()
+                } label: {
+                    if let src = viewModel.copiedPhotoGradeSourceName {
+                        Label("粘贴调色（\(src)）", systemImage: "doc.on.clipboard")
+                    } else {
+                        Label("粘贴调色", systemImage: "doc.on.clipboard")
+                    }
+                }
+                .disabled(viewModel.copiedPhotoGrade == nil)
+            } label: {
+                Image(systemName: "doc.on.doc")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(viewModel.copiedPhotoGrade != nil ? VeyoTheme.accent : VeyoTheme.textSecondary)
+                    .frame(width: 26, height: 26)
+                    .background(VeyoTheme.controlSurface, in: Circle())
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -3099,7 +3124,7 @@ struct PhotoCanvasGestureView: UIViewRepresentable {
 
 // MARK: - Floating Draggable & Border-Resizable Live RGB Histogram Overlay
 
-private struct FloatingPhotoHistogramOverlay: View {
+struct FloatingPhotoHistogramOverlay: View {
     let histogram: PhotoRGBHistogram
     let showShadowClipping: Bool
     let showHighlightClipping: Bool

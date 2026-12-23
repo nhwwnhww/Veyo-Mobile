@@ -139,6 +139,11 @@ public final class DarkroomViewModel {
     public var videoFilterThumbnails: [String: UIImage] = [:]
     public var videoFilterThumbnailsClipID: UUID? = nil
     public var activeVideoHistogram: [Float] = []
+    public var isVideoHistogramVisible: Bool = UserDefaults.standard.bool(forKey: "veyo.video.histogramVisible")
+    public var copiedPhotoGrade: PhotoGradeSettings? = nil
+    public var copiedPhotoGradeSourceName: String? = nil
+    public var copiedVideoGrade: MobileGradeConfiguration? = nil
+    public var copiedVideoGradeSourceName: String? = nil
     public var isVideoSmartGradeSheetPresented: Bool = false
     public var isAnalyzingVideoSmartGrade: Bool = false
     public var videoSmartGradeAnalysis: VideoSmartGradeAnalysis? = nil
@@ -245,6 +250,8 @@ public final class DarkroomViewModel {
     public var workspaceTimeline: WorkspaceTimelineSequence = .empty
     public var selectedWorkspaceClipID: UUID?
     public var selectedWorkspaceAudioClipID: UUID?
+    public var selectedWorkspaceTextID: UUID? = nil
+    public var isShowingWorkspaceTextSheet: Bool = false
     public var workspacePlayheadSeconds: Double = 0
     public var isWorkspacePlaying: Bool = false
     public var workspaceFilmstrips: [UUID: [UIImage]] = [:]
@@ -3126,7 +3133,7 @@ public final class DarkroomViewModel {
         if let selectedClipID { gradesByClipID[selectedClipID] = grade }
         renderer?.updateGrade(grade)
         persistActiveProject()
-        if selectedVideoGradeSubTab == .curve {
+        if selectedVideoGradeSubTab == .curve || isVideoHistogramVisible {
             refreshVideoHistogram()
         }
     }
@@ -3136,7 +3143,7 @@ public final class DarkroomViewModel {
         if let selectedClipID { gradesByClipID[selectedClipID] = grade }
         renderer?.updateGrade(grade)
         persistActiveProject()
-        if selectedVideoGradeSubTab == .curve {
+        if selectedVideoGradeSubTab == .curve || isVideoHistogramVisible {
             refreshVideoHistogram(immediate: true)
         }
     }
@@ -3146,7 +3153,7 @@ public final class DarkroomViewModel {
         if let selectedClipID { gradesByClipID[selectedClipID] = grade }
         renderer?.updateGrade(grade)
         persistActiveProject()
-        if selectedVideoGradeSubTab == .curve {
+        if selectedVideoGradeSubTab == .curve || isVideoHistogramVisible {
             refreshVideoHistogram(immediate: true)
         }
     }
@@ -3335,7 +3342,7 @@ public final class DarkroomViewModel {
         if let selectedClipID { gradesByClipID[selectedClipID] = grade }
         renderer?.updateGrade(grade)
         schedulePersistActiveProject()
-        if selectedVideoGradeSubTab == .curve {
+        if selectedVideoGradeSubTab == .curve || isVideoHistogramVisible {
             refreshVideoHistogram()
         }
     }
@@ -3377,7 +3384,7 @@ public final class DarkroomViewModel {
         if let selectedClipID { gradesByClipID[selectedClipID] = grade }
         renderer?.updateGrade(grade)
         persistActiveProject()
-        if selectedVideoGradeSubTab == .curve {
+        if selectedVideoGradeSubTab == .curve || isVideoHistogramVisible {
             refreshVideoHistogram(immediate: true)
         }
     }
@@ -3407,7 +3414,7 @@ public final class DarkroomViewModel {
         if let selectedClipID { gradesByClipID[selectedClipID] = grade }
         renderer?.updateGrade(grade)
         persistActiveProject()
-        if selectedVideoGradeSubTab == .curve {
+        if selectedVideoGradeSubTab == .curve || isVideoHistogramVisible {
             refreshVideoHistogram(immediate: true)
         }
     }
@@ -3432,7 +3439,7 @@ public final class DarkroomViewModel {
         if let selectedClipID { gradesByClipID[selectedClipID] = grade }
         renderer?.updateGrade(grade)
         schedulePersistActiveProject()
-        if selectedVideoGradeSubTab == .curve {
+        if selectedVideoGradeSubTab == .curve || isVideoHistogramVisible {
             refreshVideoHistogram()
         }
     }
@@ -3552,6 +3559,29 @@ public final class DarkroomViewModel {
         }
     }
 
+    public var activeVideoRGBHistogram: PhotoRGBHistogram {
+        guard !activeVideoHistogram.isEmpty else { return .empty }
+        let shadowClip = (activeVideoHistogram.first ?? 0) > 0.35
+        let highlightClip = (activeVideoHistogram.last ?? 0) > 0.35
+        return PhotoRGBHistogram(
+            red: activeVideoHistogram,
+            green: activeVideoHistogram,
+            blue: activeVideoHistogram,
+            luma: activeVideoHistogram,
+            hasShadowClipping: shadowClip,
+            hasHighlightClipping: highlightClip
+        )
+    }
+
+    public func toggleVideoHistogram() {
+        isVideoHistogramVisible.toggle()
+        UserDefaults.standard.set(isVideoHistogramVisible, forKey: "veyo.video.histogramVisible")
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if isVideoHistogramVisible {
+            refreshVideoHistogram(immediate: true)
+        }
+    }
+
     public func refreshVideoHistogram(immediate: Bool = false) {
         guard hasPlayableVideo, let clipID = selectedClipID, let renderer else { return }
         videoHistogramTask?.cancel()
@@ -3566,6 +3596,127 @@ public final class DarkroomViewModel {
                 guard let self, self.selectedClipID == clipID else { return }
                 self.activeVideoHistogram = bins
             }
+        }
+    }
+
+    // MARK: - Copy / Paste Grade (Single & Batch, Photo & Video)
+
+    public func copyActivePhotoGrade() {
+        guard activeAssetType == .photo, let item = selectedMediaItem else { return }
+        copiedPhotoGrade = photoGrade
+        copiedPhotoGradeSourceName = item.filename
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        showToast("已复制照片调色参数")
+    }
+
+    public func pasteCopiedPhotoGrade() {
+        guard activeAssetType == .photo, let clipID = selectedClipID, let copied = copiedPhotoGrade else { return }
+        var merged = copied
+        merged.crop = photoGrade.crop
+        merged.cropAspect = photoGrade.cropAspect
+        merged.rotationQuarterTurns = photoGrade.rotationQuarterTurns
+        photoGrade = merged
+        photoGradesByClipID[clipID] = merged
+        refreshPhotoPreview()
+        persistActiveProject()
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        showToast("已粘贴照片调色（保留当前裁切）")
+    }
+
+    public func copyActiveVideoGrade() {
+        guard activeAssetType == .video, let item = selectedMediaItem else { return }
+        copiedVideoGrade = grade
+        copiedVideoGradeSourceName = item.filename
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        showToast("已复制视频调色参数")
+    }
+
+    public func pasteCopiedVideoGrade() {
+        guard activeAssetType == .video, let clipID = selectedClipID, let copied = copiedVideoGrade else { return }
+        var merged = copied
+        merged.trimRange = grade.trimRange
+        grade = merged
+        gradesByClipID[clipID] = merged
+        if let lookID = merged.lookPresetID, VideoBuiltInLook.from(presetID: lookID) == nil {
+            renderer?.preloadCustomLUT(id: lookID)
+        }
+        renderer?.updateGrade(merged)
+        persistActiveProject()
+        if selectedVideoGradeSubTab == .curve || isVideoHistogramVisible {
+            refreshVideoHistogram(immediate: true)
+        }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        showToast("已粘贴视频调色（保留当前剪辑入出点）")
+    }
+
+    public func copyGradeFromMediaItem(id: UUID) {
+        guard let item = mediaItems.first(where: { $0.id == id }) else { return }
+        if item.assetType == .photo {
+            copiedPhotoGrade = effectivePhotoGrade(for: id)
+            copiedPhotoGradeSourceName = item.filename
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            showToast("已复制照片「\(item.filename)」调色")
+        } else {
+            copiedVideoGrade = effectiveVideoGrade(for: id)
+            copiedVideoGradeSourceName = item.filename
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            showToast("已复制视频「\(item.filename)」调色")
+        }
+    }
+
+    public func canPasteGrade(to ids: Set<UUID>) -> Bool {
+        guard !ids.isEmpty else { return false }
+        for item in mediaItems where ids.contains(item.id) {
+            if item.assetType == .photo && copiedPhotoGrade != nil { return true }
+            if item.assetType == .video && copiedVideoGrade != nil { return true }
+        }
+        return false
+    }
+
+    public func pasteGradeToMediaItems(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        var photoCount = 0
+        var videoCount = 0
+
+        for item in mediaItems where ids.contains(item.id) {
+            if item.assetType == .photo, let copied = copiedPhotoGrade {
+                let existing = effectivePhotoGrade(for: item.id)
+                var merged = copied
+                merged.crop = existing.crop
+                merged.cropAspect = existing.cropAspect
+                merged.rotationQuarterTurns = existing.rotationQuarterTurns
+                photoGradesByClipID[item.id] = merged
+                if item.id == selectedClipID && activeAssetType == .photo {
+                    photoGrade = merged
+                    refreshPhotoPreview()
+                }
+                photoCount += 1
+            } else if item.assetType == .video, let copied = copiedVideoGrade {
+                let existing = effectiveVideoGrade(for: item.id)
+                var merged = copied
+                merged.trimRange = existing.trimRange
+                gradesByClipID[item.id] = merged
+                if item.id == selectedClipID && activeAssetType == .video {
+                    grade = merged
+                    renderer?.updateGrade(merged)
+                }
+                videoCount += 1
+            }
+        }
+
+        let total = photoCount + videoCount
+        guard total > 0 else {
+            showToast("没有匹配类型的可粘贴调色参数")
+            return
+        }
+        persistActiveProject()
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        if photoCount > 0 && videoCount > 0 {
+            showToast("已批量粘贴调色到 \(photoCount) 张照片与 \(videoCount) 段视频")
+        } else if photoCount > 0 {
+            showToast("已批量粘贴调色到 \(photoCount) 张照片")
+        } else {
+            showToast("已批量粘贴调色到 \(videoCount) 段视频")
         }
     }
 
@@ -6333,6 +6484,7 @@ public final class DarkroomViewModel {
         selectedWorkspaceClipID = id
         if id != nil {
             selectedWorkspaceAudioClipID = nil
+            selectedWorkspaceTextID = nil
         }
     }
 
@@ -6345,8 +6497,80 @@ public final class DarkroomViewModel {
         selectedWorkspaceAudioClipID = id
         if id != nil {
             selectedWorkspaceClipID = nil
+            selectedWorkspaceTextID = nil
             activeTransitionEditClipID = nil
         }
+    }
+
+    public var selectedWorkspaceTextItem: WorkspaceTextOverlayItem? {
+        guard let id = selectedWorkspaceTextID else { return nil }
+        return workspaceTimeline.textOverlays.first(where: { $0.id == id })
+    }
+
+    public var activeWorkspaceTextOverlays: [WorkspaceTextOverlayItem] {
+        workspaceTimeline.activeTextOverlays(at: workspacePlayheadSeconds)
+    }
+
+    public func selectWorkspaceTextOverlay(_ id: UUID?) {
+        selectedWorkspaceTextID = id
+        if id != nil {
+            selectedWorkspaceClipID = nil
+            selectedWorkspaceAudioClipID = nil
+            activeTransitionEditClipID = nil
+        }
+    }
+
+    public func addWorkspaceTextOverlay(
+        text: String,
+        startSeconds: Double? = nil,
+        durationSeconds: Double = 3.0,
+        fontSize: Double = 44,
+        colorHex: String = "#FFFFFF",
+        normalizedY: Double = 0.84,
+        hasBackground: Bool = true
+    ) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        pushWorkspaceUndoSnapshot()
+        let total = max(0.5, workspaceTotalDuration)
+        let start = min(max(0, startSeconds ?? workspacePlayheadSeconds), max(0, total - 0.2))
+        let clampedDur = min(max(0.2, durationSeconds), max(0.2, total - start))
+        let item = WorkspaceTextOverlayItem(
+            text: trimmed,
+            startSeconds: start,
+            durationSeconds: clampedDur,
+            fontSize: fontSize,
+            colorHex: colorHex,
+            normalizedY: normalizedY,
+            hasBackground: hasBackground
+        )
+        workspaceTimeline.textOverlays.append(item)
+        selectWorkspaceTextOverlay(item.id)
+        schedulePersistActiveProject()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        showToast("已添加文字字幕")
+    }
+
+    public func updateWorkspaceTextOverlay(id: UUID, update: (inout WorkspaceTextOverlayItem) -> Void) {
+        guard let idx = workspaceTimeline.textOverlays.firstIndex(where: { $0.id == id }) else { return }
+        pushWorkspaceUndoSnapshot()
+        update(&workspaceTimeline.textOverlays[idx])
+        let total = max(0.5, workspaceTotalDuration)
+        workspaceTimeline.textOverlays[idx].startSeconds = min(max(0, workspaceTimeline.textOverlays[idx].startSeconds), max(0, total - 0.2))
+        workspaceTimeline.textOverlays[idx].durationSeconds = max(0.2, min(workspaceTimeline.textOverlays[idx].durationSeconds, max(0.2, total - workspaceTimeline.textOverlays[idx].startSeconds)))
+        schedulePersistActiveProject()
+    }
+
+    public func deleteWorkspaceTextOverlay(id: UUID) {
+        guard let idx = workspaceTimeline.textOverlays.firstIndex(where: { $0.id == id }) else { return }
+        pushWorkspaceUndoSnapshot()
+        workspaceTimeline.textOverlays.remove(at: idx)
+        if selectedWorkspaceTextID == id {
+            selectedWorkspaceTextID = nil
+        }
+        schedulePersistActiveProject()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        showToast("已删除文字字幕")
     }
 
     public func appendMediaItemsToWorkspace(_ ids: [UUID], showConfirmationToast: Bool = false) {
@@ -7722,6 +7946,7 @@ public final class DarkroomViewModel {
 
         let clipsSnapshot = workspaceTimeline.clips
         let audioClipsSnapshot = workspaceTimeline.audioClips
+        let textOverlaysSnapshot = workspaceTimeline.textOverlays
         let muteOriginalSnapshot = workspaceTimeline.isOriginalAudioMuted
         let preset = exportConfig.videoExportPreset
         let projectName = activeProject?.name ?? "VeyoWorkspace"
@@ -7796,6 +8021,7 @@ public final class DarkroomViewModel {
                 let finalURL = try await exporter.exportTimeline(
                     segments: segments,
                     audioSegments: audioSegments,
+                    textOverlays: textOverlaysSnapshot,
                     muteOriginalAudio: muteOriginalSnapshot,
                     outputURL: outURL,
                     preset: preset

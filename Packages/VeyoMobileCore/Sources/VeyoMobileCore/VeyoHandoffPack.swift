@@ -449,6 +449,9 @@ public struct HandoffVideoGrade: Codable, Equatable, Sendable {
     public var trimStartSeconds: Double
     public var trimEndSeconds: Double?
     public var lookPresetID: String?
+    public var bloom: Double? = nil
+    public var grain: Double? = nil
+    public var vignette: Double? = nil
 
     public static func from(_ grade: MobileGradeConfiguration) -> HandoffVideoGrade {
         HandoffVideoGrade(
@@ -465,7 +468,10 @@ public struct HandoffVideoGrade: Codable, Equatable, Sendable {
             colorMixer: grade.colorMixer.isDefault ? nil : .from(grade.colorMixer),
             trimStartSeconds: grade.trimRange.startSeconds,
             trimEndSeconds: grade.trimRange.endSeconds,
-            lookPresetID: grade.hasActiveLook ? grade.lookPresetID : nil
+            lookPresetID: grade.hasActiveLook ? grade.lookPresetID : nil,
+            bloom: grade.effects.bloom > 0 ? grade.effects.bloom : nil,
+            grain: grade.effects.grain > 0 ? grade.effects.grain : nil,
+            vignette: abs(grade.effects.vignette) > 1e-4 ? grade.effects.vignette : nil
         )
     }
 }
@@ -601,6 +607,11 @@ extension VeyoHandoffPack {
         if let incomingMixer = incoming.colorMixer {
             next.colorMixer = incomingMixer.toPhotoColorMixerSettings()
         }
+        next.effects = VideoEffectsSettings(
+            bloom: incoming.bloom ?? 0,
+            grain: incoming.grain ?? 0,
+            vignette: incoming.vignette ?? 0
+        )
         return next
     }
 

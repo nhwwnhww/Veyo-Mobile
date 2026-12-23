@@ -1,6 +1,7 @@
 @preconcurrency import AVFoundation
 import CoreGraphics
 import CoreMedia
+import CoreText
 import CoreVideo
 import Foundation
 import os
@@ -652,6 +653,7 @@ public final class MobileVideoExporter: @unchecked Sendable {
     public func exportTimeline(
         segments: [WorkspaceExportSegment],
         audioSegments: [WorkspaceExportAudioSegment] = [],
+        textOverlays: [WorkspaceTextOverlayItem] = [],
         muteOriginalAudio: Bool = false,
         outputURL: URL,
         preset: ExportPreset,
@@ -919,6 +921,7 @@ public final class MobileVideoExporter: @unchecked Sendable {
                 group.addTask {
                     try await self.pumpTimelineVideoSegments(
                         segments: segments,
+                        textOverlays: textOverlays,
                         writerBox: videoBox,
                         targetDims: targetDims,
                         targetFPS: targetFPS,
@@ -1024,8 +1027,96 @@ public final class MobileVideoExporter: @unchecked Sendable {
         ctx.draw(cgImage, in: drawRect)
     }
 
+    private static func parseHexColor(_ hex: String) -> CGColor {
+        let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        var rgb: UInt64 = 0xFFFFFF
+        if cleaned.count == 6, Scanner(string: cleaned).scanHexInt64(&rgb) {
+            let r = CGFloat((rgb >> 16) & 0xFF) / 255.0
+            let g = CGFloat((rgb >> 8) & 0xFF) / 255.0
+            let b = CGFloat(rgb & 0xFF) / 255.0
+            return CGColor(red: r, green: g, blue: b, alpha: 1.0)
+        }
+        return CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+    }
+
+    private static func drawTextOverlays(
+        _ overlays: [WorkspaceTextOverlayItem],
+        into pixelBuffer: CVPixelBuffer,
+        width: Int,
+        height: Int
+    ) {
+        guard !overlays.isEmpty else { return }
+        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+        guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let ctx = CGContext(
+            data: baseAddress,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else { return }
+
+        let canvasW = CGFloat(width)
+        let canvasH = CGFloat(height)
+        let scaleFactor = canvasH / 1080.0
+
+        for overlay in overlays {
+            let trimmed = overlay.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let fontSize = max(14.0, CGFloat(overlay.fontSize) * scaleFactor)
+            let font = CTFontCreateWithName("PingFangSC-Semibold" as CFString, fontSize, nil)
+            let textColor = parseHexColor(overlay.colorHex)
+            let attrs: [NSAttributedString.Key: Any] = [
+                NSAttributedString.Key(rawValue: kCTFontAttributeName as String): font,
+                NSAttributedString.Key(rawValue: kCTForegroundColorAttributeName as String): textColor,
+            ]
+            let attrStr = NSAttributedString(string: trimmed, attributes: attrs)
+            let line = CTLineCreateWithAttributedString(attrStr)
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            var leading: CGFloat = 0
+            let lineWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+            let lineHeight = ascent + descent
+
+            // CoreGraphics origin is bottom-left; normalizedY is top-down (0 = top, 1 = bottom)
+            let centerY = canvasH * (1.0 - CGFloat(overlay.normalizedY))
+            let originX = (canvasW - lineWidth) * 0.5
+            let baselineY = centerY - lineHeight * 0.5 + descent
+
+            ctx.saveGState()
+            if overlay.hasBackground {
+                let padX = fontSize * 0.48
+                let padY = fontSize * 0.24
+                let bgRect = CGRect(
+                    x: originX - padX,
+                    y: centerY - lineHeight * 0.5 - padY,
+                    width: lineWidth + padX * 2,
+                    height: lineHeight + padY * 2
+                )
+                let radius = min(bgRect.height * 0.35, 16 * scaleFactor)
+                let pillPath = CGPath(roundedRect: bgRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+                ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0.58))
+                ctx.addPath(pillPath)
+                ctx.fillPath()
+            } else {
+                ctx.setShadow(offset: CGSize(width: 0, height: -2 * scaleFactor), blur: 4 * scaleFactor, color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.78))
+            }
+            ctx.textMatrix = .identity
+            ctx.textPosition = CGPoint(x: originX, y: baselineY)
+            CTLineDraw(line, ctx)
+            ctx.restoreGState()
+        }
+    }
+
     private func pumpTimelineVideoSegments(
         segments: [WorkspaceExportSegment],
+        textOverlays: [WorkspaceTextOverlayItem],
         writerBox: SendableTimelineVideoWriterBox,
         targetDims: (width: Int, height: Int),
         targetFPS: Double,
@@ -1075,8 +1166,26 @@ public final class MobileVideoExporter: @unchecked Sendable {
                     if mappedSec <= lastAppendedSec + 0.001 {
                         mappedSec = lastAppendedSec + 0.002
                     }
+                    let activeTexts = textOverlays.filter {
+                        !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            && mappedSec >= $0.startSeconds
+                            && mappedSec <= $0.endSeconds
+                    }
+                    let frameBufferToAppend: CVPixelBuffer
+                    if !activeTexts.isEmpty {
+                        var overlayPB: CVPixelBuffer?
+                        let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &overlayPB)
+                        guard status == kCVReturnSuccess, let overlayPB else {
+                            throw MobileExportError.pixelBufferPoolUnavailable
+                        }
+                        Self.drawStillImage(stillImage, into: overlayPB, width: targetDims.width, height: targetDims.height)
+                        Self.drawTextOverlays(activeTexts, into: overlayPB, width: targetDims.width, height: targetDims.height)
+                        frameBufferToAppend = overlayPB
+                    } else {
+                        frameBufferToAppend = stillPB
+                    }
                     let outPTS = CMTime(seconds: mappedSec, preferredTimescale: 600)
-                    guard writerBox.adaptor.append(stillPB, withPresentationTime: outPTS) else {
+                    guard writerBox.adaptor.append(frameBufferToAppend, withPresentationTime: outPTS) else {
                         throw MobileExportError.writerFailed("写入时间线静态图片帧失败。")
                     }
                     lastAppendedSec = mappedSec
@@ -1172,6 +1281,17 @@ public final class MobileVideoExporter: @unchecked Sendable {
                         clampUnormOutput: true,
                         textureCache: writerBox.cache
                     )
+
+                    if !textOverlays.isEmpty {
+                        let activeTexts = textOverlays.filter {
+                            !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                && mappedSec >= $0.startSeconds
+                                && mappedSec <= $0.endSeconds
+                        }
+                        if !activeTexts.isEmpty {
+                            Self.drawTextOverlays(activeTexts, into: outputPB, width: targetDims.width, height: targetDims.height)
+                        }
+                    }
 
                     let outPTS = CMTime(seconds: mappedSec, preferredTimescale: 600)
                     guard writerBox.adaptor.append(outputPB, withPresentationTime: outPTS) else {

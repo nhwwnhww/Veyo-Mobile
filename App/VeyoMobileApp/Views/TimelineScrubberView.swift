@@ -531,7 +531,7 @@ struct WorkspaceTimelineView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             } else {
                 timelineCanvas
-                    .frame(height: 164)
+                    .frame(height: viewModel.workspaceTimeline.textOverlays.isEmpty ? 164 : 200)
 
                 if let tool = activeInlineTool {
                     if let audioClip = viewModel.selectedWorkspaceAudioClip,
@@ -553,6 +553,11 @@ struct WorkspaceTimelineView: View {
         }
         .animation(.developPanelSpring, value: isEditingTransition)
         .background(VeyoTheme.canvas)
+        .sheet(isPresented: $viewModel.isShowingWorkspaceTextSheet) {
+            WorkspaceTextEditorSheet(viewModel: viewModel)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
         .onAppear {
             viewModel.prepareWorkspaceOnEnter()
         }
@@ -616,6 +621,41 @@ struct WorkspaceTimelineView: View {
                 .contentShape(Rectangle())
                 .onTapGesture {
                     viewModel.toggleWorkspacePlayback()
+                }
+                .overlay {
+                    if !viewModel.activeWorkspaceTextOverlays.isEmpty {
+                        GeometryReader { monitorGeo in
+                            let h = max(1, monitorGeo.size.height)
+                            let scale = h / 1080.0
+                            ZStack {
+                                ForEach(viewModel.activeWorkspaceTextOverlays) { item in
+                                    let isSelected = viewModel.selectedWorkspaceTextID == item.id
+                                    Text(item.text)
+                                        .font(.system(size: max(11, CGFloat(item.fontSize) * scale), weight: .semibold))
+                                        .foregroundStyle(workspaceHexColor(item.colorHex))
+                                        .multilineTextAlignment(.center)
+                                        .padding(.horizontal, item.hasBackground ? 10 : 4)
+                                        .padding(.vertical, item.hasBackground ? 5 : 2)
+                                        .background(
+                                            item.hasBackground
+                                                ? Color.black.opacity(0.58)
+                                                : Color.clear,
+                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                .stroke(isSelected ? Color.purple : Color.clear, lineWidth: 1.5)
+                                        )
+                                        .shadow(color: item.hasBackground ? .clear : .black.opacity(0.8), radius: 3, y: 1)
+                                        .position(x: monitorGeo.size.width * 0.5, y: h * CGFloat(item.normalizedY))
+                                        .onTapGesture {
+                                            viewModel.selectWorkspaceTextOverlay(item.id)
+                                            viewModel.isShowingWorkspaceTextSheet = true
+                                        }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -723,6 +763,11 @@ struct WorkspaceTimelineView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         timeRulerView
                             .frame(height: rulerHeight)
+
+                        if !viewModel.workspaceTimeline.textOverlays.isEmpty {
+                            textTrackRow
+                                .frame(height: 28)
+                        }
 
                         clipTrackRow
                             .frame(height: trackHeight)
@@ -1396,7 +1441,86 @@ struct WorkspaceTimelineView: View {
 
     // MARK: - Bottom Contextual Action Toolbar
 
+    private var textTrackRow: some View {
+        let totalWidth = max(120, CGFloat(max(viewModel.workspaceTotalDuration, 1.0)) * pixelsPerSecond)
+        return ZStack(alignment: .leading) {
+            Color.clear.frame(width: totalWidth, height: 28)
+            ForEach(viewModel.workspaceTimeline.textOverlays) { item in
+                let isSelected = viewModel.selectedWorkspaceTextID == item.id
+                let x = CGFloat(item.startSeconds) * pixelsPerSecond
+                let w = max(44, CGFloat(item.durationSeconds) * pixelsPerSecond)
+                HStack(spacing: 4) {
+                    Image(systemName: "textformat")
+                        .font(.system(size: 9, weight: .bold))
+                    Text(item.text)
+                        .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 7)
+                .frame(width: w, height: 26, alignment: .leading)
+                .background(
+                    (isSelected ? Color.purple : Color.purple.opacity(0.68)),
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(isSelected ? Color.white : Color.purple.opacity(0.4), lineWidth: isSelected ? 1.5 : 0.8)
+                )
+                .offset(x: x)
+                .onTapGesture {
+                    viewModel.selectWorkspaceTextOverlay(item.id)
+                }
+                .onLongPressGesture(minimumDuration: 0.35) {
+                    viewModel.selectWorkspaceTextOverlay(item.id)
+                    viewModel.isShowingWorkspaceTextSheet = true
+                }
+            }
+        }
+        .frame(width: totalWidth, height: 28, alignment: .leading)
+    }
+
+    private func workspaceHexColor(_ hex: String) -> Color {
+        let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        var rgb: UInt64 = 0xFFFFFF
+        if cleaned.count == 6, Scanner(string: cleaned).scanHexInt64(&rgb) {
+            return Color(
+                red: Double((rgb >> 16) & 0xFF) / 255.0,
+                green: Double((rgb >> 8) & 0xFF) / 255.0,
+                blue: Double(rgb & 0xFF) / 255.0
+            )
+        }
+        return .white
+    }
+
     private var bottomActionToolbar: some View {
+        if let textItem = viewModel.selectedWorkspaceTextItem {
+            return AnyView(
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 24) {
+                        workspaceToolButton(icon: "chevron.left", title: "返回", enabled: true) {
+                            activeInlineTool = nil
+                            viewModel.selectWorkspaceTextOverlay(nil)
+                            if viewModel.selectedWorkspaceClipID == nil {
+                                viewModel.selectWorkspaceClip(viewModel.workspaceTimeline.clips.first?.id)
+                            }
+                        }
+                        workspaceToolButton(icon: "pencil", title: "编辑文字", enabled: true) {
+                            viewModel.isShowingWorkspaceTextSheet = true
+                        }
+                        workspaceToolButton(icon: "plus.circle", title: "新增字幕", enabled: true) {
+                            viewModel.selectWorkspaceTextOverlay(nil)
+                            viewModel.isShowingWorkspaceTextSheet = true
+                        }
+                        workspaceToolButton(icon: "trash", title: "删除", enabled: true, isDestructive: true) {
+                            viewModel.deleteWorkspaceTextOverlay(id: textItem.id)
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                }
+            )
+        }
+
         if viewModel.selectedWorkspaceAudioClip != nil {
             return AnyView(
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -1455,6 +1579,11 @@ struct WorkspaceTimelineView: View {
                     workspaceToolButton(icon: "music.note", title: "音乐", enabled: true) {
                         activeInlineTool = nil
                         viewModel.openWorkspaceMusicPicker(replacing: false)
+                    }
+                    workspaceToolButton(icon: "textformat", title: "文字", enabled: hasClips) {
+                        activeInlineTool = nil
+                        viewModel.selectWorkspaceTextOverlay(nil)
+                        viewModel.isShowingWorkspaceTextSheet = true
                     }
                     workspaceToolButton(icon: "plus.square.on.square", title: "复制", enabled: hasSelection) {
                         viewModel.duplicateSelectedWorkspaceClip()
@@ -2570,3 +2699,226 @@ struct VideoWorkflowExportView: View {
         return String(format: "%02d:%02d", m, s)
     }
 }
+
+// MARK: - Workspace T1 Text / Subtitle Editor Sheet
+
+struct WorkspaceTextEditorSheet: View {
+    @Bindable var viewModel: DarkroomViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var text: String = ""
+    @State private var startSeconds: Double = 0
+    @State private var durationSeconds: Double = 3.0
+    @State private var fontSize: Double = 44
+    @State private var colorHex: String = "#FFFFFF"
+    @State private var normalizedY: Double = 0.84
+    @State private var hasBackground: Bool = true
+
+    private let colorPresets: [(name: String, hex: String, color: Color)] = [
+        ("白", "#FFFFFF", .white),
+        ("暖黄", "#FFD666", Color(red: 1.0, green: 0.84, blue: 0.40)),
+        ("青蓝", "#5CE1E6", Color(red: 0.36, green: 0.88, blue: 0.90)),
+        ("珊瑚", "#FF7A7A", Color(red: 1.0, green: 0.48, blue: 0.48)),
+        ("纯黑", "#111111", Color(white: 0.08))
+    ]
+
+    private var editingItem: WorkspaceTextOverlayItem? {
+        viewModel.selectedWorkspaceTextItem
+    }
+
+    private var totalDuration: Double {
+        max(0.5, viewModel.workspaceTotalDuration)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("字幕 / 标题内容")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                        TextField("输入字幕或标题文字…", text: $text, axis: .vertical)
+                            .lineLimit(2...4)
+                            .padding(12)
+                            .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(VeyoTheme.border, lineWidth: 1)
+                            )
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("开始时间")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                            Spacer()
+                            Text(String(format: "%.1fs", startSeconds))
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(VeyoTheme.accent)
+                        }
+                        Slider(value: $startSeconds, in: 0...max(0.2, totalDuration - 0.2), step: 0.1)
+                            .tint(VeyoTheme.accent)
+
+                        HStack {
+                            Text("持续时长")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                            Spacer()
+                            Text(String(format: "%.1fs", durationSeconds))
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(VeyoTheme.accent)
+                        }
+                        Slider(value: $durationSeconds, in: 0.3...max(0.5, totalDuration - startSeconds), step: 0.1)
+                            .tint(VeyoTheme.accent)
+                    }
+                    .padding(12)
+                    .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Text("字号")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                            Spacer()
+                            Text("\(Int(fontSize.rounded())) pt")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(VeyoTheme.accent)
+                        }
+                        Slider(value: $fontSize, in: 22...84, step: 2)
+                            .tint(VeyoTheme.accent)
+
+                        HStack(spacing: 8) {
+                            Text("位置")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                            Spacer()
+                            positionChip("顶部", y: 0.16)
+                            positionChip("居中", y: 0.50)
+                            positionChip("底部", y: 0.84)
+                        }
+
+                        HStack(spacing: 10) {
+                            Text("颜色")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                            Spacer()
+                            ForEach(colorPresets, id: \.hex) { preset in
+                                Button {
+                                    colorHex = preset.hex
+                                } label: {
+                                    Circle()
+                                        .fill(preset.color)
+                                        .frame(width: 24, height: 24)
+                                        .overlay(
+                                            Circle()
+                                                .stroke(colorHex == preset.hex ? VeyoTheme.accent : Color.white.opacity(0.25), lineWidth: colorHex == preset.hex ? 2.5 : 1)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        Toggle(isOn: $hasBackground) {
+                            Text("半透明黑底胶囊（提升可读性）")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(VeyoTheme.textPrimary)
+                        }
+                        .tint(VeyoTheme.accent)
+                    }
+                    .padding(12)
+                    .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                    if let existing = editingItem {
+                        Button(role: .destructive) {
+                            viewModel.deleteWorkspaceTextOverlay(id: existing.id)
+                            dismiss()
+                        } label: {
+                            Label("删除此字幕", systemImage: "trash")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(Color.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(16)
+            }
+            .background(VeyoTheme.canvas)
+            .navigationTitle(editingItem == nil ? "添加文字字幕" : "编辑文字字幕")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(editingItem == nil ? "添加" : "保存") {
+                        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return }
+                        if let existing = editingItem {
+                            viewModel.updateWorkspaceTextOverlay(id: existing.id) { item in
+                                item.text = trimmed
+                                item.startSeconds = startSeconds
+                                item.durationSeconds = durationSeconds
+                                item.fontSize = fontSize
+                                item.colorHex = colorHex
+                                item.normalizedY = normalizedY
+                                item.hasBackground = hasBackground
+                            }
+                        } else {
+                            viewModel.addWorkspaceTextOverlay(
+                                text: trimmed,
+                                startSeconds: startSeconds,
+                                durationSeconds: durationSeconds,
+                                fontSize: fontSize,
+                                colorHex: colorHex,
+                                normalizedY: normalizedY,
+                                hasBackground: hasBackground
+                            )
+                        }
+                        dismiss()
+                    }
+                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .onAppear {
+                if let existing = editingItem {
+                    text = existing.text
+                    startSeconds = existing.startSeconds
+                    durationSeconds = existing.durationSeconds
+                    fontSize = existing.fontSize
+                    colorHex = existing.colorHex
+                    normalizedY = existing.normalizedY
+                    hasBackground = existing.hasBackground
+                } else {
+                    text = ""
+                    startSeconds = min(viewModel.workspacePlayheadSeconds, max(0, totalDuration - 0.3))
+                    durationSeconds = min(3.0, max(0.3, totalDuration - startSeconds))
+                    fontSize = 44
+                    colorHex = "#FFFFFF"
+                    normalizedY = 0.84
+                    hasBackground = true
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func positionChip(_ title: String, y: Double) -> some View {
+        let isSelected = abs(normalizedY - y) < 0.05
+        return Button {
+            normalizedY = y
+        } label: {
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(isSelected ? VeyoTheme.onAccent : VeyoTheme.textSecondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(isSelected ? VeyoTheme.accent : VeyoTheme.controlSurface, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+

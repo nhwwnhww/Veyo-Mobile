@@ -520,11 +520,21 @@ struct ExportHubView: View {
         MediaBinColumnDensity(rawValue: columnDensityRaw) ?? .two
     }
 
-    private var gridColumns: [GridItem] {
+    private func gridColumns(isLandscape: Bool) -> [GridItem] {
         let spacing: CGFloat = (columnDensity == .four) ? 4 : 10
+        let count: Int
+        if isLandscape {
+            switch columnDensity {
+            case .one: count = 2
+            case .two: count = 4
+            case .four: count = 5
+            }
+        } else {
+            count = columnDensity.rawValue
+        }
         return Array(
             repeating: GridItem(.flexible(), spacing: spacing),
-            count: columnDensity.rawValue
+            count: count
         )
     }
 
@@ -587,57 +597,66 @@ struct ExportHubView: View {
     }
 
     var body: some View {
-        VStack(spacing: 10) {
-            if !viewModel.mediaItems.isEmpty {
-                exportHeaderAndFilters
-                    .padding(.horizontal, 14)
-            }
+        GeometryReader { geo in
+            let isLandscape = geo.size.width > geo.size.height
 
-            if viewModel.mediaItems.isEmpty {
-                emptyStateView(
-                    icon: "square.and.arrow.up.on.square",
-                    title: "暂无可导出的素材",
-                    subtitle: "请先在 Media Bin 导入照片或视频素材"
-                )
-            } else if visibleItems.isEmpty {
-                filteredEmptyView
-            } else {
-                ScrollView {
-                    LazyVGrid(columns: gridColumns, spacing: gridVerticalSpacing) {
-                        ForEach(visibleItems) { item in
-                            let edited = viewModel.isItemEdited(item)
-                            ExportMediaCardView(
-                                item: item,
-                                thumbnail: viewModel.thumbnails[item.id],
-                                isEdited: edited,
-                                density: columnDensity,
-                                isSelectionMode: isSelectionMode,
-                                isMultiSelected: selectedIDs.contains(item.id),
-                                formattedDate: Self.dateFormatter.string(from: item.captureDate),
-                                onTap: {
-                                    if isSelectionMode {
-                                        guard item.availability == .available else { return }
-                                        toggleSelection(for: item.id)
-                                    } else {
-                                        Task {
-                                            await viewModel.selectAndDevelop(item: item)
-                                        }
-                                    }
-                                },
-                                onLongPress: {
-                                    guard item.availability == .available else { return }
-                                    enterSelectionMode(selecting: item.id)
-                                }
-                            )
-                        }
-                    }
-                    .padding(.horizontal, gridHorizontalPadding)
-                    .padding(.bottom, isSelectionMode ? 14 : 16)
+            VStack(spacing: isLandscape ? 8 : 10) {
+                if isLandscape {
+                    landscapeExportTopBar
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
+                } else if !viewModel.mediaItems.isEmpty {
+                    exportHeaderAndFilters
+                        .padding(.horizontal, 14)
                 }
-                .refreshable {
-                    await viewModel.refreshMediaBinAvailability()
+
+                if viewModel.mediaItems.isEmpty {
+                    emptyStateView(
+                        icon: "square.and.arrow.up.on.square",
+                        title: "暂无可导出的素材",
+                        subtitle: "请先在 Media Bin 导入照片或视频素材"
+                    )
+                } else if visibleItems.isEmpty {
+                    filteredEmptyView
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: gridColumns(isLandscape: isLandscape), spacing: gridVerticalSpacing) {
+                            ForEach(visibleItems) { item in
+                                let edited = viewModel.isItemEdited(item)
+                                ExportMediaCardView(
+                                    item: item,
+                                    thumbnail: viewModel.thumbnails[item.id],
+                                    isEdited: edited,
+                                    density: columnDensity,
+                                    isSelectionMode: isSelectionMode,
+                                    isMultiSelected: selectedIDs.contains(item.id),
+                                    formattedDate: Self.dateFormatter.string(from: item.captureDate),
+                                    onTap: {
+                                        if isSelectionMode {
+                                            guard item.availability == .available else { return }
+                                            toggleSelection(for: item.id)
+                                        } else {
+                                            Task {
+                                                await viewModel.selectAndDevelop(item: item)
+                                            }
+                                        }
+                                    },
+                                    onLongPress: {
+                                        guard item.availability == .available else { return }
+                                        enterSelectionMode(selecting: item.id)
+                                    }
+                                )
+                            }
+                        }
+                        .padding(.horizontal, gridHorizontalPadding)
+                        .padding(.bottom, isSelectionMode ? 14 : 16)
+                    }
+                    .refreshable {
+                        await viewModel.refreshMediaBinAvailability()
+                    }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .safeAreaInset(edge: .bottom) {
             if isSelectionMode {
@@ -706,6 +725,109 @@ struct ExportHubView: View {
             if oldValue && !newValue {
                 exitSelectionMode()
             }
+        }
+    }
+
+    // MARK: - Landscape Top Bar
+
+    private var landscapeExportTopBar: some View {
+        HStack(spacing: 8) {
+            DevelopLandscapeTabSwitcher(
+                activeTab: viewModel.activeTab,
+                availableTabs: viewModel.availableWorkspaceTabs,
+                onSelect: { viewModel.switchTab(to: $0) }
+            )
+
+            if !viewModel.mediaItems.isEmpty {
+                HStack(spacing: 2) {
+                    ForEach(ExportEditFilter.allCases) { filter in
+                        let active = editFilter == filter
+                        let label = (filter == .edited && viewModel.editedItemCount > 0)
+                            ? "\(filter.displayName) (\(viewModel.editedItemCount))"
+                            : filter.displayName
+                        Button {
+                            withAnimation(.developPanelSpring) {
+                                editFilter = filter
+                            }
+                        } label: {
+                            Text(label)
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(active ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(active ? VeyoTheme.activePill : Color.clear, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(2)
+                .background(VeyoTheme.surface, in: Capsule())
+                .overlay(Capsule().stroke(VeyoTheme.border, lineWidth: 1))
+            }
+
+            Spacer(minLength: 4)
+
+            if !viewModel.mediaItems.isEmpty {
+                if isSelectionMode {
+                    Button {
+                        exitSelectionMode()
+                    } label: {
+                        Text("取消")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(VeyoTheme.controlSurface, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        if areAllVisibleOnlineSelected {
+                            selectedIDs.subtract(visibleOnlineIDs)
+                        } else {
+                            selectedIDs.formUnion(visibleOnlineIDs)
+                        }
+                    } label: {
+                        Text(areAllVisibleOnlineSelected ? "取消全选" : "全选")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(VeyoTheme.onAccent)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(VeyoTheme.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(visibleOnlineIDs.isEmpty)
+                } else {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        withAnimation(.developPanelSpring) {
+                            isSelectionMode = true
+                        }
+                    } label: {
+                        Text("选择")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(visibleOnlineIDs.isEmpty ? VeyoTheme.textMuted : VeyoTheme.textPrimary)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(VeyoTheme.controlSurface, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(visibleOnlineIDs.isEmpty)
+                }
+            }
+
+            Button {
+                OrientationManager.shared.toggleManualLandscape(currentlyLandscape: true)
+            } label: {
+                Image(systemName: "rectangle.portrait.rotate")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.accent)
+                    .frame(width: 28, height: 28)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 0.75))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("切换竖屏")
         }
     }
 

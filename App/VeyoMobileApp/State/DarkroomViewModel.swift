@@ -1297,7 +1297,7 @@ public final class DarkroomViewModel {
 
     public func syncOrientationLock() {
         let allowLandscape = isFullscreenPreviewPresented
-            || (activeProject != nil && (activeTab == .develop || activeTab == .workspace))
+            || (activeProject != nil && (activeTab == .develop || activeTab == .workspace || activeTab == .export))
         OrientationManager.shared.setAllowLandscape(allowLandscape)
     }
 

@@ -2881,54 +2881,166 @@ struct WorkspaceExportSheetView: View {
 
 struct VideoWorkflowExportView: View {
     @Bindable var viewModel: DarkroomViewModel
+    @AppStorage("veyo.landscape.export.rightRatio") private var landscapeRightPanelRatio: Double = 0.42
     @State private var isShowingShareSheet = false
     @State private var isScrubbingPreview = false
     @State private var localScrubSeconds: Double = 0
 
+    private let defaultLandscapeRightRatio: Double = 0.42
+
     var body: some View {
-        VStack(spacing: 0) {
-            finalPreviewMonitor
-                .padding(.horizontal, 12)
-                .padding(.top, 6)
-
-            ScrollView(showsIndicators: false) {
-                VStack(spacing: 12) {
-                    presetsSection
-                    videoParametersCard
-                    filenameCard
-
-                    if let error = viewModel.workspaceExportErrorMessage {
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(VeyoTheme.destructive)
-                            Text(error)
-                                .font(.caption)
-                                .foregroundStyle(VeyoTheme.destructive)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
-                        .background(VeyoTheme.destructive.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.top, 12)
-                .padding(.bottom, 18)
+        GeometryReader { geo in
+            let isLandscape = geo.size.width > geo.size.height
+            if isLandscape {
+                landscapeExportLayout(size: geo.size)
+            } else {
+                portraitExportLayout
             }
-
-            stickyDeliveryFooter
         }
         .background(VeyoTheme.canvas)
         .onAppear {
-            viewModel.prepareWorkspaceOnEnter()
+            if !viewModel.workspaceTimeline.clips.isEmpty, viewModel.selectedWorkspaceClipID == nil {
+                viewModel.prepareWorkspaceOnEnter()
+            } else {
+                viewModel.renderer?.forceRedraw()
+            }
         }
         .onDisappear {
             viewModel.pauseWorkspacePlayback()
         }
     }
 
-    // MARK: - Top Final Preview Monitor
+    // MARK: - Portrait Layout
 
-    private var finalPreviewMonitor: some View {
+    private var portraitExportLayout: some View {
+        VStack(spacing: 0) {
+            finalPreviewMonitor(isLandscape: false)
+                .frame(height: 248)
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
+
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 12) {
+                    presetsSection(compact: false)
+                    videoParametersCard(compact: false)
+                    filenameCard(compact: false)
+                    exportErrorBanner
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 12)
+                .padding(.bottom, 18)
+            }
+
+            stickyDeliveryFooter(isLandscape: false)
+        }
+    }
+
+    // MARK: - Landscape Studio Export Layout
+
+    private func landscapeExportLayout(size: CGSize) -> some View {
+        let innerWidth = max(320, size.width - 12)
+        let splitSpan = max(240, innerWidth - 12)
+        let minRatio = Double(min(272 / splitSpan, 0.48))
+        let maxRatio = Double(max(minRatio, min(0.56, (splitSpan - 260) / splitSpan)))
+        let clampedRatio = min(max(landscapeRightPanelRatio, minRatio), maxRatio)
+        let rightPanelWidth = splitSpan * CGFloat(clampedRatio)
+
+        return HStack(spacing: 0) {
+            finalPreviewMonitor(isLandscape: true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            LandscapeSplitHandle(
+                axis: .vertical,
+                ratio: $landscapeRightPanelRatio,
+                defaultRatio: defaultLandscapeRightRatio,
+                range: minRatio...maxRatio,
+                totalSpan: splitSpan,
+                inverted: true,
+                coordinateSpaceName: "exportLandscapeSplit"
+            )
+            .zIndex(20)
+
+            landscapeRightInspectorPanel
+                .frame(width: rightPanelWidth)
+                .frame(maxHeight: .infinity)
+        }
+        .coordinateSpace(name: "exportLandscapeSplit")
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+    }
+
+    private var landscapeRightInspectorPanel: some View {
+        VStack(spacing: 0) {
+            // Compact Studio Header
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    Image(systemName: "film.stack")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(VeyoTheme.accent)
+                    Text("成片导出")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                }
+
+                Spacer(minLength: 4)
+
+                Text("MP4 · 预估 \(viewModel.workspaceEstimatedFileSizeText)")
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(VeyoTheme.accent)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(VeyoTheme.accent.opacity(0.14), in: Capsule())
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+
+            Rectangle()
+                .fill(VeyoTheme.border.opacity(0.65))
+                .frame(height: 0.75)
+
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 10) {
+                    presetsSection(compact: true)
+                    videoParametersCard(compact: true)
+                    filenameCard(compact: true)
+                    exportErrorBanner
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            stickyDeliveryFooter(isLandscape: true)
+        }
+        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(VeyoTheme.border, lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private var exportErrorBanner: some View {
+        if let error = viewModel.workspaceExportErrorMessage {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(VeyoTheme.destructive)
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(VeyoTheme.destructive)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(VeyoTheme.destructive.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+    }
+
+    // MARK: - Final Preview Monitor
+
+    private func finalPreviewMonitor(isLandscape: Bool) -> some View {
         ZStack {
             Color.black
 
@@ -2973,10 +3085,62 @@ struct VideoWorkflowExportView: View {
                 .onTapGesture {
                     viewModel.toggleWorkspacePlayback()
                 }
+            }
 
-                // Top floating status & live spec pills
-                VStack {
-                    HStack {
+            // Top floating HUD + Bottom playback scrubber
+            VStack {
+                if isLandscape {
+                    HStack(spacing: 6) {
+                        DevelopLandscapeTabSwitcher(
+                            activeTab: viewModel.activeTab,
+                            availableTabs: viewModel.availableWorkspaceTabs,
+                            onSelect: { viewModel.switchTab(to: $0) }
+                        )
+
+                        if !viewModel.workspaceTimeline.clips.isEmpty {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(VeyoTheme.accent)
+                                    .frame(width: 6, height: 6)
+                                Text("Final · \(viewModel.workspaceTimeline.clips.count) 片段")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.75))
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Text("\(viewModel.exportConfig.videoResolution.shortName) · \(viewModel.exportConfig.videoFrameRate.shortName) · \(viewModel.exportConfig.videoCodec.shortName)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(VeyoTheme.accent)
+                            .lineLimit(1)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.75))
+
+                        Button {
+                            OrientationManager.shared.toggleManualLandscape(currentlyLandscape: true)
+                        } label: {
+                            Image(systemName: "rectangle.portrait.rotate")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(VeyoTheme.accent)
+                                .frame(width: 28, height: 28)
+                                .background(.ultraThinMaterial, in: Circle())
+                                .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("切换竖屏")
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.top, 8)
+                } else if !viewModel.workspaceTimeline.clips.isEmpty {
+                    HStack(spacing: 6) {
                         HStack(spacing: 5) {
                             Circle()
                                 .fill(VeyoTheme.accent)
@@ -2997,20 +3161,34 @@ struct VideoWorkflowExportView: View {
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
                             .background(.black.opacity(0.6), in: Capsule())
+
+                        Button {
+                            OrientationManager.shared.toggleManualLandscape(currentlyLandscape: false)
+                        } label: {
+                            Image(systemName: "rectangle.landscape.rotate")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.9))
+                                .frame(width: 26, height: 26)
+                                .background(.black.opacity(0.6), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("横屏导出")
                     }
                     .padding(10)
+                }
 
-                    Spacer()
+                Spacer()
 
+                if !viewModel.workspaceTimeline.clips.isEmpty {
                     // Compact playback bar at bottom of monitor
                     HStack(spacing: 10) {
                         Button {
                             viewModel.toggleWorkspacePlayback()
                         } label: {
                             Image(systemName: viewModel.isWorkspacePlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 14, weight: .bold))
+                                .font(.system(size: 13, weight: .bold))
                                 .foregroundStyle(.white)
-                                .frame(width: 30, height: 30)
+                                .frame(width: 28, height: 28)
                                 .background(.black.opacity(0.55), in: Circle())
                         }
                         .buttonStyle(.plain)
@@ -3049,7 +3227,7 @@ struct VideoWorkflowExportView: View {
                             .frame(minWidth: 78, alignment: .trailing)
                     }
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, isLandscape ? 7 : 8)
                     .background(
                         LinearGradient(
                             colors: [.clear, .black.opacity(0.78)],
@@ -3060,7 +3238,6 @@ struct VideoWorkflowExportView: View {
                 }
             }
         }
-        .frame(height: 248)
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -3070,8 +3247,8 @@ struct VideoWorkflowExportView: View {
 
     // MARK: - Quick Delivery Presets
 
-    private var presetsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func presetsSection(compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: compact ? 6 : 8) {
             HStack {
                 Text("交付预设")
                     .font(.caption.weight(.semibold))
@@ -3087,7 +3264,7 @@ struct VideoWorkflowExportView: View {
                 }
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: compact ? 6 : 8) {
                 ForEach(ExportPresetKind.builtInPresets) { kind in
                     let active = viewModel.exportConfig.presetKind == kind
                     Button {
@@ -3095,16 +3272,18 @@ struct VideoWorkflowExportView: View {
                         viewModel.resetWorkspaceExportResult()
                     } label: {
                         Text(kind.videoShortTitle)
-                            .font(.caption.weight(.semibold))
+                            .font((compact ? Font.caption2 : Font.caption).weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .foregroundStyle(active ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
+                            .padding(.vertical, compact ? 7 : 8)
                             .background(
-                                active ? VeyoTheme.accent : VeyoTheme.surface,
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                active ? VeyoTheme.accent : (compact ? VeyoTheme.canvas.opacity(0.6) : VeyoTheme.surface),
+                                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
                             )
                             .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
                                     .stroke(active ? VeyoTheme.accent : VeyoTheme.border, lineWidth: 1)
                             )
                     }
@@ -3116,14 +3295,15 @@ struct VideoWorkflowExportView: View {
 
     // MARK: - Core Video Parameters Card
 
-    private var videoParametersCard: some View {
-        VStack(spacing: 12) {
-            parameterRow(title: "分辨率") {
-                HStack(spacing: 6) {
+    private func videoParametersCard(compact: Bool) -> some View {
+        VStack(spacing: compact ? 9 : 12) {
+            parameterRow(title: "分辨率", compact: compact) {
+                HStack(spacing: compact ? 4 : 6) {
                     ForEach(ExportResolution.allCases) { res in
                         optionPill(
                             title: res.shortName,
-                            selected: viewModel.exportConfig.videoResolution == res
+                            selected: viewModel.exportConfig.videoResolution == res,
+                            compact: compact
                         ) {
                             viewModel.updateExportConfig { $0.videoResolution = res }
                             viewModel.resetWorkspaceExportResult()
@@ -3134,12 +3314,13 @@ struct VideoWorkflowExportView: View {
 
             Divider().overlay(VeyoTheme.border.opacity(0.5))
 
-            parameterRow(title: "帧率") {
-                HStack(spacing: 6) {
+            parameterRow(title: "帧率", compact: compact) {
+                HStack(spacing: compact ? 4 : 6) {
                     ForEach(ExportVideoFrameRate.allCases) { fps in
                         optionPill(
                             title: fps.shortName,
-                            selected: viewModel.exportConfig.videoFrameRate == fps
+                            selected: viewModel.exportConfig.videoFrameRate == fps,
+                            compact: compact
                         ) {
                             viewModel.updateExportConfig { $0.videoFrameRate = fps }
                             viewModel.resetWorkspaceExportResult()
@@ -3150,12 +3331,13 @@ struct VideoWorkflowExportView: View {
 
             Divider().overlay(VeyoTheme.border.opacity(0.5))
 
-            parameterRow(title: "编码格式") {
-                HStack(spacing: 6) {
+            parameterRow(title: "编码格式", compact: compact) {
+                HStack(spacing: compact ? 4 : 6) {
                     ForEach(ExportVideoCodec.allCases) { codec in
                         optionPill(
                             title: codec.shortName,
-                            selected: viewModel.exportConfig.videoCodec == codec
+                            selected: viewModel.exportConfig.videoCodec == codec,
+                            compact: compact
                         ) {
                             viewModel.updateExportConfig { $0.videoCodec = codec }
                             viewModel.resetWorkspaceExportResult()
@@ -3166,12 +3348,13 @@ struct VideoWorkflowExportView: View {
 
             Divider().overlay(VeyoTheme.border.opacity(0.5))
 
-            parameterRow(title: "画质档位") {
-                HStack(spacing: 6) {
+            parameterRow(title: "画质档位", compact: compact) {
+                HStack(spacing: compact ? 4 : 6) {
                     ForEach(ExportVideoQuality.allCases) { quality in
                         optionPill(
                             title: quality.displayName,
-                            selected: viewModel.exportConfig.videoQuality == quality
+                            selected: viewModel.exportConfig.videoQuality == quality,
+                            compact: compact
                         ) {
                             viewModel.updateExportConfig { $0.videoQuality = quality }
                             viewModel.resetWorkspaceExportResult()
@@ -3187,9 +3370,11 @@ struct VideoWorkflowExportView: View {
                     Text("包含音频 (AAC)")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(VeyoTheme.textPrimary)
-                    Text("保留时间线各片段的音量与变速混音")
-                        .font(.caption2)
-                        .foregroundStyle(VeyoTheme.textSecondary)
+                    if !compact {
+                        Text("保留时间线各片段的音量与变速混音")
+                            .font(.caption2)
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                    }
                 }
                 Spacer()
                 Toggle("", isOn: Binding(
@@ -3203,32 +3388,36 @@ struct VideoWorkflowExportView: View {
                 .tint(VeyoTheme.accent)
             }
         }
-        .padding(14)
-        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(compact ? 10 : 14)
+        .background(compact ? VeyoTheme.canvas.opacity(0.5) : VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(VeyoTheme.border, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(VeyoTheme.border.opacity(compact ? 0.75 : 1), lineWidth: 1)
         )
     }
 
-    private func parameterRow<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
-        HStack(spacing: 10) {
+    private func parameterRow<Content: View>(title: String, compact: Bool, @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: compact ? 6 : 10) {
             Text(title)
-                .font(.caption.weight(.semibold))
+                .font((compact ? Font.caption2 : Font.caption).weight(.semibold))
                 .foregroundStyle(VeyoTheme.textSecondary)
-                .frame(width: 56, alignment: .leading)
-            Spacer(minLength: 4)
-            content()
+                .frame(width: compact ? 46 : 56, alignment: .leading)
+            Spacer(minLength: 2)
+            ScrollView(.horizontal, showsIndicators: false) {
+                content()
+            }
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    private func optionPill(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+    private func optionPill(title: String, selected: Bool, compact: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: compact ? 10.5 : 11, weight: .semibold))
+                .lineLimit(1)
                 .foregroundStyle(selected ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
+                .padding(.horizontal, compact ? 8 : 10)
+                .padding(.vertical, compact ? 5 : 6)
                 .background(selected ? VeyoTheme.accent : VeyoTheme.controlSurface, in: Capsule())
         }
         .buttonStyle(.plain)
@@ -3236,36 +3425,36 @@ struct VideoWorkflowExportView: View {
 
     // MARK: - Output Filename Card
 
-    private var filenameCard: some View {
-        HStack(spacing: 10) {
+    private func filenameCard(compact: Bool) -> some View {
+        HStack(spacing: compact ? 6 : 10) {
             Text("成片名称")
-                .font(.caption.weight(.semibold))
+                .font((compact ? Font.caption2 : Font.caption).weight(.semibold))
                 .foregroundStyle(VeyoTheme.textSecondary)
-                .frame(width: 56, alignment: .leading)
+                .frame(width: compact ? 48 : 56, alignment: .leading)
 
             TextField("输入导出文件名", text: $viewModel.workspaceExportFilename)
-                .font(.subheadline)
+                .font(compact ? .caption : .subheadline)
                 .foregroundStyle(VeyoTheme.textPrimary)
                 .textFieldStyle(.plain)
                 .submitLabel(.done)
 
             Text(".mp4")
-                .font(.caption.monospaced())
+                .font(.caption2.monospaced())
                 .foregroundStyle(VeyoTheme.textMuted)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, compact ? 10 : 14)
+        .padding(.vertical, compact ? 9 : 12)
+        .background(compact ? VeyoTheme.canvas.opacity(0.5) : VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(VeyoTheme.border, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(VeyoTheme.border.opacity(compact ? 0.75 : 1), lineWidth: 1)
         )
     }
 
     // MARK: - Bottom Sticky Delivery Footer
 
-    private var stickyDeliveryFooter: some View {
-        VStack(spacing: 10) {
+    private func stickyDeliveryFooter(isLandscape: Bool) -> some View {
+        VStack(spacing: isLandscape ? 8 : 10) {
             if viewModel.isExportingWorkspace, let progress = viewModel.workspaceExportProgress {
                 VStack(spacing: 6) {
                     ProgressView(value: progress.fraction)
@@ -3274,6 +3463,7 @@ struct VideoWorkflowExportView: View {
                         Text("正在逐帧渲染并封装成片 · \(progress.framesCompleted) 帧")
                             .font(.caption2)
                             .foregroundStyle(VeyoTheme.textSecondary)
+                            .lineLimit(1)
                         Spacer()
                         Text("\(Int(round(progress.fraction * 100)))%")
                             .font(.caption.weight(.bold).monospacedDigit())
@@ -3285,25 +3475,25 @@ struct VideoWorkflowExportView: View {
                     viewModel.cancelWorkspaceExport()
                 } label: {
                     Text("取消导出")
-                        .font(.subheadline.weight(.semibold))
+                        .font((isLandscape ? Font.caption : Font.subheadline).weight(.semibold))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 11)
+                        .padding(.vertical, isLandscape ? 8 : 11)
                 }
                 .buttonStyle(.bordered)
             } else if let url = viewModel.workspaceExportedURL {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Button {
                         viewModel.saveExportedWorkspaceVideoToPhotos()
                     } label: {
                         Label(
-                            viewModel.workspaceSavedToPhotosSuccess ? "已保存到相册" : "保存到相册",
+                            viewModel.workspaceSavedToPhotosSuccess ? "已保存" : "保存到相册",
                             systemImage: viewModel.workspaceSavedToPhotosSuccess ? "checkmark.circle.fill" : "square.and.arrow.down"
                         )
-                        .font(.subheadline.weight(.semibold))
+                        .font((isLandscape ? Font.caption : Font.subheadline).weight(.semibold))
                         .foregroundStyle(VeyoTheme.onAccent)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(VeyoTheme.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .padding(.vertical, isLandscape ? 10 : 12)
+                        .background(VeyoTheme.accent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .disabled(viewModel.workspaceSavedToPhotosSuccess)
@@ -3312,11 +3502,11 @@ struct VideoWorkflowExportView: View {
                         isShowingShareSheet = true
                     } label: {
                         Label("分享", systemImage: "square.and.arrow.up")
-                            .font(.subheadline.weight(.semibold))
+                            .font((isLandscape ? Font.caption : Font.subheadline).weight(.semibold))
                             .foregroundStyle(VeyoTheme.textPrimary)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 12)
-                            .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .padding(.horizontal, isLandscape ? 14 : 18)
+                            .padding(.vertical, isLandscape ? 10 : 12)
+                            .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                     }
                     .buttonStyle(.plain)
 
@@ -3324,10 +3514,10 @@ struct VideoWorkflowExportView: View {
                         viewModel.resetWorkspaceExportResult()
                     } label: {
                         Image(systemName: "arrow.counterclockwise")
-                            .font(.subheadline.weight(.semibold))
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(VeyoTheme.textSecondary)
-                            .frame(width: 44, height: 44)
-                            .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .frame(width: isLandscape ? 38 : 44, height: isLandscape ? 38 : 44)
+                            .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }
@@ -3335,37 +3525,39 @@ struct VideoWorkflowExportView: View {
                     ShareSheetView(items: [url])
                 }
             } else {
-                HStack {
-                    Text("MP4 · \(viewModel.exportConfig.videoSummaryText)")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(VeyoTheme.textSecondary)
-                        .lineLimit(1)
-                    Spacer()
-                    Text("预估 \(viewModel.workspaceEstimatedFileSizeText)")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(VeyoTheme.accent)
+                if !isLandscape {
+                    HStack {
+                        Text("MP4 · \(viewModel.exportConfig.videoSummaryText)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Text("预估 \(viewModel.workspaceEstimatedFileSizeText)")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(VeyoTheme.accent)
+                    }
                 }
 
                 Button {
                     viewModel.startWorkspaceExport()
                 } label: {
                     Label("导出 Final 成片", systemImage: "film")
-                        .font(.subheadline.weight(.bold))
+                        .font((isLandscape ? Font.caption : Font.subheadline).weight(.bold))
                         .foregroundStyle(viewModel.workspaceTimeline.clips.isEmpty ? VeyoTheme.textMuted : VeyoTheme.onAccent)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 13)
+                        .padding(.vertical, isLandscape ? 10 : 13)
                         .background(
                             viewModel.workspaceTimeline.clips.isEmpty ? VeyoTheme.controlSurface : VeyoTheme.accent,
-                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
                         )
                 }
                 .buttonStyle(.plain)
                 .disabled(viewModel.workspaceTimeline.clips.isEmpty)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 10)
-        .padding(.bottom, 12)
+        .padding(.horizontal, isLandscape ? 10 : 14)
+        .padding(.top, isLandscape ? 8 : 10)
+        .padding(.bottom, isLandscape ? 10 : 12)
         .background(VeyoTheme.surface.opacity(0.98))
         .overlay(alignment: .top) {
             Rectangle()

@@ -14,12 +14,15 @@ public final class OrientationManager {
         guard allowedOrientations != nextMask else { return }
         allowedOrientations = nextMask
 
-        for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
-            for window in scene.windows {
-                notifySupportedOrientationsUpdated(from: window.rootViewController)
-            }
-            if !allow {
-                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.allowedOrientations == nextMask else { return }
+            for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+                for window in scene.windows {
+                    self.notifySupportedOrientationsUpdated(from: window.rootViewController)
+                }
+                if !allow {
+                    scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
+                }
             }
         }
     }
@@ -27,14 +30,17 @@ public final class OrientationManager {
     /// Manually flips between landscape and portrait even when iOS Control Center Rotation Lock is active.
     public func toggleManualLandscape(currentlyLandscape: Bool) {
         if !currentlyLandscape && allowedOrientations == .portrait {
-            setAllowLandscape(true)
+            allowedOrientations = .allButUpsideDown
         }
         let target: UIInterfaceOrientationMask = currentlyLandscape ? .portrait : .landscapeRight
-        for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
-            for window in scene.windows {
-                notifySupportedOrientationsUpdated(from: window.rootViewController)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+                for window in scene.windows {
+                    self.notifySupportedOrientationsUpdated(from: window.rootViewController)
+                }
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
             }
-            scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
         }
     }
 

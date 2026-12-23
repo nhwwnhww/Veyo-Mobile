@@ -202,7 +202,7 @@ struct DarkroomRootView: View {
     private func projectWorkspace(project: VeyoProject) -> some View {
         GeometryReader { screenGeo in
             let isLandscape = screenGeo.size.width > screenGeo.size.height
-            let hideTopBar = isLandscape && (viewModel.activeTab == .develop || viewModel.activeTab == .workspace)
+            let hideTopBar = isLandscape && (viewModel.activeTab == .develop || viewModel.activeTab == .workspace || viewModel.activeTab == .export)
 
             VStack(spacing: hideTopBar ? 0 : 8) {
                 if !hideTopBar {
@@ -267,15 +267,12 @@ struct DarkroomRootView: View {
                             .transition(.opacity)
                     } else {
                         developWorkspace(isLandscape: isLandscape, containerWidth: screenGeo.size.width)
-                            .transition(.opacity)
                     }
                 case .workspace:
                     WorkspaceTimelineView(viewModel: viewModel)
-                        .transition(.opacity)
                 case .export:
                     if viewModel.activeProjectWorkflowMode == .video {
                         VideoWorkflowExportView(viewModel: viewModel)
-                            .transition(.opacity)
                     } else {
                         ExportHubView(
                             viewModel: viewModel,
@@ -286,7 +283,6 @@ struct DarkroomRootView: View {
                                 isShowingFileImporter = true
                             }
                         )
-                        .transition(.opacity)
                     }
                 }
             }

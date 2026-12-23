@@ -52,6 +52,7 @@ struct PhotoDevelopView: View {
     @State private var boxSelectCurrentPoint: CGPoint?
     @State private var isShowingSavePresetAlert: Bool = false
     @State private var isShowingLiquifyStudio: Bool = false
+    @State private var isLandscapeInspectorVisible: Bool = true
     @State private var newPresetName: String = ""
     @State private var renamingMaskID: UUID?
     @State private var renamingMaskText: String = ""
@@ -62,32 +63,44 @@ struct PhotoDevelopView: View {
     @Namespace private var maskSubTabNamespace
 
     var body: some View {
+        let isEditingAvailable = viewModel.activeClipAvailability == .available && viewModel.activePhotoProxy != nil
         GeometryReader { geo in
             let isLandscape = geo.size.width > geo.size.height
             Group {
                 if isLandscape {
-                    HStack(spacing: 10) {
-                        VStack(spacing: 6) {
-                            photoHeader(isLandscape: true)
-                            photoCanvas
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    DevelopLandscapeStudioShell(
+                        containerWidth: geo.size.width,
+                        activeToolID: activeDeckMode.rawValue,
+                        activeToolTitle: activeDeckMode.title,
+                        toolItems: photoToolbarItems(isEditingAvailable: isEditingAvailable),
+                        isInspectorVisible: $isLandscapeInspectorVisible,
+                        onSelectTool: { id in
+                            if id == "liquify" {
+                                isShowingLiquifyStudio = true
+                                return
+                            }
+                            guard let mode = PhotoDeckMode(rawValue: id) else { return }
+                            selectPhotoDeckMode(mode)
+                        },
+                        canvas: {
+                            photoCanvas(isLandscape: true)
+                        },
+                        topHUD: {
+                            photoLandscapeTopHUD
+                        },
+                        inspectorHeaderAction: {
+                            photoDeckContextualAction(isEditingAvailable: isEditingAvailable)
+                        },
+                        inspectorBody: {
+                            photoDeckBody(isEditingAvailable: isEditingAvailable, isLandscape: true)
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                        ScrollView(.vertical, showsIndicators: false) {
-                            photoControlsDeck
-                        }
-                        .frame(width: min(356, max(296, geo.size.width * 0.39)))
-                        .frame(maxHeight: .infinity)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
+                    )
                 } else {
                     VStack(spacing: 8) {
                         photoHeader(isLandscape: false)
                             .padding(.horizontal, 14)
 
-                        photoCanvas
+                        photoCanvas(isLandscape: false)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .padding(.horizontal, 12)
 
@@ -295,11 +308,110 @@ struct PhotoDevelopView: View {
         return nil
     }
 
+    private var photoLandscapeTopHUD: some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Button {
+                    viewModel.switchTab(to: .mediaBin)
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+
+                Text(viewModel.selectedMediaItem?.filename ?? "照片")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 150, alignment: .leading)
+
+                if let posText = viewModel.currentMediaPositionText {
+                    Text(posText)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                }
+
+                if let dimsText = croppedDimensionsBadge ?? viewModel.activePhotoSpecText {
+                    Text(dimsText)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(VeyoTheme.accent)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.75))
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 6) {
+                Menu {
+                    Button {
+                        viewModel.copyActivePhotoGrade()
+                    } label: {
+                        Label("复制调色", systemImage: "doc.on.doc")
+                    }
+                    Button {
+                        viewModel.pasteCopiedPhotoGrade()
+                    } label: {
+                        if let src = viewModel.copiedPhotoGradeSourceName {
+                            Label("粘贴调色（\(src)）", systemImage: "doc.on.clipboard")
+                        } else {
+                            Label("粘贴调色", systemImage: "doc.on.clipboard")
+                        }
+                    }
+                    .disabled(viewModel.copiedPhotoGrade == nil)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(viewModel.copiedPhotoGrade != nil ? VeyoTheme.accent : VeyoTheme.textPrimary)
+                        .frame(width: 26, height: 26)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    OrientationManager.shared.toggleManualLandscape(currentlyLandscape: true)
+                } label: {
+                    Image(systemName: "rectangle.portrait.rotate")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.accent)
+                        .frame(width: 26, height: 26)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("切换竖屏")
+
+                if viewModel.canExport {
+                    Button {
+                        viewModel.prepareExportSheet()
+                    } label: {
+                        Text("导出")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(VeyoTheme.onAccent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(VeyoTheme.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
     // MARK: - Canvas (Zoom/Pan/Before-After + Interactive Rule-of-Thirds Crop)
 
-    private var photoCanvas: some View {
+    private func photoCanvas(isLandscape: Bool) -> some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: isLandscape ? 12 : 14, style: .continuous)
                 .fill(VeyoTheme.canvas)
 
             if let previewImage = viewModel.activePhotoPreviewImage {
@@ -307,7 +419,7 @@ struct PhotoDevelopView: View {
                     let imageRect = aspectFitRect(
                         imageSize: previewImage.size,
                         in: proxy.size,
-                        padding: viewModel.isCroppingPhoto ? 18 : 6
+                        padding: viewModel.isCroppingPhoto ? 18 : (isLandscape ? 2 : 6)
                     )
                     let pageStep = proxy.size.width + DevelopPagingPhysics.pageSpacing
                     let isDirectCanvasInteractive = !viewModel.isCroppingPhoto && !viewModel.isSamplingPointColor && !viewModel.isSamplingWhiteBalance && !viewModel.isPaintingMask
@@ -561,13 +673,15 @@ struct PhotoDevelopView: View {
                         }
                         Spacer()
                         HStack(spacing: 8) {
-                            Text("双指缩放 · 左右滑切换")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(VeyoTheme.textSecondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(VeyoTheme.surface.opacity(0.85), in: Capsule())
-                                .allowsHitTesting(false)
+                            if !isLandscape {
+                                Text("双指缩放 · 左右滑切换")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(VeyoTheme.textSecondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(VeyoTheme.surface.opacity(0.85), in: Capsule())
+                                    .allowsHitTesting(false)
+                            }
 
                             Spacer()
 
@@ -844,137 +958,10 @@ struct PhotoDevelopView: View {
                             }
                         }
 
-                        if activeDeckMode == .crop {
-                            Button {
-                                viewModel.rotatePhoto90Degrees()
-                            } label: {
-                                Label("旋转 90°", systemImage: "rotate.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(VeyoTheme.textPrimary)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 6)
-                                    .background(VeyoTheme.controlSurface, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(!isEditingAvailable)
-
-                            Button("重置") {
-                                viewModel.resetPhotoCrop()
-                            }
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(viewModel.photoGrade.hasCropOrRotation ? VeyoTheme.accent : VeyoTheme.textMuted)
-                            .disabled(!isEditingAvailable || !viewModel.photoGrade.hasCropOrRotation)
-                        } else if activeDeckMode == .grade && viewModel.selectedGradeSubTab == .basic {
-                            Button("重置调色") {
-                                viewModel.resetPhotoBasicParameters()
-                            }
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(viewModel.photoGrade.hasBasicAdjustments ? VeyoTheme.destructive : VeyoTheme.textMuted)
-                            .disabled(!isEditingAvailable || !viewModel.photoGrade.hasBasicAdjustments)
-                        } else if activeDeckMode == .mask && viewModel.isGeneratingMask {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(VeyoTheme.accent)
-                        } else if activeDeckMode == .optics {
-                            Button("重置镜头") {
-                                viewModel.resetPhotoLensCorrection()
-                            }
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(viewModel.photoGrade.hasLensCorrectionAdjustments ? VeyoTheme.destructive : VeyoTheme.textMuted)
-                            .disabled(!isEditingAvailable || !viewModel.photoGrade.hasLensCorrectionAdjustments)
-                        }
+                        photoDeckContextualAction(isEditingAvailable: isEditingAvailable)
                     }
 
-                    switch activeDeckMode {
-                    case .grade:
-                        VStack(spacing: 10) {
-                            gradeSubTabPicker(
-                                selection: viewModel.selectedGradeSubTab,
-                                namespace: gradeSubTabNamespace
-                            ) { subTab in
-                                withAnimation(.developPanelSpring) {
-                                    viewModel.setGradeSubTab(subTab)
-                                }
-                            }
-
-                            switch viewModel.selectedGradeSubTab {
-                            case .basic:
-                                basicAdjustmentsSection(
-                                    value: Binding(
-                                        get: { viewModel.photoGrade.value(for: viewModel.selectedPhotoParameter) },
-                                        set: { viewModel.updateSelectedPhotoParameterValue($0) }
-                                    ),
-                                    onResetParameter: { viewModel.resetSelectedPhotoParameter() },
-                                    resetLabel: "重置当前参数",
-                                    isModified: { abs(viewModel.photoGrade.value(for: $0)) > 0.001 }
-                                )
-                                .transition(.opacity)
-                            case .curve:
-                                PhotoToneCurvePanelView(
-                                    toneCurve: Binding(
-                                        get: { viewModel.photoGrade.toneCurve },
-                                        set: { viewModel.setGlobalToneCurve($0) }
-                                    ),
-                                    activeChannel: $viewModel.selectedCurveChannel,
-                                    histogram: viewModel.activePhotoHistogram,
-                                    onCommit: { viewModel.commitPhotoParameterEdit() }
-                                )
-                                .transition(.opacity)
-                            case .mixer:
-                                PhotoColorMixerPanelView(
-                                    colorMixer: Binding(
-                                        get: { viewModel.photoGrade.colorMixer },
-                                        set: { viewModel.setGlobalColorMixer($0) }
-                                    ),
-                                    pointColor: Binding(
-                                        get: { viewModel.photoGrade.pointColor },
-                                        set: { viewModel.setGlobalPointColor($0) }
-                                    ),
-                                    selectedHSLBand: $viewModel.selectedHSLBand,
-                                    selectedPointColorID: $viewModel.selectedPointColorID,
-                                    isSamplingPointColor: viewModel.isSamplingPointColor,
-                                    isVisualizingPointColorRange: viewModel.isVisualizingPointColorRange,
-                                    onToggleSamplingPointColor: { viewModel.setSamplingPointColor($0) },
-                                    onToggleVisualizeRange: { viewModel.toggleVisualizePointColorRange() },
-                                    onSelectPointColorSwatch: { viewModel.selectPointColorSwatch(id: $0) },
-                                    onDeletePointColorSwatch: { viewModel.deletePointColorSwatch(id: $0) },
-                                    onResetPointColor: { viewModel.resetAllPointColor() },
-                                    onCommit: { viewModel.commitPhotoParameterEdit() }
-                                )
-                                .transition(.opacity)
-                            }
-                        }
-                        .disabled(!isEditingAvailable)
-                        .opacity(isEditingAvailable ? 1.0 : 0.45)
-                        .transition(.opacity)
-                    case .crop:
-                        cropToolbar
-                            .disabled(!isEditingAvailable)
-                            .opacity(isEditingAvailable ? 1.0 : 0.45)
-                            .transition(.opacity)
-                    case .mask:
-                        maskToolbar
-                            .disabled(!isEditingAvailable)
-                            .opacity(isEditingAvailable ? 1.0 : 0.45)
-                            .transition(.opacity)
-                    case .optics:
-                        opticsToolbar
-                            .disabled(!isEditingAvailable)
-                            .opacity(isEditingAvailable ? 1.0 : 0.45)
-                            .transition(.opacity)
-                    case .presets:
-                        presetsToolbar
-                            .disabled(!isEditingAvailable)
-                            .opacity(isEditingAvailable ? 1.0 : 0.45)
-                            .transition(.opacity)
-                    case .rating:
-                        DevelopRatingPanelView(
-                            rating: viewModel.activeItemRating,
-                            isEnabled: viewModel.selectedClipID != nil,
-                            onSetRating: { viewModel.setActiveItemRating($0) }
-                        )
-                        .transition(.opacity)
-                    }
+                    photoDeckBody(isEditingAvailable: isEditingAvailable, isLandscape: false)
                 }
                 .clipped()
                 .transition(.opacity)
@@ -1011,6 +998,153 @@ struct PhotoDevelopView: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .stroke(VeyoTheme.border, lineWidth: 1)
         )
+    }
+
+    @ViewBuilder
+    private func photoDeckContextualAction(isEditingAvailable: Bool) -> some View {
+        if activeDeckMode == .crop {
+            Button {
+                viewModel.rotatePhoto90Degrees()
+            } label: {
+                Label("旋转 90°", systemImage: "rotate.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.textPrimary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(VeyoTheme.controlSurface, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(!isEditingAvailable)
+
+            Button("重置") {
+                viewModel.resetPhotoCrop()
+            }
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(viewModel.photoGrade.hasCropOrRotation ? VeyoTheme.accent : VeyoTheme.textMuted)
+            .disabled(!isEditingAvailable || !viewModel.photoGrade.hasCropOrRotation)
+        } else if activeDeckMode == .grade && viewModel.selectedGradeSubTab == .basic {
+            Button("重置调色") {
+                viewModel.resetPhotoBasicParameters()
+            }
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(viewModel.photoGrade.hasBasicAdjustments ? VeyoTheme.destructive : VeyoTheme.textMuted)
+            .disabled(!isEditingAvailable || !viewModel.photoGrade.hasBasicAdjustments)
+        } else if activeDeckMode == .mask && viewModel.isGeneratingMask {
+            ProgressView()
+                .controlSize(.small)
+                .tint(VeyoTheme.accent)
+        } else if activeDeckMode == .optics {
+            Button("重置镜头") {
+                viewModel.resetPhotoLensCorrection()
+            }
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(viewModel.photoGrade.hasLensCorrectionAdjustments ? VeyoTheme.destructive : VeyoTheme.textMuted)
+            .disabled(!isEditingAvailable || !viewModel.photoGrade.hasLensCorrectionAdjustments)
+        }
+    }
+
+    @ViewBuilder
+    private func photoDeckBody(isEditingAvailable: Bool, isLandscape: Bool) -> some View {
+        switch activeDeckMode {
+        case .grade:
+            VStack(spacing: 10) {
+                gradeSubTabPicker(
+                    selection: viewModel.selectedGradeSubTab,
+                    namespace: gradeSubTabNamespace
+                ) { subTab in
+                    withAnimation(.developPanelSpring) {
+                        viewModel.setGradeSubTab(subTab)
+                    }
+                }
+
+                switch viewModel.selectedGradeSubTab {
+                case .basic:
+                    basicAdjustmentsSection(
+                        value: Binding(
+                            get: { viewModel.photoGrade.value(for: viewModel.selectedPhotoParameter) },
+                            set: { viewModel.updateSelectedPhotoParameterValue($0) }
+                        ),
+                        onResetParameter: { viewModel.resetSelectedPhotoParameter() },
+                        resetLabel: "重置当前参数",
+                        isLandscape: isLandscape,
+                        parameterValue: { viewModel.photoGrade.value(for: $0) },
+                        onChangeParameter: { param, newVal in
+                            viewModel.selectedPhotoParameter = param
+                            viewModel.updateSelectedPhotoParameterValue(newVal)
+                        },
+                        onResetSpecificParameter: { param in
+                            viewModel.selectedPhotoParameter = param
+                            viewModel.resetSelectedPhotoParameter()
+                        },
+                        isModified: { abs(viewModel.photoGrade.value(for: $0)) > 0.001 }
+                    )
+                    .transition(.opacity)
+                case .curve:
+                    PhotoToneCurvePanelView(
+                        toneCurve: Binding(
+                            get: { viewModel.photoGrade.toneCurve },
+                            set: { viewModel.setGlobalToneCurve($0) }
+                        ),
+                        activeChannel: $viewModel.selectedCurveChannel,
+                        histogram: viewModel.activePhotoHistogram,
+                        onCommit: { viewModel.commitPhotoParameterEdit() }
+                    )
+                    .transition(.opacity)
+                case .mixer:
+                    PhotoColorMixerPanelView(
+                        colorMixer: Binding(
+                            get: { viewModel.photoGrade.colorMixer },
+                            set: { viewModel.setGlobalColorMixer($0) }
+                        ),
+                        pointColor: Binding(
+                            get: { viewModel.photoGrade.pointColor },
+                            set: { viewModel.setGlobalPointColor($0) }
+                        ),
+                        selectedHSLBand: $viewModel.selectedHSLBand,
+                        selectedPointColorID: $viewModel.selectedPointColorID,
+                        isSamplingPointColor: viewModel.isSamplingPointColor,
+                        isVisualizingPointColorRange: viewModel.isVisualizingPointColorRange,
+                        onToggleSamplingPointColor: { viewModel.setSamplingPointColor($0) },
+                        onToggleVisualizeRange: { viewModel.toggleVisualizePointColorRange() },
+                        onSelectPointColorSwatch: { viewModel.selectPointColorSwatch(id: $0) },
+                        onDeletePointColorSwatch: { viewModel.deletePointColorSwatch(id: $0) },
+                        onResetPointColor: { viewModel.resetAllPointColor() },
+                        onCommit: { viewModel.commitPhotoParameterEdit() }
+                    )
+                    .transition(.opacity)
+                }
+            }
+            .disabled(!isEditingAvailable)
+            .opacity(isEditingAvailable ? 1.0 : 0.45)
+            .transition(.opacity)
+        case .crop:
+            cropToolbar
+                .disabled(!isEditingAvailable)
+                .opacity(isEditingAvailable ? 1.0 : 0.45)
+                .transition(.opacity)
+        case .mask:
+            maskToolbar(isLandscape: isLandscape)
+                .disabled(!isEditingAvailable)
+                .opacity(isEditingAvailable ? 1.0 : 0.45)
+                .transition(.opacity)
+        case .optics:
+            opticsToolbar
+                .disabled(!isEditingAvailable)
+                .opacity(isEditingAvailable ? 1.0 : 0.45)
+                .transition(.opacity)
+        case .presets:
+            presetsToolbar(isLandscape: isLandscape)
+                .disabled(!isEditingAvailable)
+                .opacity(isEditingAvailable ? 1.0 : 0.45)
+                .transition(.opacity)
+        case .rating:
+            DevelopRatingPanelView(
+                rating: viewModel.activeItemRating,
+                isEnabled: viewModel.selectedClipID != nil,
+                onSetRating: { viewModel.setActiveItemRating($0) }
+            )
+            .transition(.opacity)
+        }
     }
 
     private func photoToolbarItems(isEditingAvailable: Bool) -> [DevelopToolbarItem] {
@@ -1108,7 +1242,7 @@ struct PhotoDevelopView: View {
         return "\(activeDeckMode == .presets)|\(clipKey)|\(proxyKey)|\(viewModel.photoGrade.rotationQuarterTurns)|\(crop.x)|\(crop.y)|\(crop.width)|\(crop.height)|\(userIDs)"
     }
 
-    private var presetsToolbar: some View {
+    private func presetsToolbar(isLandscape: Bool) -> some View {
         let activeID = viewModel.photoGrade.activePresetID
         let hasActivePreset = activeID != nil
         let intensityPercent = Int((viewModel.photoGrade.presetIntensity * 100.0).rounded())
@@ -1116,90 +1250,104 @@ struct PhotoDevelopView: View {
             ? viewModel.presetThumbnails
             : [:]
 
-        return VStack(spacing: 10) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    presetCardButton(
-                        title: "原图",
-                        badge: nil,
-                        thumbnail: thumbs[PhotoPreset.originalID],
-                        isSelected: activeID == nil,
-                        systemIcon: nil
-                    ) {
-                        viewModel.applyOriginalPreset()
-                    }
+        @ViewBuilder
+        var presetCards: some View {
+            presetCardButton(
+                title: "原图",
+                badge: nil,
+                thumbnail: thumbs[PhotoPreset.originalID],
+                isSelected: activeID == nil,
+                systemIcon: nil
+            ) {
+                viewModel.applyOriginalPreset()
+            }
 
-                    presetCardButton(
-                        title: "智能优化",
-                        badge: nil,
-                        thumbnail: thumbs[PhotoPreset.autoEnhanceID],
-                        isSelected: activeID == PhotoPreset.autoEnhanceID,
-                        systemIcon: "bolt.fill",
-                        isBusy: viewModel.isComputingAutoEnhance
-                    ) {
-                        viewModel.applyAutoEnhancePreset()
-                    }
+            presetCardButton(
+                title: "智能优化",
+                badge: nil,
+                thumbnail: thumbs[PhotoPreset.autoEnhanceID],
+                isSelected: activeID == PhotoPreset.autoEnhanceID,
+                systemIcon: "bolt.fill",
+                isBusy: viewModel.isComputingAutoEnhance
+            ) {
+                viewModel.applyAutoEnhancePreset()
+            }
 
-                    ForEach(viewModel.builtInPresets) { preset in
-                        presetCardButton(
-                            title: preset.name,
-                            badge: preset.subtitle,
-                            thumbnail: thumbs[preset.id],
-                            isSelected: activeID == preset.id,
-                            systemIcon: nil
-                        ) {
-                            viewModel.applyPhotoPreset(preset)
-                        }
-                    }
-
-                    ForEach(viewModel.activeUserPresets) { preset in
-                        presetCardButton(
-                            title: preset.name,
-                            badge: "自定",
-                            thumbnail: thumbs[preset.id],
-                            isSelected: activeID == preset.id,
-                            systemIcon: nil
-                        ) {
-                            viewModel.applyPhotoPreset(preset)
-                        }
-                        .contextMenu {
-                            Button(role: .destructive) {
-                                viewModel.deleteUserPreset(id: preset.id)
-                            } label: {
-                                Label("删除预设", systemImage: "trash")
-                            }
-                        }
-                    }
-
-                    Button {
-                        newPresetName = ""
-                        isShowingSavePresetAlert = true
-                    } label: {
-                        VStack(spacing: 4) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(VeyoTheme.controlSurface)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                                            .foregroundStyle(VeyoTheme.textMuted)
-                                    )
-                                Image(systemName: "plus")
-                                    .font(.system(size: 18, weight: .semibold))
-                                    .foregroundStyle(VeyoTheme.accent)
-                            }
-                            .frame(width: 58, height: 58)
-
-                            Text("存为预设")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(VeyoTheme.textSecondary)
-                                .lineLimit(1)
-                        }
-                        .frame(width: 62)
-                    }
-                    .buttonStyle(.plain)
+            ForEach(viewModel.builtInPresets) { preset in
+                presetCardButton(
+                    title: preset.name,
+                    badge: preset.subtitle,
+                    thumbnail: thumbs[preset.id],
+                    isSelected: activeID == preset.id,
+                    systemIcon: nil
+                ) {
+                    viewModel.applyPhotoPreset(preset)
                 }
-                .padding(.vertical, 2)
+            }
+
+            ForEach(viewModel.activeUserPresets) { preset in
+                presetCardButton(
+                    title: preset.name,
+                    badge: "自定",
+                    thumbnail: thumbs[preset.id],
+                    isSelected: activeID == preset.id,
+                    systemIcon: nil
+                ) {
+                    viewModel.applyPhotoPreset(preset)
+                }
+                .contextMenu {
+                    Button(role: .destructive) {
+                        viewModel.deleteUserPreset(id: preset.id)
+                    } label: {
+                        Label("删除预设", systemImage: "trash")
+                    }
+                }
+            }
+
+            Button {
+                newPresetName = ""
+                isShowingSavePresetAlert = true
+            } label: {
+                VStack(spacing: 4) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(VeyoTheme.controlSurface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                                    .foregroundStyle(VeyoTheme.textMuted)
+                            )
+                        Image(systemName: "plus")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(VeyoTheme.accent)
+                    }
+                    .frame(width: 58, height: 58)
+
+                    Text("存为预设")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                        .lineLimit(1)
+                }
+                .frame(width: 62)
+            }
+            .buttonStyle(.plain)
+        }
+
+        return VStack(spacing: 10) {
+            if isLandscape {
+                LazyVGrid(
+                    columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3),
+                    spacing: 10
+                ) {
+                    presetCards
+                }
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        presetCards
+                    }
+                    .padding(.vertical, 2)
+                }
             }
 
             HStack(spacing: 10) {
@@ -1340,13 +1488,17 @@ struct PhotoDevelopView: View {
         onResetParameter: @escaping () -> Void,
         resetLabel: String,
         onDragStart: (() -> Void)? = nil,
+        isLandscape: Bool = false,
+        parameterValue: ((PhotoGradeParameter) -> Double)? = nil,
+        onChangeParameter: ((PhotoGradeParameter, Double) -> Void)? = nil,
+        onResetSpecificParameter: ((PhotoGradeParameter) -> Void)? = nil,
         isModified: @escaping (PhotoGradeParameter) -> Bool
     ) -> some View {
         let param = viewModel.selectedPhotoParameter
         let activeGroup = param.group
         let currentValue = value.wrappedValue
 
-        return VStack(spacing: 10) {
+        return VStack(spacing: isLandscape ? 8 : 10) {
             // 3-Module Switcher: 白平衡 | 色调 | 偏好
             HStack(spacing: 6) {
                 ForEach(BasicGradeGroup.allCases) { group in
@@ -1386,6 +1538,35 @@ struct PhotoDevelopView: View {
 
             if viewModel.isSamplingWhiteBalance && !viewModel.isEditingPhotoMasks && activeGroup == .whiteBalance {
                 whiteBalanceEyedropperActionBar
+            } else if isLandscape, let parameterValue, let onChangeParameter, let onResetSpecificParameter {
+                if activeGroup == .whiteBalance && !viewModel.isEditingPhotoMasks {
+                    landscapeWhiteBalanceQuickBar
+                }
+                VStack(spacing: 7) {
+                    ForEach(PhotoGradeParameter.parameters(in: activeGroup)) { item in
+                        let itemVal = parameterValue(item)
+                        DevelopCompactSliderRow(
+                            title: item.title,
+                            systemImage: item.systemImage,
+                            formattedValue: item.formattedValue(itemVal),
+                            isModified: isModified(item),
+                            value: Binding(
+                                get: { parameterValue(item) },
+                                set: { onChangeParameter(item, $0) }
+                            ),
+                            range: item.range,
+                            step: item.step,
+                            onEditingChanged: { editing in
+                                if editing {
+                                    onDragStart?()
+                                } else {
+                                    viewModel.commitPhotoParameterEdit()
+                                }
+                            },
+                            onReset: { onResetSpecificParameter(item) }
+                        )
+                    }
+                }
             } else {
                 HStack {
                     Label(param.title, systemImage: param.systemImage)
@@ -1427,6 +1608,56 @@ struct PhotoDevelopView: View {
 
                 photoParameterStrip(group: activeGroup, isModified: isModified)
             }
+        }
+    }
+
+    private var landscapeWhiteBalanceQuickBar: some View {
+        let matchedPreset = viewModel.matchedWhiteBalancePreset
+        let presetLabel = matchedPreset?.title ?? "自定"
+        let presetIcon = matchedPreset?.systemImage ?? "slider.horizontal.3"
+        return HStack(spacing: 6) {
+            Menu {
+                Button {
+                    viewModel.applyWhiteBalancePreset(.asShot)
+                } label: {
+                    Label(PhotoWhiteBalancePreset.asShot.title, systemImage: matchedPreset == .asShot ? "checkmark" : PhotoWhiteBalancePreset.asShot.systemImage)
+                }
+                Button {
+                    viewModel.applyWhiteBalancePreset(.auto)
+                } label: {
+                    Label(PhotoWhiteBalancePreset.auto.title, systemImage: PhotoWhiteBalancePreset.auto.systemImage)
+                }
+                Divider()
+                ForEach([PhotoWhiteBalancePreset.daylight, .cloudy, .shade, .flash, .tungsten, .fluorescent]) { preset in
+                    Button {
+                        viewModel.applyWhiteBalancePreset(preset)
+                    } label: {
+                        Label(preset.title, systemImage: matchedPreset == preset ? "checkmark" : preset.systemImage)
+                    }
+                }
+            } label: {
+                Label(presetLabel, systemImage: presetIcon)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.textPrimary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                withAnimation(.developPanelSpring) {
+                    viewModel.beginWhiteBalanceEyedropper()
+                }
+            } label: {
+                Label("白平衡吸管", systemImage: "eyedropper.halffull")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.textPrimary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -1662,7 +1893,7 @@ struct PhotoDevelopView: View {
         .padding(.vertical, 2)
     }
 
-    private var maskToolbar: some View {
+    private func maskToolbar(isLandscape: Bool) -> some View {
         VStack(spacing: 10) {
             // Row A: existing mask capsules + Add Mask menu
             HStack(spacing: 8) {
@@ -1840,6 +2071,16 @@ struct PhotoDevelopView: View {
                                 onResetParameter: { viewModel.resetSelectedMaskParameter() },
                                 resetLabel: "重置当前遮罩参数",
                                 onDragStart: { viewModel.beginMaskAdjustmentDrag() },
+                                isLandscape: isLandscape,
+                                parameterValue: { viewModel.selectedMaskLayer?.adjustments.value(for: $0) ?? 0 },
+                                onChangeParameter: { param, newVal in
+                                    viewModel.selectedPhotoParameter = param
+                                    viewModel.updateSelectedMaskParameterValue(newVal)
+                                },
+                                onResetSpecificParameter: { param in
+                                    viewModel.selectedPhotoParameter = param
+                                    viewModel.resetSelectedMaskParameter()
+                                },
                                 isModified: { abs(layer.adjustments.value(for: $0)) > 0.001 }
                             )
                             .transition(.opacity)

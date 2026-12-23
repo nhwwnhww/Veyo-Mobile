@@ -795,11 +795,14 @@ struct WorkspaceTimelineView: View {
     }
 
     private func landscapeStudioLayout(geo: GeometryProxy, isEditingTransition: Bool) -> some View {
-        let topHeight = max(144, min(geo.size.height * 0.48, geo.size.height - (viewModel.workspaceTimeline.textOverlays.isEmpty ? 168 : 204)))
-        let rightWidth = min(320, max(246, geo.size.width * 0.34))
+        let timelineMinHeight: CGFloat = viewModel.workspaceTimeline.textOverlays.isEmpty ? 156 : 188
+        let topHeight = max(150, min(geo.size.height * 0.52, geo.size.height - timelineMinHeight))
+        let rightWidth = min(312, max(248, geo.size.width * 0.34))
         return VStack(spacing: 4) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 monitorSection
+                    .padding(.horizontal, -12)
+                    .padding(.top, -6)
                     .overlay(alignment: .bottomTrailing) {
                         if !viewModel.workspaceTimeline.clips.isEmpty {
                             Button {
@@ -809,12 +812,12 @@ struct WorkspaceTimelineView: View {
                                     .font(.caption2.weight(.bold))
                                     .foregroundStyle(.white)
                                     .frame(width: 28, height: 28)
-                                    .background(.black.opacity(0.62), in: Circle())
-                                    .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 1))
+                                    .background(.ultraThinMaterial, in: Circle())
+                                    .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 0.75))
                             }
                             .buttonStyle(.plain)
-                            .padding(.trailing, 20)
-                            .padding(.bottom, 10)
+                            .padding(.trailing, 8)
+                            .padding(.bottom, 8)
                             .accessibilityLabel("横屏全屏预览")
                         }
                     }
@@ -870,20 +873,27 @@ struct WorkspaceTimelineView: View {
                         if let audioClip = viewModel.selectedWorkspaceAudioClip,
                            (tool == .audioVolume || tool == .audioFade) {
                             audioInlineToolBar(tool: tool, clip: audioClip)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         } else if let clip = viewModel.selectedWorkspaceClip,
                                   (tool == .speed || tool == .volume || tool == .duration) {
                             inlineToolBar(tool: tool, clip: clip)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
                     } else {
-                        bottomActionToolbar
-                            .padding(.vertical, 4)
-                            .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        landscapeActionGrid
+                            .frame(maxHeight: .infinity)
                     }
                 }
                 .frame(width: rightWidth)
-                .padding(.trailing, 10)
-                .padding(.top, 6)
+                .padding(8)
+                .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(VeyoTheme.border, lineWidth: 1)
+                )
             }
+            .padding(.horizontal, 6)
+            .padding(.top, 4)
             .frame(height: topHeight)
 
             if isEditingTransition {
@@ -894,6 +904,151 @@ struct WorkspaceTimelineView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+    }
+
+    private var landscapeActionGrid: some View {
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 5), count: 4)
+        return ScrollView(.vertical, showsIndicators: false) {
+            LazyVGrid(columns: columns, spacing: 5) {
+                if let textItem = viewModel.selectedWorkspaceTextItem {
+                    landscapeGridButton(icon: "chevron.left", title: "返回", enabled: true) {
+                        activeInlineTool = nil
+                        viewModel.selectWorkspaceTextOverlay(nil)
+                        if viewModel.selectedWorkspaceClipID == nil {
+                            viewModel.selectWorkspaceClip(viewModel.workspaceTimeline.clips.first?.id)
+                        }
+                    }
+                    landscapeGridButton(icon: "pencil", title: "编辑", enabled: true) {
+                        viewModel.isShowingWorkspaceTextSheet = true
+                    }
+                    landscapeGridButton(icon: "plus.circle", title: "新增", enabled: true) {
+                        viewModel.selectWorkspaceTextOverlay(nil)
+                        viewModel.isShowingWorkspaceTextSheet = true
+                    }
+                    landscapeGridButton(icon: "trash", title: "删除", enabled: true, isDestructive: true) {
+                        viewModel.deleteWorkspaceTextOverlay(id: textItem.id)
+                    }
+                } else if viewModel.selectedWorkspaceAudioClip != nil {
+                    landscapeGridButton(icon: "chevron.left", title: "返回", enabled: true) {
+                        activeInlineTool = nil
+                        viewModel.selectWorkspaceAudioClip(nil)
+                        if viewModel.selectedWorkspaceClipID == nil {
+                            viewModel.selectWorkspaceClip(viewModel.workspaceTimeline.clips.first?.id)
+                        }
+                    }
+                    landscapeGridButton(icon: "speaker.wave.2", title: "音量", enabled: true, isActive: activeInlineTool == .audioVolume) {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            activeInlineTool = activeInlineTool == .audioVolume ? nil : .audioVolume
+                        }
+                    }
+                    landscapeGridButton(icon: "chart.line.uptrend.xyaxis", title: "淡入出", enabled: true, isActive: activeInlineTool == .audioFade) {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            activeInlineTool = activeInlineTool == .audioFade ? nil : .audioFade
+                        }
+                    }
+                    landscapeGridButton(icon: "arrow.left.arrow.right", title: "替换", enabled: true) {
+                        activeInlineTool = nil
+                        viewModel.openWorkspaceMusicPicker(replacing: true)
+                    }
+                    landscapeGridButton(icon: "trash", title: "删除", enabled: true, isDestructive: true) {
+                        activeInlineTool = nil
+                        viewModel.deleteSelectedWorkspaceAudioClip()
+                    }
+                } else {
+                    let hasSelection = viewModel.selectedWorkspaceClip != nil
+                    let hasClips = !viewModel.workspaceTimeline.clips.isEmpty
+                    let isPhotoSelected = viewModel.selectedWorkspaceClip.map { viewModel.isWorkspaceClipPhoto($0) } ?? false
+
+                    landscapeGridButton(icon: "scissors", title: "分割", enabled: hasClips) {
+                        viewModel.splitSelectedWorkspaceClipAtPlayhead()
+                    }
+                    landscapeGridButton(icon: "music.note", title: "音乐", enabled: true) {
+                        activeInlineTool = nil
+                        viewModel.openWorkspaceMusicPicker(replacing: false)
+                    }
+                    landscapeGridButton(icon: "textformat", title: "文字", enabled: hasClips) {
+                        activeInlineTool = nil
+                        viewModel.selectWorkspaceTextOverlay(nil)
+                        viewModel.isShowingWorkspaceTextSheet = true
+                    }
+                    landscapeGridButton(icon: "slider.horizontal.3", title: "去调色", enabled: hasClips) {
+                        viewModel.openSelectedWorkspaceClipInDevelop()
+                    }
+                    if isPhotoSelected {
+                        landscapeGridButton(icon: "clock", title: "时长", enabled: hasSelection, isActive: activeInlineTool == .duration) {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                activeInlineTool = activeInlineTool == .duration ? nil : .duration
+                            }
+                        }
+                    } else {
+                        landscapeGridButton(icon: "speedometer", title: "变速", enabled: hasSelection, isActive: activeInlineTool == .speed) {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                activeInlineTool = activeInlineTool == .speed ? nil : .speed
+                            }
+                        }
+                        landscapeGridButton(icon: "speaker.wave.2", title: "音量", enabled: hasSelection, isActive: activeInlineTool == .volume) {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                activeInlineTool = activeInlineTool == .volume ? nil : .volume
+                            }
+                        }
+                    }
+                    landscapeGridButton(icon: "plus.square.on.square", title: "复制", enabled: hasSelection) {
+                        viewModel.duplicateSelectedWorkspaceClip()
+                    }
+                    landscapeGridButton(icon: "arrow.left.to.line", title: "左移", enabled: hasSelection) {
+                        viewModel.moveSelectedWorkspaceClip(offset: -1)
+                    }
+                    landscapeGridButton(icon: "arrow.right.to.line", title: "右移", enabled: hasSelection) {
+                        viewModel.moveSelectedWorkspaceClip(offset: 1)
+                    }
+                    landscapeGridButton(icon: "arrow.left.arrow.right", title: "替换", enabled: hasSelection) {
+                        viewModel.isReplacingWorkspaceClip = true
+                        viewModel.isShowingWorkspaceAddSheet = true
+                    }
+                    landscapeGridButton(icon: "trash", title: "删除", enabled: hasSelection, isDestructive: true) {
+                        activeInlineTool = nil
+                        viewModel.deleteSelectedWorkspaceClip()
+                    }
+                }
+            }
+        }
+    }
+
+    private func landscapeGridButton(
+        icon: String,
+        title: String,
+        enabled: Bool,
+        isActive: Bool = false,
+        isDestructive: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(
+                        !enabled ? VeyoTheme.textMuted :
+                        isActive ? VeyoTheme.onAccent :
+                        isDestructive ? VeyoTheme.destructive : VeyoTheme.textPrimary
+                    )
+                    .frame(height: 16)
+                Text(title)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(
+                        !enabled ? VeyoTheme.textMuted :
+                        isActive ? VeyoTheme.onAccent : VeyoTheme.textSecondary
+                    )
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background(
+                isActive ? VeyoTheme.accent : VeyoTheme.controlSurface,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
     }
 
     // MARK: - Middle Transport Bar

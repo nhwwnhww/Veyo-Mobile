@@ -17,6 +17,8 @@ struct DarkroomRootView: View {
     @State private var videoPagingOffset: CGFloat = 0
     @State private var isAnimatingVideoPageCommit: Bool = false
     @State private var videoDragAxisLocked: Bool = false
+    @State private var videoLandscapeDeckMode: VideoDevelopDeckMode = .lut
+    @State private var isVideoLandscapeInspectorVisible: Bool = true
 
     private static let importContentTypes: [UTType] = {
         var types: [UTType] = [.folder, .movie, .mpeg4Movie, .quickTimeMovie]
@@ -292,35 +294,246 @@ struct DarkroomRootView: View {
         }
     }
 
+    private var videoLandscapeToolbarItems: [DevelopToolbarItem] {
+        let hasAnyLUTChange = viewModel.grade.inputProfile != .off || viewModel.grade.lookPresetID != nil
+        let hasAnyFilterChange = viewModel.activeVideoFilmLookID != nil
+        let hasGradeChange = !viewModel.grade.basic.isDefault
+            || viewModel.grade.toneCurve != .default
+            || viewModel.grade.colorMixer != .default
+            || viewModel.grade.pointColor != .default
+            || !viewModel.grade.effects.isDefault
+        let isVideoTrimmed = viewModel.grade.trimRange.isTrimmed(forDuration: viewModel.durationSeconds)
+        let isEnabled = viewModel.hasPlayableVideo
+        let hasSelectedItem = viewModel.selectedClipID != nil
+        let rating = viewModel.activeItemRating
+
+        return [
+            DevelopToolbarItem(
+                id: VideoDevelopDeckMode.lut.rawValue,
+                title: "LUT",
+                icon: "cube.transparent",
+                isModified: hasAnyLUTChange,
+                isDisabled: !isEnabled
+            ),
+            DevelopToolbarItem(
+                id: VideoDevelopDeckMode.filter.rawValue,
+                title: "滤镜",
+                icon: "camera.filters",
+                isModified: hasAnyFilterChange,
+                isDisabled: !isEnabled
+            ),
+            DevelopToolbarItem(
+                id: VideoDevelopDeckMode.grade.rawValue,
+                title: "调色",
+                icon: "slider.horizontal.3",
+                isModified: hasGradeChange,
+                isDisabled: !isEnabled
+            ),
+            DevelopToolbarItem(
+                id: VideoDevelopDeckMode.trim.rawValue,
+                title: "剪辑",
+                icon: "scissors",
+                isModified: isVideoTrimmed,
+                isDisabled: !isEnabled
+            ),
+            DevelopToolbarItem(
+                id: VideoDevelopDeckMode.rating.rawValue,
+                title: "评分",
+                icon: rating > 0 ? "star.fill" : "star",
+                isModified: rating > 0,
+                isDisabled: !hasSelectedItem,
+                iconTint: rating > 0 ? VeyoTheme.ratingStar : nil
+            )
+        ]
+    }
+
+    @ViewBuilder
+    private var videoLandscapeInspectorHeaderAction: some View {
+        let isEnabled = viewModel.hasPlayableVideo
+        switch videoLandscapeDeckMode {
+        case .lut:
+            let changed = viewModel.grade.inputProfile != .off || viewModel.grade.lookPresetID != nil
+            Button("重置 LUT") {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                viewModel.resetVideoLUT()
+            }
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(changed ? VeyoTheme.accent : VeyoTheme.textMuted)
+            .disabled(!isEnabled || !changed)
+        case .filter:
+            let changed = viewModel.activeVideoFilmLookID != nil
+            Button("清除滤镜") {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                viewModel.clearVideoFilmLook()
+            }
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(changed ? VeyoTheme.accent : VeyoTheme.textMuted)
+            .disabled(!isEnabled || !changed)
+        case .grade:
+            if viewModel.selectedVideoGradeSubTab == .basic {
+                let changed = !viewModel.grade.basic.isDefault
+                Button("全部重置") {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    viewModel.resetAllParameters()
+                }
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(changed ? VeyoTheme.accent : VeyoTheme.textMuted)
+                .disabled(!isEnabled || !changed)
+            } else if viewModel.selectedVideoGradeSubTab == .effects {
+                let changed = !viewModel.grade.effects.isDefault
+                Button("重置特效") {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    viewModel.resetVideoEffects()
+                }
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(changed ? VeyoTheme.accent : VeyoTheme.textMuted)
+                .disabled(!isEnabled || !changed)
+            }
+        case .trim:
+            let trimmed = viewModel.grade.trimRange.isTrimmed(forDuration: viewModel.durationSeconds)
+            Button("重置剪辑") {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                viewModel.resetVideoTrimRange()
+            }
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(trimmed ? VeyoTheme.accent : VeyoTheme.textMuted)
+            .disabled(!isEnabled || !trimmed)
+        case .rating:
+            EmptyView()
+        }
+    }
+
+    private func videoLandscapeTopHUD(meta: VideoClipMetadata) -> some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Button {
+                    viewModel.switchTab(to: .mediaBin)
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                        .frame(width: 26, height: 26)
+                }
+                .buttonStyle(.plain)
+
+                Text(meta.filename)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 160, alignment: .leading)
+
+                if let posText = viewModel.currentMediaPositionText {
+                    Text(posText)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                }
+
+                Text(viewModel.crmStatus?.metadata.compactBadgeText ?? meta.compactBadgeText)
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(VeyoTheme.accent)
+                    .lineLimit(1)
+            }
+            .padding(.leading, 4)
+            .padding(.trailing, 10)
+            .padding(.vertical, 3)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.75))
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 6) {
+                Menu {
+                    Button {
+                        viewModel.copyActiveVideoGrade()
+                    } label: {
+                        Label("复制视频调色", systemImage: "doc.on.doc")
+                    }
+                    Button {
+                        viewModel.pasteCopiedVideoGrade()
+                    } label: {
+                        if let src = viewModel.copiedVideoGradeSourceName {
+                            Label("粘贴视频调色（\(src)）", systemImage: "doc.on.clipboard")
+                        } else {
+                            Label("粘贴视频调色", systemImage: "doc.on.clipboard")
+                        }
+                    }
+                    .disabled(viewModel.copiedVideoGrade == nil)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(viewModel.copiedVideoGrade != nil ? VeyoTheme.accent : VeyoTheme.textPrimary)
+                        .frame(width: 28, height: 28)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    OrientationManager.shared.toggleManualLandscape(currentlyLandscape: true)
+                } label: {
+                    Image(systemName: "rectangle.portrait.rotate")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.accent)
+                        .frame(width: 28, height: 28)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("切换竖屏")
+
+                Button {
+                    viewModel.prepareExportSheet()
+                } label: {
+                    Text("导出")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(VeyoTheme.onAccent)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(VeyoTheme.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!viewModel.canExport)
+                .opacity(viewModel.canExport ? 1 : 0.45)
+            }
+        }
+    }
+
     @ViewBuilder
     private func developWorkspace(isLandscape: Bool, containerWidth: CGFloat) -> some View {
         if isLandscape {
-            HStack(spacing: 10) {
-                VStack(spacing: 6) {
-                    if let meta = viewModel.metadata {
-                        developClipHeader(meta: meta, isLandscape: true)
+            DevelopLandscapeStudioShell(
+                containerWidth: containerWidth,
+                activeToolID: videoLandscapeDeckMode.rawValue,
+                activeToolTitle: videoLandscapeDeckMode.title,
+                toolItems: videoLandscapeToolbarItems,
+                isInspectorVisible: $isVideoLandscapeInspectorVisible,
+                onSelectTool: { id in
+                    guard let mode = VideoDevelopDeckMode(rawValue: id) else { return }
+                    withAnimation(.developPanelSpring) {
+                        videoLandscapeDeckMode = mode
                     }
-
-                    viewportArea
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                    DevelopZoomableTimelineView(viewModel: viewModel)
+                },
+                canvas: {
+                    VStack(spacing: 4) {
+                        viewportArea
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        DevelopZoomableTimelineView(viewModel: viewModel)
+                    }
+                },
+                topHUD: {
+                    if let meta = viewModel.metadata {
+                        videoLandscapeTopHUD(meta: meta)
+                    }
+                },
+                inspectorHeaderAction: {
+                    videoLandscapeInspectorHeaderAction
+                },
+                inspectorBody: {
+                    videoGradingControlsDeck(forceExpanded: true, isLandscapeInspector: true)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                ScrollView(.vertical, showsIndicators: false) {
-                    videoGradingControlsDeck(forceExpanded: true)
-                }
-                .frame(width: min(356, max(296, containerWidth * 0.39)))
-                .frame(maxHeight: .infinity)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .onAppear {
-                if !viewModel.isDevelopDrawerExpanded {
-                    viewModel.setDevelopDrawerExpanded(true)
-                }
-            }
+            )
         } else {
             VStack(spacing: 8) {
                 if let meta = viewModel.metadata {
@@ -334,14 +547,14 @@ struct DarkroomRootView: View {
 
                 DevelopZoomableTimelineView(viewModel: viewModel)
 
-                videoGradingControlsDeck(forceExpanded: false)
+                videoGradingControlsDeck(forceExpanded: false, isLandscapeInspector: false)
                     .padding(.horizontal, 12)
                     .padding(.bottom, 6)
             }
         }
     }
 
-    private func videoGradingControlsDeck(forceExpanded: Bool) -> some View {
+    private func videoGradingControlsDeck(forceExpanded: Bool, isLandscapeInspector: Bool = false) -> some View {
         GradingControlsDeckView(
             grade: viewModel.grade,
             selectedParameter: $viewModel.selectedParameter,
@@ -422,7 +635,9 @@ struct DarkroomRootView: View {
             onRenameCustomVideoPreset: { id, name in viewModel.renameUserVideoPreset(id: id, newName: name) },
             onDeleteCustomVideoPreset: { viewModel.deleteUserVideoPreset(id: $0) },
             onEnsureVideoFilterThumbnails: { viewModel.generateVideoFilterThumbnailsIfNeeded() },
-            onOpenSmartGrade: { viewModel.openVideoSmartGradeSheet() }
+            onOpenSmartGrade: { viewModel.openVideoSmartGradeSheet() },
+            isLandscapeInspector: isLandscapeInspector,
+            externalMode: isLandscapeInspector ? videoLandscapeDeckMode : nil
         )
     }
 

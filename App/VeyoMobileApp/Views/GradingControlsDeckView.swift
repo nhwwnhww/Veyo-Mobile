@@ -184,36 +184,37 @@ struct DevelopRatingPanelView: View {
     }
 }
 
-struct GradingControlsDeckView: View {
-    private enum VideoDeckMode: String, CaseIterable, Identifiable {
-        case lut
-        case filter
-        case grade
-        case trim
-        case rating
+enum VideoDevelopDeckMode: String, CaseIterable, Identifiable {
+    case lut
+    case filter
+    case grade
+    case trim
+    case rating
 
-        var id: String { rawValue }
+    var id: String { rawValue }
 
-        var title: String {
-            switch self {
-            case .lut: return "LUT"
-            case .filter: return "滤镜"
-            case .grade: return "调色"
-            case .trim: return "剪辑"
-            case .rating: return "评分"
-            }
-        }
-
-        var icon: String {
-            switch self {
-            case .lut: return "cube.transparent"
-            case .filter: return "camera.filters"
-            case .grade: return "slider.horizontal.3"
-            case .trim: return "scissors"
-            case .rating: return "star.fill"
-            }
+    var title: String {
+        switch self {
+        case .lut: return "LUT"
+        case .filter: return "滤镜"
+        case .grade: return "调色"
+        case .trim: return "剪辑"
+        case .rating: return "评分"
         }
     }
+
+    var icon: String {
+        switch self {
+        case .lut: return "cube.transparent"
+        case .filter: return "camera.filters"
+        case .grade: return "slider.horizontal.3"
+        case .trim: return "scissors"
+        case .rating: return "star.fill"
+        }
+    }
+}
+
+struct GradingControlsDeckView: View {
 
     let grade: MobileGradeConfiguration
     @Binding var selectedParameter: GradeParameter
@@ -282,8 +283,10 @@ struct GradingControlsDeckView: View {
     let onDeleteCustomVideoPreset: (UUID) -> Void
     let onEnsureVideoFilterThumbnails: () -> Void
     let onOpenSmartGrade: () -> Void
+    var isLandscapeInspector: Bool = false
+    var externalMode: VideoDevelopDeckMode? = nil
 
-    @State private var activeMode: VideoDeckMode = .lut
+    @State private var activeMode: VideoDevelopDeckMode = .lut
     @State private var selectedFilterCategory: VideoFilmLookCategory? = nil
     @State private var isShowingSavePresetAlert: Bool = false
     @State private var newPresetNameInput: String = ""
@@ -316,35 +319,35 @@ struct GradingControlsDeckView: View {
             || !grade.effects.isDefault
         return [
             DevelopToolbarItem(
-                id: VideoDeckMode.lut.rawValue,
+                id: VideoDevelopDeckMode.lut.rawValue,
                 title: "LUT",
                 icon: "cube.transparent",
                 isModified: hasAnyLUTChange,
                 isDisabled: !isEnabled
             ),
             DevelopToolbarItem(
-                id: VideoDeckMode.filter.rawValue,
+                id: VideoDevelopDeckMode.filter.rawValue,
                 title: "滤镜",
                 icon: "camera.filters",
                 isModified: hasAnyFilterChange,
                 isDisabled: !isEnabled
             ),
             DevelopToolbarItem(
-                id: VideoDeckMode.grade.rawValue,
+                id: VideoDevelopDeckMode.grade.rawValue,
                 title: "调色",
                 icon: "slider.horizontal.3",
                 isModified: hasGradeChange,
                 isDisabled: !isEnabled
             ),
             DevelopToolbarItem(
-                id: VideoDeckMode.trim.rawValue,
+                id: VideoDevelopDeckMode.trim.rawValue,
                 title: "剪辑",
                 icon: "scissors",
                 isModified: isVideoTrimmed,
                 isDisabled: !isEnabled
             ),
             DevelopToolbarItem(
-                id: VideoDeckMode.rating.rawValue,
+                id: VideoDevelopDeckMode.rating.rawValue,
                 title: "评分",
                 icon: rating > 0 ? "star.fill" : "star",
                 isModified: rating > 0,
@@ -354,7 +357,7 @@ struct GradingControlsDeckView: View {
         ]
     }
 
-    private func selectVideoDeckMode(_ mode: VideoDeckMode) {
+    private func selectVideoDeckMode(_ mode: VideoDevelopDeckMode) {
         withAnimation(.developPanelSpring) {
             activeMode = mode
         }
@@ -375,154 +378,139 @@ struct GradingControlsDeckView: View {
     }
 
     var body: some View {
-        VStack(spacing: isDrawerExpanded ? 10 : 0) {
-            if isDrawerExpanded {
-                DevelopDrawerGrabber(
-                    isExpanded: true,
-                    collapsedTitle: "",
-                    onSetExpanded: onToggleDrawer
-                )
-
-                VStack(spacing: 10) {
-                    // Mode switcher row: LUT | 调色 | 剪辑 | 评分
-                    HStack(spacing: 6) {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(VideoDeckMode.allCases) { mode in
-                                    let selected = activeMode == mode
-                                    Button {
-                                        selectVideoDeckMode(mode)
-                                    } label: {
-                                        Label(mode.title, systemImage: mode.icon)
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(selected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 6)
-                                            .background {
-                                                if selected {
-                                                    Capsule()
-                                                        .fill(VeyoTheme.activePill)
-                                                        .matchedGeometryEffect(id: "videoDeckModePill", in: videoDeckModeNamespace)
-                                                } else {
-                                                    Capsule()
-                                                        .fill(VeyoTheme.controlSurface)
-                                                }
-                                            }
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-
-                        if activeMode == .lut {
-                            Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                onResetLUT()
-                            } label: {
-                                Label("重置 LUT", systemImage: "arrow.counterclockwise")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(hasAnyLUTChange ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
-                            }
-                            .disabled(!isEnabled || !hasAnyLUTChange)
-                        } else if activeMode == .filter {
-                            Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                onClearFilmLook()
-                            } label: {
-                                Label("清除滤镜", systemImage: "arrow.counterclockwise")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(hasAnyFilterChange ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
-                            }
-                            .disabled(!isEnabled || !hasAnyFilterChange)
-                        } else if activeMode == .grade && selectedGradeSubTab == .basic {
-                            Button {
-                                onResetAll()
-                            } label: {
-                                Label("全部重置", systemImage: "arrow.counterclockwise")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(!grade.basic.isDefault ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
-                            }
-                            .disabled(!isEnabled || grade.basic.isDefault)
-                        } else if activeMode == .grade && selectedGradeSubTab == .effects {
-                            Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                onResetEffects()
-                            } label: {
-                                Label("重置特效", systemImage: "arrow.counterclockwise")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(!grade.effects.isDefault ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
-                            }
-                            .disabled(!isEnabled || grade.effects.isDefault)
-                        } else if activeMode == .trim {
-                            Button {
-                                onResetTrimRange()
-                            } label: {
-                                Label("重置剪辑", systemImage: "arrow.counterclockwise")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(isVideoTrimmed ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
-                            }
-                            .disabled(!isEnabled || !isVideoTrimmed)
+        Group {
+            if isLandscapeInspector {
+                videoModeContent
+                    .onAppear {
+                        if let externalMode, activeMode != externalMode {
+                            selectVideoDeckMode(externalMode)
                         }
                     }
-                    .padding(.horizontal, 2)
-
-                    switch activeMode {
-                    case .lut:
-                        videoLUTContent
-                            .transition(.opacity)
-                    case .filter:
-                        videoFilterContent
-                            .transition(.opacity)
-                    case .grade:
-                        videoGradingContent
-                            .transition(.opacity)
-                    case .trim:
-                        let bounds = grade.trimRange.resolved(forDuration: durationSeconds)
-                        VideoTrimPanelView(
-                            duration: durationSeconds,
-                            currentTime: currentTimeSeconds,
-                            fps: fps,
-                            trimStart: bounds.start,
-                            trimEnd: bounds.end,
-                            isTrimmed: isVideoTrimmed,
-                            isPlaying: isPlaying,
-                            isEnabled: isEnabled,
-                            filmstrip: trimFilmstrip,
-                            onLoadFilmstrip: onLoadTrimFilmstrip,
-                            onTogglePlay: onTogglePlay,
-                            onUpdateTrim: onUpdateTrimRange,
-                            onCommitTrim: onCommitTrimRange,
-                            onScrubStart: onScrubStart,
-                            onScrubChange: onScrubChange,
-                            onScrubEnd: onScrubEnd,
-                            onSetStartToCurrent: onSetTrimStartToCurrent,
-                            onSetEndToCurrent: onSetTrimEndToCurrent
+                    .onChange(of: externalMode) { _, newMode in
+                        if let newMode, activeMode != newMode {
+                            selectVideoDeckMode(newMode)
+                        }
+                    }
+            } else {
+                VStack(spacing: isDrawerExpanded ? 10 : 0) {
+                    if isDrawerExpanded {
+                        DevelopDrawerGrabber(
+                            isExpanded: true,
+                            collapsedTitle: "",
+                            onSetExpanded: onToggleDrawer
                         )
+
+                        VStack(spacing: 10) {
+                            // Mode switcher row: LUT | 滤镜 | 调色 | 剪辑 | 评分
+                            HStack(spacing: 6) {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        ForEach(VideoDevelopDeckMode.allCases) { mode in
+                                            let selected = activeMode == mode
+                                            Button {
+                                                selectVideoDeckMode(mode)
+                                            } label: {
+                                                Label(mode.title, systemImage: mode.icon)
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(selected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+                                                    .padding(.horizontal, 10)
+                                                    .padding(.vertical, 6)
+                                                    .background {
+                                                        if selected {
+                                                            Capsule()
+                                                                .fill(VeyoTheme.activePill)
+                                                                .matchedGeometryEffect(id: "videoDeckModePill", in: videoDeckModeNamespace)
+                                                        } else {
+                                                            Capsule()
+                                                                .fill(VeyoTheme.controlSurface)
+                                                        }
+                                                    }
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+
+                                if activeMode == .lut {
+                                    Button {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        onResetLUT()
+                                    } label: {
+                                        Label("重置 LUT", systemImage: "arrow.counterclockwise")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(hasAnyLUTChange ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                                    }
+                                    .disabled(!isEnabled || !hasAnyLUTChange)
+                                } else if activeMode == .filter {
+                                    Button {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        onClearFilmLook()
+                                    } label: {
+                                        Label("清除滤镜", systemImage: "arrow.counterclockwise")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(hasAnyFilterChange ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                                    }
+                                    .disabled(!isEnabled || !hasAnyFilterChange)
+                                } else if activeMode == .grade && selectedGradeSubTab == .basic {
+                                    Button {
+                                        onResetAll()
+                                    } label: {
+                                        Label("全部重置", systemImage: "arrow.counterclockwise")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(!grade.basic.isDefault ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                                    }
+                                    .disabled(!isEnabled || grade.basic.isDefault)
+                                } else if activeMode == .grade && selectedGradeSubTab == .effects {
+                                    Button {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        onResetEffects()
+                                    } label: {
+                                        Label("重置特效", systemImage: "arrow.counterclockwise")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(!grade.effects.isDefault ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                                    }
+                                    .disabled(!isEnabled || grade.effects.isDefault)
+                                } else if activeMode == .trim {
+                                    Button {
+                                        onResetTrimRange()
+                                    } label: {
+                                        Label("重置剪辑", systemImage: "arrow.counterclockwise")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(isVideoTrimmed ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                                    }
+                                    .disabled(!isEnabled || !isVideoTrimmed)
+                                }
+                            }
+                            .padding(.horizontal, 2)
+
+                            videoModeContent
+                        }
+                        .clipped()
                         .transition(.opacity)
-                    case .rating:
-                        DevelopRatingPanelView(
-                            rating: rating,
-                            isEnabled: hasSelectedItem,
-                            onSetRating: onSetRating
+                    } else {
+                        DevelopCollapsedToolbar(
+                            items: videoToolbarItems,
+                            onSelect: { id in
+                                guard let mode = VideoDevelopDeckMode(rawValue: id) else { return }
+                                selectVideoDeckMode(mode)
+                                onToggleDrawer(true)
+                            },
+                            onSwipeUp: {
+                                onToggleDrawer(true)
+                            }
                         )
                         .transition(.opacity)
                     }
                 }
-                .clipped()
-                .transition(.opacity)
-            } else {
-                DevelopCollapsedToolbar(
-                    items: videoToolbarItems,
-                    onSelect: { id in
-                        guard let mode = VideoDeckMode(rawValue: id) else { return }
-                        selectVideoDeckMode(mode)
-                        onToggleDrawer(true)
-                    },
-                    onSwipeUp: {
-                        onToggleDrawer(true)
-                    }
+                .padding(.horizontal, 10)
+                .padding(.top, isDrawerExpanded ? 4 : 2)
+                .padding(.bottom, isDrawerExpanded ? 10 : 2)
+                .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(VeyoTheme.border, lineWidth: 1)
                 )
-                .transition(.opacity)
             }
         }
         .alert("保存为视频预设", isPresented: $isShowingSavePresetAlert) {
@@ -551,15 +539,51 @@ struct GradingControlsDeckView: View {
                 renamingPreset = nil
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.top, isDrawerExpanded ? 4 : 2)
-        .padding(.bottom, isDrawerExpanded ? 10 : 2)
-        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(VeyoTheme.border, lineWidth: 1)
-        )
+    }
+
+    @ViewBuilder
+    private var videoModeContent: some View {
+        switch activeMode {
+        case .lut:
+            videoLUTContent
+                .transition(.opacity)
+        case .filter:
+            videoFilterContent
+                .transition(.opacity)
+        case .grade:
+            videoGradingContent
+                .transition(.opacity)
+        case .trim:
+            let bounds = grade.trimRange.resolved(forDuration: durationSeconds)
+            VideoTrimPanelView(
+                duration: durationSeconds,
+                currentTime: currentTimeSeconds,
+                fps: fps,
+                trimStart: bounds.start,
+                trimEnd: bounds.end,
+                isTrimmed: isVideoTrimmed,
+                isPlaying: isPlaying,
+                isEnabled: isEnabled,
+                filmstrip: trimFilmstrip,
+                onLoadFilmstrip: onLoadTrimFilmstrip,
+                onTogglePlay: onTogglePlay,
+                onUpdateTrim: onUpdateTrimRange,
+                onCommitTrim: onCommitTrimRange,
+                onScrubStart: onScrubStart,
+                onScrubChange: onScrubChange,
+                onScrubEnd: onScrubEnd,
+                onSetStartToCurrent: onSetTrimStartToCurrent,
+                onSetEndToCurrent: onSetTrimEndToCurrent
+            )
+            .transition(.opacity)
+        case .rating:
+            DevelopRatingPanelView(
+                rating: rating,
+                isEnabled: hasSelectedItem,
+                onSetRating: onSetRating
+            )
+            .transition(.opacity)
+        }
     }
 
     private var videoLUTContent: some View {
@@ -832,79 +856,19 @@ struct GradingControlsDeckView: View {
                 .disabled(!isEnabled)
             }
 
-            // Row 2: Live Video Frame Thumbnail Strip
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    // None / Original card
-                    let isNoneSelected = activeFilmLookID == nil
-                    Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        onClearFilmLook()
-                    } label: {
-                        videoFilterThumbnailCard(
-                            title: "无滤镜",
-                            thumbnail: videoFilterThumbnails["none"],
-                            swatchHexes: [],
-                            isSelected: isNoneSelected,
-                            isNoneCard: true,
-                            isCustom: false
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!isEnabled)
-
-                    if selectedFilterCategory == .custom && userVideoPresets.isEmpty {
-                        VStack(spacing: 4) {
-                            Image(systemName: "bookmark.slash")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(VeyoTheme.textMuted)
-                            Text("点击右上角保存当前调色")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(VeyoTheme.textMuted)
-                        }
-                        .frame(width: 150, height: 78)
-                        .background(VeyoTheme.canvas.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .stroke(VeyoTheme.border, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                        )
-                    } else {
-                        ForEach(filteredVideoPresets) { preset in
-                            let isSelected = activeFilmLookID == preset.id
-                            Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                onSelectFilmLook(preset)
-                            } label: {
-                                videoFilterThumbnailCard(
-                                    title: preset.name,
-                                    thumbnail: videoFilterThumbnails[preset.id.uuidString],
-                                    swatchHexes: preset.swatchHexes,
-                                    isSelected: isSelected,
-                                    isNoneCard: false,
-                                    isCustom: !preset.isBuiltIn
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(!isEnabled)
-                            .contextMenu {
-                                if !preset.isBuiltIn {
-                                    Button {
-                                        renamePresetInput = preset.name
-                                        renamingPreset = preset
-                                    } label: {
-                                        Label("重命名", systemImage: "pencil")
-                                    }
-                                    Button(role: .destructive) {
-                                        onDeleteCustomVideoPreset(preset.id)
-                                    } label: {
-                                        Label("删除预设", systemImage: "trash")
-                                    }
-                                }
-                            }
-                        }
-                    }
+            // Row 2: Live Video Frame Thumbnail Strip (Portrait) or 3-Column Grid (Landscape Inspector)
+            if isLandscapeInspector {
+                let gridColumns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 3)
+                LazyVGrid(columns: gridColumns, spacing: 6) {
+                    videoFilterCardsContent(isFlexibleWidth: true)
                 }
-                .padding(.horizontal, 2)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        videoFilterCardsContent(isFlexibleWidth: false)
+                    }
+                    .padding(.horizontal, 2)
+                }
             }
 
             // Row 3: Filter Intensity Slider (0%–100%)
@@ -964,15 +928,92 @@ struct GradingControlsDeckView: View {
         .buttonStyle(.plain)
     }
 
+    @ViewBuilder
+    private func videoFilterCardsContent(isFlexibleWidth: Bool) -> some View {
+        let isNoneSelected = activeFilmLookID == nil
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            onClearFilmLook()
+        } label: {
+            videoFilterThumbnailCard(
+                title: "无滤镜",
+                thumbnail: videoFilterThumbnails["none"],
+                swatchHexes: [],
+                isSelected: isNoneSelected,
+                isNoneCard: true,
+                isCustom: false,
+                isFlexibleWidth: isFlexibleWidth
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+
+        if selectedFilterCategory == .custom && userVideoPresets.isEmpty {
+            VStack(spacing: 4) {
+                Image(systemName: "bookmark.slash")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(VeyoTheme.textMuted)
+                Text("点击右上角保存当前调色")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(VeyoTheme.textMuted)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: isFlexibleWidth ? .infinity : 150)
+            .frame(width: isFlexibleWidth ? nil : 150, height: isFlexibleWidth ? 72 : 78)
+            .background(VeyoTheme.canvas.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(VeyoTheme.border, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+            )
+        } else {
+            ForEach(filteredVideoPresets) { preset in
+                let isSelected = activeFilmLookID == preset.id
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onSelectFilmLook(preset)
+                } label: {
+                    videoFilterThumbnailCard(
+                        title: preset.name,
+                        thumbnail: videoFilterThumbnails[preset.id.uuidString],
+                        swatchHexes: preset.swatchHexes,
+                        isSelected: isSelected,
+                        isNoneCard: false,
+                        isCustom: !preset.isBuiltIn,
+                        isFlexibleWidth: isFlexibleWidth
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(!isEnabled)
+                .contextMenu {
+                    if !preset.isBuiltIn {
+                        Button {
+                            renamePresetInput = preset.name
+                            renamingPreset = preset
+                        } label: {
+                            Label("重命名", systemImage: "pencil")
+                        }
+                        Button(role: .destructive) {
+                            onDeleteCustomVideoPreset(preset.id)
+                        } label: {
+                            Label("删除预设", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private func videoFilterThumbnailCard(
         title: String,
         thumbnail: UIImage?,
         swatchHexes: [String],
         isSelected: Bool,
         isNoneCard: Bool,
-        isCustom: Bool
+        isCustom: Bool,
+        isFlexibleWidth: Bool = false
     ) -> some View {
         let swatchColors = swatchHexes.map { Color(hex: $0) }
+        let cardHeight: CGFloat = isFlexibleWidth ? 72 : 78
         return ZStack(alignment: .bottom) {
             Group {
                 if let thumbnail {
@@ -995,7 +1036,8 @@ struct GradingControlsDeckView: View {
                     )
                 }
             }
-            .frame(width: 72, height: 78)
+            .frame(maxWidth: isFlexibleWidth ? .infinity : 72)
+            .frame(width: isFlexibleWidth ? nil : 72, height: cardHeight)
             .clipped()
 
             LinearGradient(
@@ -1003,7 +1045,7 @@ struct GradingControlsDeckView: View {
                 startPoint: .top,
                 endPoint: .bottom
             )
-            .frame(height: 30)
+            .frame(height: 28)
 
             HStack(spacing: 2) {
                 if isCustom {
@@ -1020,7 +1062,8 @@ struct GradingControlsDeckView: View {
             .padding(.horizontal, 4)
             .padding(.bottom, 5)
         }
-        .frame(width: 72, height: 78)
+        .frame(maxWidth: isFlexibleWidth ? .infinity : 72)
+        .frame(width: isFlexibleWidth ? nil : 72, height: cardHeight)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -1233,87 +1276,115 @@ struct GradingControlsDeckView: View {
                 }
             }
 
-            // 1. Single Precision Slider + Reset Current
-            VStack(spacing: 6) {
-                HStack {
-                    Text(selectedParameter.displayName)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(VeyoTheme.textPrimary)
-
-                    Text(selectedParameter.formattedValue(activeValue))
-                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(VeyoTheme.accent)
-
-                    Spacer()
-
-                    Button {
-                        onResetSelected()
-                    } label: {
-                        Text("重置当前")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(abs(activeValue) > 1e-4 ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
-                    }
-                    .disabled(!isEnabled || abs(activeValue) <= 1e-4)
-                }
-
-                VeyoPrecisionSlider(
-                    value: Binding(
-                        get: { activeValue },
-                        set: { onChangeValue($0) }
-                    ),
-                    range: selectedParameter.range,
-                    step: selectedParameter.step
-                )
-                .disabled(!isEnabled)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(VeyoTheme.canvas.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(VeyoTheme.border, lineWidth: 1)
-            )
-
-            // 2. Horizontal Parameter Icon Switcher (filtered by active 3-module group)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+            if isLandscapeInspector {
+                // Landscape Inspector: Direct stacked sliders for every parameter in the active group (zero extra taps)
+                VStack(spacing: 6) {
                     ForEach(GradeParameter.parameters(in: activeGroup)) { param in
-                        let isSelected = selectedParameter == param
-                        let isModified = abs(grade.basic[param]) > 1e-4
-                        Button {
-                            selectedParameter = param
-                        } label: {
-                            VStack(spacing: 5) {
-                                ZStack(alignment: .topTrailing) {
-                                    Image(systemName: param.systemImage)
-                                        .font(.system(size: 16, weight: .medium))
-                                        .foregroundStyle(isSelected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
-                                        .frame(width: 48, height: 34)
-                                        .background(
-                                            isSelected ? VeyoTheme.activePill : VeyoTheme.controlSurface,
-                                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        )
-
-                                    if isModified {
-                                        Circle()
-                                            .fill(VeyoTheme.accent)
-                                            .frame(width: 5, height: 5)
-                                            .offset(x: -4, y: 4)
-                                    }
+                        let val = grade.basic[param]
+                        DevelopCompactSliderRow(
+                            title: param.displayName,
+                            systemImage: param.systemImage,
+                            formattedValue: param.formattedValue(val),
+                            isModified: abs(val) > 1e-4,
+                            value: Binding(
+                                get: { grade.basic[param] },
+                                set: { newVal in
+                                    selectedParameter = param
+                                    onChangeValue(newVal)
                                 }
-
-                                Text(param.displayName)
-                                    .font(.caption2.weight(isSelected ? .semibold : .regular))
-                                    .foregroundStyle(isSelected ? VeyoTheme.textPrimary : VeyoTheme.textSecondary)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
+                            ),
+                            range: param.range,
+                            step: param.step,
+                            isEnabled: isEnabled,
+                            onReset: {
+                                selectedParameter = param
+                                onResetSelected()
                             }
-                            .frame(minWidth: 54)
+                        )
+                    }
+                }
+            } else {
+                // Portrait: Single Precision Slider + Horizontal Parameter Icon Switcher
+                VStack(spacing: 6) {
+                    HStack {
+                        Text(selectedParameter.displayName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(VeyoTheme.textPrimary)
+
+                        Text(selectedParameter.formattedValue(activeValue))
+                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(VeyoTheme.accent)
+
+                        Spacer()
+
+                        Button {
+                            onResetSelected()
+                        } label: {
+                            Text("重置当前")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(abs(activeValue) > 1e-4 ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                        }
+                        .disabled(!isEnabled || abs(activeValue) <= 1e-4)
+                    }
+
+                    VeyoPrecisionSlider(
+                        value: Binding(
+                            get: { activeValue },
+                            set: { onChangeValue($0) }
+                        ),
+                        range: selectedParameter.range,
+                        step: selectedParameter.step
+                    )
+                    .disabled(!isEnabled)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(VeyoTheme.canvas.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(VeyoTheme.border, lineWidth: 1)
+                )
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(GradeParameter.parameters(in: activeGroup)) { param in
+                            let isSelected = selectedParameter == param
+                            let isModified = abs(grade.basic[param]) > 1e-4
+                            Button {
+                                selectedParameter = param
+                            } label: {
+                                VStack(spacing: 5) {
+                                    ZStack(alignment: .topTrailing) {
+                                        Image(systemName: param.systemImage)
+                                            .font(.system(size: 16, weight: .medium))
+                                            .foregroundStyle(isSelected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+                                            .frame(width: 48, height: 34)
+                                            .background(
+                                                isSelected ? VeyoTheme.activePill : VeyoTheme.controlSurface,
+                                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            )
+
+                                        if isModified {
+                                            Circle()
+                                                .fill(VeyoTheme.accent)
+                                                .frame(width: 5, height: 5)
+                                                .offset(x: -4, y: 4)
+                                        }
+                                    }
+
+                                    Text(param.displayName)
+                                        .font(.caption2.weight(isSelected ? .semibold : .regular))
+                                        .foregroundStyle(isSelected ? VeyoTheme.textPrimary : VeyoTheme.textSecondary)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .frame(minWidth: 54)
+                            }
                         }
                     }
+                    .padding(.horizontal, 2)
                 }
-                .padding(.horizontal, 2)
             }
         }
     }

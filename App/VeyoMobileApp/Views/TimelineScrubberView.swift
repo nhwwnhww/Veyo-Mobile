@@ -825,17 +825,11 @@ struct WorkspaceTimelineView: View {
 
                 VStack(spacing: 6) {
                     HStack(spacing: 6) {
-                        Button {
-                            viewModel.switchTab(to: .mediaBin)
-                        } label: {
-                            Label("素材", systemImage: "chevron.left")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(VeyoTheme.textSecondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(VeyoTheme.controlSurface, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
+                        DevelopLandscapeTabSwitcher(
+                            activeTab: viewModel.activeTab,
+                            availableTabs: viewModel.availableWorkspaceTabs,
+                            onSelect: { viewModel.switchTab(to: $0) }
+                        )
 
                         Spacer()
 

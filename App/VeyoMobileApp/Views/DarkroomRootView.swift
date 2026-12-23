@@ -405,41 +405,22 @@ struct DarkroomRootView: View {
 
     private func videoLandscapeTopHUD(meta: VideoClipMetadata) -> some View {
         HStack(spacing: 6) {
-            HStack(spacing: 6) {
-                Button {
-                    viewModel.switchTab(to: .mediaBin)
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(VeyoTheme.textPrimary)
-                        .frame(width: 26, height: 26)
-                }
-                .buttonStyle(.plain)
+            DevelopLandscapeTabSwitcher(
+                activeTab: viewModel.activeTab,
+                availableTabs: viewModel.availableWorkspaceTabs,
+                onSelect: { viewModel.switchTab(to: $0) }
+            )
 
-                Text(meta.filename)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(VeyoTheme.textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: 160, alignment: .leading)
-
-                if let posText = viewModel.currentMediaPositionText {
-                    Text(posText)
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(VeyoTheme.textSecondary)
-                }
-
-                Text(viewModel.crmStatus?.metadata.compactBadgeText ?? meta.compactBadgeText)
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(VeyoTheme.accent)
-                    .lineLimit(1)
+            if let posText = viewModel.currentMediaPositionText {
+                DevelopLandscapeMediaStepper(
+                    positionText: posText,
+                    badgeText: viewModel.crmStatus?.metadata.compactBadgeText ?? meta.compactBadgeText,
+                    hasPrevious: viewModel.hasPreviousMediaItem,
+                    hasNext: viewModel.hasNextMediaItem,
+                    onPrevious: { viewModel.navigateRelative(offset: -1) },
+                    onNext: { viewModel.navigateRelative(offset: 1) }
+                )
             }
-            .padding(.leading, 4)
-            .padding(.trailing, 10)
-            .padding(.vertical, 3)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.75))
 
             Spacer(minLength: 4)
 

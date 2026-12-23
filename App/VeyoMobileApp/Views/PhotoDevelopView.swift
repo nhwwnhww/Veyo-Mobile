@@ -310,42 +310,22 @@ struct PhotoDevelopView: View {
 
     private var photoLandscapeTopHUD: some View {
         HStack(spacing: 6) {
-            HStack(spacing: 6) {
-                Button {
-                    viewModel.switchTab(to: .mediaBin)
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(VeyoTheme.textPrimary)
-                        .frame(width: 24, height: 24)
-                }
-                .buttonStyle(.plain)
+            DevelopLandscapeTabSwitcher(
+                activeTab: viewModel.activeTab,
+                availableTabs: viewModel.availableWorkspaceTabs,
+                onSelect: { viewModel.switchTab(to: $0) }
+            )
 
-                Text(viewModel.selectedMediaItem?.filename ?? "照片")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(VeyoTheme.textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: 150, alignment: .leading)
-
-                if let posText = viewModel.currentMediaPositionText {
-                    Text(posText)
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(VeyoTheme.textSecondary)
-                }
-
-                if let dimsText = croppedDimensionsBadge ?? viewModel.activePhotoSpecText {
-                    Text(dimsText)
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(VeyoTheme.accent)
-                        .lineLimit(1)
-                }
+            if let posText = viewModel.currentMediaPositionText {
+                DevelopLandscapeMediaStepper(
+                    positionText: posText,
+                    badgeText: croppedDimensionsBadge ?? viewModel.activePhotoSpecText,
+                    hasPrevious: viewModel.hasPreviousMediaItem,
+                    hasNext: viewModel.hasNextMediaItem,
+                    onPrevious: { viewModel.navigateRelative(offset: -1) },
+                    onNext: { viewModel.navigateRelative(offset: 1) }
+                )
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.75))
 
             Spacer(minLength: 4)
 
@@ -3079,8 +3059,9 @@ private struct BrushCanvasGestureView: UIViewRepresentable {
 enum DevelopPagingPhysics {
     static let pageSpacing: CGFloat = 16
     static let edgeDamping: CGFloat = 0.28
-    static let commitThresholdFraction: CGFloat = 0.28
-    static let flickLookaheadSeconds: CGFloat = 0.20
+    static let commitThresholdFraction: CGFloat = 0.20
+    static let maxCommitThreshold: CGFloat = 88
+    static let flickLookaheadSeconds: CGFloat = 0.22
 
     static func dampedOffset(rawX: CGFloat, hasPrevious: Bool, hasNext: Bool) -> CGFloat {
         if rawX > 0 && !hasPrevious {
@@ -3099,7 +3080,7 @@ enum DevelopPagingPhysics {
         hasPrevious: Bool,
         hasNext: Bool
     ) -> Int {
-        let threshold = max(48, canvasWidth * commitThresholdFraction)
+        let threshold = min(maxCommitThreshold, max(40, canvasWidth * commitThresholdFraction))
         if (rawX < -threshold || predictedX < -threshold) && hasNext {
             return 1
         }
@@ -3354,8 +3335,8 @@ struct PhotoCanvasGestureView: UIViewRepresentable {
 
                     if !pagingAxisLocked && !verticalDismissCandidate {
                         let dist = hypot(unzoomedSwipeTranslation.width, unzoomedSwipeTranslation.height)
-                        if dist > 8 {
-                            if abs(unzoomedSwipeTranslation.width) > abs(unzoomedSwipeTranslation.height) * 1.15 {
+                        if dist > 6 {
+                            if abs(unzoomedSwipeTranslation.width) > abs(unzoomedSwipeTranslation.height) * 0.90 {
                                 pagingAxisLocked = true
                             } else if parent.onSwipeDownDismiss != nil,
                                       unzoomedSwipeTranslation.height > 0,

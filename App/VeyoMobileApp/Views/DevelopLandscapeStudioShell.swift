@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import VeyoMobileCore
 
 /// Shared zero-waste landscape editing shell for both Photo Develop and Video Develop.
 /// Layout: [Full-Height Edge-to-Edge Canvas + Floating Glass Top HUD] | [Collapsible Full-Height Inspector] | [48pt Vertical Tool Rail]
@@ -255,5 +256,131 @@ struct DevelopCompactSliderRow: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(isModified ? VeyoTheme.accent.opacity(0.32) : VeyoTheme.border.opacity(0.55), lineWidth: 0.75)
         )
+    }
+}
+
+/// Compact translucent glass section switcher for landscape HUDs (Media Bin / Develop / Workspace / Export).
+struct DevelopLandscapeTabSwitcher: View {
+    let activeTab: WorkspaceTab
+    let availableTabs: [WorkspaceTab]
+    let onSelect: (WorkspaceTab) -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(availableTabs) { tab in
+                let isSelected = tab == activeTab
+                Button {
+                    guard !isSelected else { return }
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onSelect(tab)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: tab.landscapeSymbol)
+                            .font(.system(size: 11, weight: .semibold))
+                        if isSelected {
+                            Text(tab.landscapeShortTitle)
+                                .font(.system(size: 10.5, weight: .bold))
+                                .lineLimit(1)
+                        }
+                    }
+                    .foregroundStyle(isSelected ? VeyoTheme.onActivePill : VeyoTheme.textPrimary.opacity(0.85))
+                    .padding(.horizontal, isSelected ? 8 : 7)
+                    .frame(height: 24)
+                    .background(
+                        isSelected ? VeyoTheme.activePill : Color.clear,
+                        in: Capsule()
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(tab.displayName)
+            }
+        }
+        .padding(3)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.75))
+    }
+}
+
+/// Compact prev/next stepper + position indicator for landscape Develop HUDs.
+struct DevelopLandscapeMediaStepper: View {
+    let positionText: String
+    let badgeText: String?
+    let hasPrevious: Bool
+    let hasNext: Bool
+    let onPrevious: () -> Void
+    let onNext: () -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                onPrevious()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(hasPrevious ? VeyoTheme.textPrimary : VeyoTheme.textMuted.opacity(0.45))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!hasPrevious)
+            .accessibilityLabel("上一项")
+
+            Text(positionText)
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(VeyoTheme.textPrimary)
+
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                onNext()
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(hasNext ? VeyoTheme.textPrimary : VeyoTheme.textMuted.opacity(0.45))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!hasNext)
+            .accessibilityLabel("下一项")
+
+            if let badgeText, !badgeText.isEmpty {
+                Rectangle()
+                    .fill(Color.white.opacity(0.18))
+                    .frame(width: 0.75, height: 11)
+                    .padding(.horizontal, 2)
+
+                Text(badgeText)
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(VeyoTheme.accent)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.75))
+    }
+}
+
+private extension WorkspaceTab {
+    var landscapeSymbol: String {
+        switch self {
+        case .mediaBin: return "square.grid.2x2"
+        case .develop: return "slider.horizontal.3"
+        case .workspace: return "film.stack"
+        case .export: return "square.and.arrow.up"
+        }
+    }
+
+    var landscapeShortTitle: String {
+        switch self {
+        case .mediaBin: return "素材"
+        case .develop: return "调色"
+        case .workspace: return "剪辑"
+        case .export: return "导出"
+        }
     }
 }

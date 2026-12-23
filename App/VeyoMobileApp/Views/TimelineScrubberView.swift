@@ -797,10 +797,10 @@ struct WorkspaceTimelineView: View {
     }
 
     private func landscapeStudioLayout(geo: GeometryProxy, isEditingTransition: Bool) -> some View {
-        let timelineMinHeight: CGFloat = viewModel.workspaceTimeline.textOverlays.isEmpty ? 132 : 164
+        let timelineMinHeight: CGFloat = viewModel.workspaceTimeline.textOverlays.isEmpty ? 64 : 84
         let verticalSpan = max(240, geo.size.height - 4 - 12)
         let minTopRatio = Double(min(136 / verticalSpan, 0.45))
-        let maxTopRatio = Double(max(minTopRatio, min(0.72, (verticalSpan - timelineMinHeight) / verticalSpan)))
+        let maxTopRatio = Double(max(minTopRatio, min(0.84, (verticalSpan - timelineMinHeight) / verticalSpan)))
         let clampedTopRatio = min(max(landscapeTopHeightRatio, minTopRatio), maxTopRatio)
         let topHeight = verticalSpan * CGFloat(clampedTopRatio)
 
@@ -1087,8 +1087,8 @@ struct WorkspaceTimelineView: View {
 
     private func transportBar(isLandscape: Bool) -> some View {
         let isEditingTransition = viewModel.activeTransitionEditClipID != nil
-        return HStack(spacing: 8) {
-            HStack(spacing: isLandscape ? 8 : 14) {
+        return HStack(spacing: isLandscape ? 4 : 8) {
+            HStack(spacing: isLandscape ? 6 : 14) {
                 if !isEditingTransition {
                     Button {
                         viewModel.undoWorkspaceEdit()
@@ -1096,7 +1096,7 @@ struct WorkspaceTimelineView: View {
                         Image(systemName: "arrow.uturn.backward")
                             .font(.system(size: isLandscape ? 13 : 15, weight: .semibold))
                             .foregroundStyle(viewModel.canUndoWorkspace ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
-                            .frame(width: isLandscape ? 26 : 32, height: isLandscape ? 26 : 32)
+                            .frame(width: isLandscape ? 24 : 32, height: isLandscape ? 24 : 32)
                     }
                     .disabled(!viewModel.canUndoWorkspace)
 
@@ -1106,7 +1106,7 @@ struct WorkspaceTimelineView: View {
                         Image(systemName: "arrow.uturn.forward")
                             .font(.system(size: isLandscape ? 13 : 15, weight: .semibold))
                             .foregroundStyle(viewModel.canRedoWorkspace ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
-                            .frame(width: isLandscape ? 26 : 32, height: isLandscape ? 26 : 32)
+                            .frame(width: isLandscape ? 24 : 32, height: isLandscape ? 24 : 32)
                     }
                     .disabled(!viewModel.canRedoWorkspace)
                 }
@@ -1117,18 +1117,20 @@ struct WorkspaceTimelineView: View {
                 viewModel.toggleWorkspacePlayback()
             } label: {
                 Image(systemName: viewModel.isWorkspacePlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: isLandscape ? 18 : 20, weight: .bold))
+                    .font(.system(size: isLandscape ? 17 : 20, weight: .bold))
                     .foregroundStyle(viewModel.workspaceTimeline.clips.isEmpty ? VeyoTheme.textMuted : VeyoTheme.textPrimary)
-                    .frame(width: isLandscape ? 36 : 44, height: isLandscape ? 30 : 36)
+                    .frame(width: isLandscape ? 30 : 44, height: isLandscape ? 28 : 36)
             }
             .disabled(viewModel.workspaceTimeline.clips.isEmpty)
 
             HStack(spacing: 6) {
                 Text("\(formatMMSS(viewModel.workspacePlayheadSeconds)) / \(formatMMSS(viewModel.workspaceTotalDuration))")
-                    .font(.system(size: isLandscape ? 11 : 13, weight: .medium, design: .monospaced))
+                    .font(.system(size: isLandscape ? 10.5 : 13, weight: .medium, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(VeyoTheme.textPrimary)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .fixedSize(horizontal: true, vertical: false)
 
                 if !isLandscape {
                     Button {
@@ -1149,34 +1151,89 @@ struct WorkspaceTimelineView: View {
         }
     }
 
-    // MARK: - Timeline Canvas (Fixed-Center Playhead + Filmstrip Track)
+    // MARK: - Timeline Canvas (Fixed-Center Playhead + Adaptive Density Filmstrip Track)
+
+    private struct TimelineTrackMetrics {
+        let rulerHeight: CGFloat
+        let textHeight: CGFloat
+        let videoHeight: CGFloat
+        let audioHeight: CGFloat
+        let rowSpacing: CGFloat
+        let isCompactRuler: Bool
+        let isCompactMute: Bool
+        let showsBottomTimecode: Bool
+        let addButtonSize: CGFloat
+        let videoTrackCenterY: CGFloat
+        let playheadHeight: CGFloat
+        let playheadCenterY: CGFloat
+        let timecodeY: CGFloat
+
+        init(availableHeight: CGFloat, hasTextOverlays: Bool) {
+            let h = max(62, availableHeight)
+            let isUltraCompact = h < 92
+            let isCompact = h < 126
+
+            // Hide redundant bottom timecode badge when compressed (top transport bar already shows it)
+            let showsTC = h >= 134
+            self.showsBottomTimecode = showsTC
+            let timecodeReserve: CGFloat = showsTC ? 22 : 2
+            let usableH = max(58, h - timecodeReserve)
+
+            let rowCount: CGFloat = hasTextOverlays ? 4 : 3
+            let spacing: CGFloat = isUltraCompact ? 3 : (isCompact ? 4 : 7)
+            let rulerH: CGFloat = isUltraCompact ? 12 : (isCompact ? 15 : 22)
+            let textH: CGFloat = hasTextOverlays ? (isUltraCompact ? 16 : (isCompact ? 20 : 26)) : 0
+
+            let remainingForVideoAudio = max(44, usableH - rulerH - textH - spacing * (rowCount - 1))
+            let rawAudioH = min(38, max(16, floor(remainingForVideoAudio * 0.36)))
+            let rawVideoH = min(56, max(28, remainingForVideoAudio - rawAudioH))
+
+            self.rulerHeight = rulerH
+            self.textHeight = textH
+            self.videoHeight = rawVideoH
+            self.audioHeight = rawAudioH
+            self.rowSpacing = spacing
+            self.isCompactRuler = rulerH < 18
+            self.isCompactMute = rawVideoH < 42
+            self.addButtonSize = rawVideoH < 42 ? 28 : 34
+
+            let totalTracksH = rulerH + textH + rawVideoH + rawAudioH + spacing * (rowCount - 1)
+            let videoTopY = rulerH + spacing + (hasTextOverlays ? (textH + spacing) : 0)
+            self.videoTrackCenterY = videoTopY + rawVideoH * 0.5
+            self.playheadHeight = min(usableH - 2, totalTracksH)
+            self.playheadCenterY = max(playheadHeight * 0.5 + 1, totalTracksH * 0.5)
+            self.timecodeY = min(h - 10, totalTracksH + 11)
+        }
+    }
 
     private var timelineCanvas: some View {
         GeometryReader { geo in
             let viewportWidth = max(1, geo.size.width)
             let halfWidth = viewportWidth / 2
+            let hasText = !viewModel.workspaceTimeline.textOverlays.isEmpty
+            let metrics = TimelineTrackMetrics(availableHeight: geo.size.height, hasTextOverlays: hasText)
 
-            ZStack(alignment: .leading) {
+            ZStack(alignment: .topLeading) {
                 // Native Apple 120Hz inertial ScrollView with leading/trailing halfWidth padding
                 ScrollView(.horizontal, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        timeRulerView
-                            .frame(height: rulerHeight)
+                    VStack(alignment: .leading, spacing: metrics.rowSpacing) {
+                        timeRulerView(compact: metrics.isCompactRuler)
+                            .frame(height: metrics.rulerHeight)
 
-                        if !viewModel.workspaceTimeline.textOverlays.isEmpty {
-                            textTrackRow
-                                .frame(height: 28)
+                        if hasText {
+                            textTrackRow(height: metrics.textHeight)
+                                .frame(height: metrics.textHeight)
                         }
 
-                        clipTrackRow
-                            .frame(height: trackHeight)
+                        clipTrackRow(height: metrics.videoHeight)
+                            .frame(height: metrics.videoHeight)
                             .overlay(alignment: .leading) {
-                                originalAudioMuteButton
-                                    .offset(x: -58)
+                                originalAudioMuteButton(height: metrics.videoHeight, compact: metrics.isCompactMute)
+                                    .offset(x: metrics.isCompactMute ? -38 : -58)
                             }
 
-                        musicTrackRow
-                            .frame(height: audioTrackHeight)
+                        musicTrackRow(height: metrics.audioHeight)
+                            .frame(height: metrics.audioHeight)
                     }
                     .padding(.horizontal, halfWidth)
                 }
@@ -1235,86 +1292,89 @@ struct WorkspaceTimelineView: View {
                         }
                 )
 
-                // Fixed-center white vertical playhead line spanning video + music tracks
-                let playheadHeight = max(72, geo.size.height - 30)
-                let playheadCenterY = min(geo.size.height * 0.5 - 6, playheadHeight * 0.5 + 10)
-                let timecodeY = min(geo.size.height - 11, playheadCenterY + playheadHeight * 0.5 + 10)
-
+                // Fixed-center white vertical playhead line spanning active tracks
                 VStack(spacing: 0) {
                     Rectangle()
                         .fill(Color.white)
-                        .frame(width: 2, height: playheadHeight)
+                        .frame(width: 2, height: metrics.playheadHeight)
                         .shadow(color: .black.opacity(0.6), radius: 2)
                 }
-                .position(x: halfWidth, y: playheadCenterY)
+                .position(x: halfWidth, y: metrics.playheadCenterY)
                 .allowsHitTesting(false)
 
-                Text(formatMMSS(viewModel.workspacePlayheadSeconds))
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(Color.white)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                    .position(x: halfWidth, y: timecodeY)
-                    .allowsHitTesting(false)
-
-                // Floating right '+' button aligned with the video clip track
-                HStack {
-                    Spacer()
-                    Button {
-                        viewModel.isReplacingWorkspaceClip = false
-                        viewModel.isShowingWorkspaceAddSheet = true
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(VeyoTheme.onAccent)
-                            .frame(width: 34, height: 34)
-                            .background(VeyoTheme.accent, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .shadow(color: .black.opacity(0.45), radius: 4, y: 2)
-                    }
-                    .padding(.trailing, 14)
+                if metrics.showsBottomTimecode {
+                    Text(formatMMSS(viewModel.workspacePlayheadSeconds))
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        .position(x: halfWidth, y: metrics.timecodeY)
+                        .allowsHitTesting(false)
                 }
-                .offset(y: -2)
+
+                // Floating right '+' button aligned dynamically with the video clip track center
+                Button {
+                    viewModel.isReplacingWorkspaceClip = false
+                    viewModel.isShowingWorkspaceAddSheet = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: metrics.isCompactMute ? 15 : 18, weight: .bold))
+                        .foregroundStyle(VeyoTheme.onAccent)
+                        .frame(width: metrics.addButtonSize, height: metrics.addButtonSize)
+                        .background(VeyoTheme.accent, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .shadow(color: .black.opacity(0.45), radius: 4, y: 2)
+                }
+                .position(x: viewportWidth - 14 - metrics.addButtonSize * 0.5, y: metrics.videoTrackCenterY)
             }
             .frame(width: viewportWidth, height: geo.size.height)
             .clipped()
         }
     }
 
-    private var timeRulerView: some View {
+    private func timeRulerView(compact: Bool) -> some View {
         let totalSec = max(4, Int(ceil(viewModel.workspaceTotalDuration)) + 2)
         let stepSec = pixelsPerSecond < 42 ? 2 : 1
         return ZStack(alignment: .leading) {
             ForEach(Array(stride(from: 0, through: totalSec, by: stepSec)), id: \.self) { sec in
-                VStack(spacing: 3) {
+                if compact {
                     Text(formatMMSS(Double(sec)))
-                        .font(.system(size: 10, design: .monospaced))
+                        .font(.system(size: 8.5, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(VeyoTheme.textSecondary.opacity(0.75))
-                    Circle()
-                        .fill(VeyoTheme.textSecondary.opacity(0.5))
-                        .frame(width: 3, height: 3)
+                        .offset(x: CGFloat(sec) * pixelsPerSecond - 12)
+                } else {
+                    VStack(spacing: 2) {
+                        Text(formatMMSS(Double(sec)))
+                            .font(.system(size: 10, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(VeyoTheme.textSecondary.opacity(0.75))
+                        Circle()
+                            .fill(VeyoTheme.textSecondary.opacity(0.5))
+                            .frame(width: 3, height: 3)
+                    }
+                    .offset(x: CGFloat(sec) * pixelsPerSecond - 14)
                 }
-                .offset(x: CGFloat(sec) * pixelsPerSecond - 14)
             }
         }
         .frame(width: max(120, CGFloat(totalSec) * pixelsPerSecond), alignment: .leading)
     }
 
-    private var clipTrackRow: some View {
+    private func clipTrackRow(height: CGFloat) -> some View {
         let clips = viewModel.workspaceTimeline.clips
+        let compactBadge = height < 40
         return HStack(spacing: 0) {
             ForEach(Array(clips.enumerated()), id: \.element.id) { index, clip in
                 let clipWidth = max(36, CGFloat(clip.timelineDurationSeconds) * pixelsPerSecond)
                 let isSelected = viewModel.selectedWorkspaceClipID == clip.id
 
                 ZStack(alignment: .trailing) {
-                    clipBlockView(clip: clip, width: clipWidth, isSelected: isSelected)
+                    clipBlockView(clip: clip, width: clipWidth, height: height, isSelected: isSelected)
 
                     if index < clips.count - 1 {
-                        transitionBadge(for: clip)
-                            .offset(x: 11)
+                        transitionBadge(for: clip, compact: compactBadge)
+                            .offset(x: compactBadge ? 9 : 11)
                             .zIndex(5)
                     }
                 }
@@ -1323,10 +1383,11 @@ struct WorkspaceTimelineView: View {
         }
     }
 
-    private func clipBlockView(clip: WorkspaceTimelineClip, width: CGFloat, isSelected: Bool) -> some View {
+    private func clipBlockView(clip: WorkspaceTimelineClip, width: CGFloat, height: CGFloat, isSelected: Bool) -> some View {
         let frames = viewModel.workspaceFilmstrips[clip.mediaItemID] ?? []
         let thumb = viewModel.thumbnails[clip.mediaItemID]
-        let tileCount = max(1, Int(ceil(width / 46)))
+        let tileCount = max(1, Int(ceil(width / max(28, height * 0.85))))
+        let isCompact = height < 40
 
         return ZStack {
             // Filmstrip tiles
@@ -1343,12 +1404,12 @@ struct WorkspaceTimelineView: View {
                         Image(uiImage: img)
                             .resizable()
                             .scaledToFill()
-                            .frame(width: width / CGFloat(tileCount), height: trackHeight)
+                            .frame(width: width / CGFloat(tileCount), height: height)
                             .clipped()
                     } else {
                         Rectangle()
                             .fill(VeyoTheme.controlSurface)
-                            .frame(width: width / CGFloat(tileCount), height: trackHeight)
+                            .frame(width: width / CGFloat(tileCount), height: height)
                     }
                 }
             }
@@ -1356,56 +1417,56 @@ struct WorkspaceTimelineView: View {
 
             // Duration / photo pill inside clip (offset past trim handle when selected)
             VStack {
-                HStack(spacing: 3) {
+                HStack(spacing: 2.5) {
                     if viewModel.isWorkspaceClipPhoto(clip) {
                         Image(systemName: "photo")
-                            .font(.system(size: 8, weight: .bold))
+                            .font(.system(size: isCompact ? 7 : 8, weight: .bold))
                             .foregroundStyle(VeyoTheme.accent)
                     }
                     Text(String(format: "%.1fs", clip.timelineDurationSeconds))
-                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .font(.system(size: isCompact ? 8 : 9, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.white)
                 }
-                .padding(.horizontal, 4)
-                .padding(.vertical, 1.5)
+                .padding(.horizontal, isCompact ? 3 : 4)
+                .padding(.vertical, isCompact ? 1 : 1.5)
                 .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 3))
                 Spacer()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 4)
-            .padding(.leading, isSelected ? 15 : 4)
+            .padding(.top, isCompact ? 2 : 4)
+            .padding(.leading, isSelected ? 14 : 4)
             .allowsHitTesting(false)
 
             // Selected border + draggable trim handles
             if isSelected {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(VeyoTheme.accent, lineWidth: 2.5)
+                    .stroke(VeyoTheme.accent, lineWidth: isCompact ? 2 : 2.5)
 
                 HStack {
-                    trimHandleView(isLeading: true, clip: clip)
+                    trimHandleView(isLeading: true, clip: clip, height: height)
                     Spacer()
-                    trimHandleView(isLeading: false, clip: clip)
+                    trimHandleView(isLeading: false, clip: clip, height: height)
                 }
             } else {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .stroke(Color.black.opacity(0.55), lineWidth: 1)
             }
         }
-        .frame(width: width, height: trackHeight)
+        .frame(width: width, height: height)
         .contentShape(Rectangle())
         .onTapGesture {
             viewModel.selectWorkspaceClip(clip.id)
         }
     }
 
-    private func trimHandleView(isLeading: Bool, clip: WorkspaceTimelineClip) -> some View {
+    private func trimHandleView(isLeading: Bool, clip: WorkspaceTimelineClip, height: CGFloat) -> some View {
         RoundedRectangle(cornerRadius: 3, style: .continuous)
             .fill(VeyoTheme.accent)
-            .frame(width: 12, height: trackHeight)
+            .frame(width: 11, height: height)
             .overlay(
                 Capsule()
                     .fill(VeyoTheme.onAccent)
-                    .frame(width: 2.5, height: 18)
+                    .frame(width: 2.5, height: max(10, min(18, height * 0.36)))
             )
             .contentShape(Rectangle().inset(by: -6))
             .highPriorityGesture(
@@ -1440,9 +1501,10 @@ struct WorkspaceTimelineView: View {
             )
     }
 
-    private func transitionBadge(for clip: WorkspaceTimelineClip) -> some View {
+    private func transitionBadge(for clip: WorkspaceTimelineClip, compact: Bool) -> some View {
         let activeConfig = clip.resolvedTransition
         let hasTransition = activeConfig != nil
+        let badgeSize: CGFloat = compact ? 18 : 22
         return Button {
             activeInlineTool = nil
             withAnimation(.developPanelSpring) {
@@ -1450,12 +1512,12 @@ struct WorkspaceTimelineView: View {
             }
         } label: {
             ZStack {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                RoundedRectangle(cornerRadius: compact ? 5 : 6, style: .continuous)
                     .fill(hasTransition ? VeyoTheme.accent : Color.white)
-                    .frame(width: 22, height: 22)
+                    .frame(width: badgeSize, height: badgeSize)
                     .shadow(color: .black.opacity(0.45), radius: 2)
                 Image(systemName: hasTransition ? WorkspaceTransitionCatalog.symbolName(for: activeConfig?.effectID ?? "") : "plus")
-                    .font(.system(size: hasTransition ? 11 : 12, weight: .bold))
+                    .font(.system(size: compact ? 9.5 : (hasTransition ? 11 : 12), weight: .bold))
                     .foregroundStyle(hasTransition ? VeyoTheme.onAccent : Color.black)
             }
         }
@@ -1567,50 +1629,61 @@ struct WorkspaceTimelineView: View {
 
     // MARK: - Original Audio Mute Toggle & Music Track Row
 
-    private var originalAudioMuteButton: some View {
+    private func originalAudioMuteButton(height: CGFloat, compact: Bool) -> some View {
         let isMuted = viewModel.workspaceTimeline.isOriginalAudioMuted
         return Button {
             viewModel.toggleWorkspaceOriginalAudioMuted()
         } label: {
-            VStack(spacing: 4) {
+            if compact {
                 Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(isMuted ? Color.red.opacity(0.9) : VeyoTheme.textPrimary.opacity(0.85))
-                Text(isMuted ? "原声关" : "原声开")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(isMuted ? Color.red.opacity(0.85) : VeyoTheme.textSecondary)
+                    .frame(width: 30, height: height)
+                    .background(VeyoTheme.controlSurface.opacity(0.75), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .contentShape(Rectangle())
+            } else {
+                VStack(spacing: 4) {
+                    Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(isMuted ? Color.red.opacity(0.9) : VeyoTheme.textPrimary.opacity(0.85))
+                    Text(isMuted ? "原声关" : "原声开")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(isMuted ? Color.red.opacity(0.85) : VeyoTheme.textSecondary)
+                }
+                .frame(width: 48, height: height)
+                .contentShape(Rectangle())
             }
-            .frame(width: 48, height: trackHeight)
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(isMuted ? "原声关" : "原声开")
     }
 
-    private var musicTrackRow: some View {
+    private func musicTrackRow(height: CGFloat) -> some View {
         let audioClips = viewModel.workspaceTimeline.audioClips
         let placeholderWidth = max(200, CGFloat(max(viewModel.workspaceTotalDuration, 4.0)) * pixelsPerSecond)
+        let isSlim = height < 24
 
         return ZStack(alignment: .leading) {
             if audioClips.isEmpty {
                 Button {
                     viewModel.openWorkspaceMusicPicker(replacing: false)
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: isSlim ? 4 : 6) {
                         Image(systemName: "music.note")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: isSlim ? 9.5 : 12, weight: .semibold))
                         Text("添加音乐")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: isSlim ? 9.5 : 12, weight: .medium))
                         Spacer()
                     }
                     .foregroundStyle(VeyoTheme.textSecondary)
-                    .padding(.horizontal, 12)
-                    .frame(width: placeholderWidth, height: audioTrackHeight)
+                    .padding(.horizontal, isSlim ? 8 : 12)
+                    .frame(width: placeholderWidth, height: height)
                     .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: isSlim ? 5 : 7, style: .continuous)
                             .fill(Color.white.opacity(0.08))
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: isSlim ? 5 : 7, style: .continuous)
                             .stroke(Color.white.opacity(0.06), lineWidth: 1)
                     )
                 }
@@ -1619,61 +1692,63 @@ struct WorkspaceTimelineView: View {
                 ForEach(audioClips) { audioClip in
                     let clipWidth = max(54, CGFloat(audioClip.timelineDurationSeconds) * pixelsPerSecond)
                     let isSelected = viewModel.selectedWorkspaceAudioClipID == audioClip.id
-                    audioClipBlockView(clip: audioClip, width: clipWidth, isSelected: isSelected)
+                    audioClipBlockView(clip: audioClip, width: clipWidth, height: height, isSelected: isSelected)
                         .offset(x: CGFloat(audioClip.timelineStartSeconds) * pixelsPerSecond)
                 }
             }
         }
-        .frame(height: audioTrackHeight, alignment: .leading)
+        .frame(height: height, alignment: .leading)
     }
 
-    private func audioClipBlockView(clip: WorkspaceAudioClip, width: CGFloat, isSelected: Bool) -> some View {
-        ZStack(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
+    private func audioClipBlockView(clip: WorkspaceAudioClip, width: CGFloat, height: CGFloat, isSelected: Bool) -> some View {
+        let isSlim = height < 24
+        let cornerRadius: CGFloat = isSlim ? 5 : 7
+        return ZStack(alignment: .leading) {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(Color.teal.opacity(isSelected ? 0.34 : 0.22))
 
             // Lightweight waveform bars
-            audioWaveformBars(peaks: clip.waveformPeaks, width: max(12, width - 8))
+            audioWaveformBars(peaks: clip.waveformPeaks, width: max(12, width - 8), height: height)
                 .padding(.horizontal, 4)
                 .allowsHitTesting(false)
 
             // Title & quick metadata pill
-            HStack(spacing: 5) {
+            HStack(spacing: isSlim ? 3 : 5) {
                 Image(systemName: "music.note")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.system(size: isSlim ? 8.5 : 10, weight: .bold))
                 Text(clip.title)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: isSlim ? 9.5 : 11, weight: .semibold))
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                if clip.fadeInSeconds > 0.05 || clip.fadeOutSeconds > 0.05 {
+                if !isSlim && (clip.fadeInSeconds > 0.05 || clip.fadeOutSeconds > 0.05) {
                     Image(systemName: "chart.line.uptrend.xyaxis")
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.8))
                 }
                 Text("\(Int(round(clip.volume * 100)))%")
-                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                    .font(.system(size: isSlim ? 8 : 9, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(.white.opacity(0.8))
             }
             .foregroundStyle(.white)
-            .padding(.horizontal, isSelected ? 16 : 9)
+            .padding(.horizontal, isSelected ? 15 : 8)
             .allowsHitTesting(false)
 
             if isSelected {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .stroke(Color.teal, lineWidth: 2)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(Color.teal, lineWidth: isSlim ? 1.5 : 2)
 
                 HStack {
-                    audioTrimHandleView(isLeading: true, clip: clip)
+                    audioTrimHandleView(isLeading: true, clip: clip, height: height)
                     Spacer()
-                    audioTrimHandleView(isLeading: false, clip: clip)
+                    audioTrimHandleView(isLeading: false, clip: clip, height: height)
                 }
             } else {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .stroke(Color.teal.opacity(0.45), lineWidth: 1)
             }
         }
-        .frame(width: width, height: audioTrackHeight)
+        .frame(width: width, height: height)
         .contentShape(Rectangle())
         .onTapGesture {
             activeInlineTool = nil
@@ -1681,29 +1756,30 @@ struct WorkspaceTimelineView: View {
         }
     }
 
-    private func audioWaveformBars(peaks: [Float], width: CGFloat) -> some View {
+    private func audioWaveformBars(peaks: [Float], width: CGFloat, height: CGFloat) -> some View {
         let barCount = max(8, min(96, Int(width / 4.5)))
         let sourcePeaks = peaks.isEmpty ? [Float](repeating: 0.4, count: barCount) : peaks
+        let maxBarH = max(6, height - 8)
         return HStack(alignment: .center, spacing: 2) {
             ForEach(0..<barCount, id: \.self) { idx in
                 let mappedIdx = min(sourcePeaks.count - 1, (idx * sourcePeaks.count) / barCount)
                 let level = CGFloat(max(0.15, min(1.0, sourcePeaks[mappedIdx])))
                 Capsule(style: .continuous)
                     .fill(Color.teal.opacity(0.55))
-                    .frame(width: 2, height: max(4, level * (audioTrackHeight - 12)))
+                    .frame(width: 2, height: max(3, level * maxBarH))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
     }
 
-    private func audioTrimHandleView(isLeading: Bool, clip: WorkspaceAudioClip) -> some View {
+    private func audioTrimHandleView(isLeading: Bool, clip: WorkspaceAudioClip, height: CGFloat) -> some View {
         RoundedRectangle(cornerRadius: 3, style: .continuous)
             .fill(Color.teal)
-            .frame(width: 11, height: audioTrackHeight)
+            .frame(width: 11, height: height)
             .overlay(
                 Capsule()
                     .fill(Color.black.opacity(0.85))
-                    .frame(width: 2, height: 14)
+                    .frame(width: 2, height: max(8, min(14, height * 0.42)))
             )
             .contentShape(Rectangle().inset(by: -6))
             .highPriorityGesture(
@@ -1844,30 +1920,31 @@ struct WorkspaceTimelineView: View {
 
     // MARK: - Bottom Contextual Action Toolbar
 
-    private var textTrackRow: some View {
+    private func textTrackRow(height: CGFloat) -> some View {
         let totalWidth = max(120, CGFloat(max(viewModel.workspaceTotalDuration, 1.0)) * pixelsPerSecond)
+        let isSlim = height < 22
         return ZStack(alignment: .leading) {
-            Color.clear.frame(width: totalWidth, height: 28)
+            Color.clear.frame(width: totalWidth, height: height)
             ForEach(viewModel.workspaceTimeline.textOverlays) { item in
                 let isSelected = viewModel.selectedWorkspaceTextID == item.id
                 let x = CGFloat(item.startSeconds) * pixelsPerSecond
                 let w = max(44, CGFloat(item.durationSeconds) * pixelsPerSecond)
-                HStack(spacing: 4) {
+                HStack(spacing: isSlim ? 3 : 4) {
                     Image(systemName: "textformat")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.system(size: isSlim ? 8 : 9, weight: .bold))
                     Text(item.text)
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: isSlim ? 9 : 10, weight: .semibold))
                         .lineLimit(1)
                 }
                 .foregroundStyle(.white)
-                .padding(.horizontal, 7)
-                .frame(width: w, height: 26, alignment: .leading)
+                .padding(.horizontal, isSlim ? 5 : 7)
+                .frame(width: w, height: max(14, height - 2), alignment: .leading)
                 .background(
                     (isSelected ? Color.purple : Color.purple.opacity(0.68)),
-                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: isSlim ? 4 : 6, style: .continuous)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    RoundedRectangle(cornerRadius: isSlim ? 4 : 6, style: .continuous)
                         .stroke(isSelected ? Color.white : Color.purple.opacity(0.4), lineWidth: isSelected ? 1.5 : 0.8)
                 )
                 .offset(x: x)
@@ -1880,7 +1957,7 @@ struct WorkspaceTimelineView: View {
                 }
             }
         }
-        .frame(width: totalWidth, height: 28, alignment: .leading)
+        .frame(width: totalWidth, height: height, alignment: .leading)
     }
 
     private func workspaceHexColor(_ hex: String) -> Color {

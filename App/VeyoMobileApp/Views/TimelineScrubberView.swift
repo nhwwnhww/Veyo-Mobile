@@ -503,6 +503,8 @@ struct WorkspaceTimelineView: View {
     @State private var isProgrammaticScroll: Bool = false
     @State private var lastCrossedClipID: UUID? = nil
     @State private var isLandscapePreviewFullscreen: Bool = false
+    @AppStorage("veyo.landscape.workspace.topRatio") private var landscapeTopHeightRatio: Double = 0.56
+    @AppStorage("veyo.landscape.workspace.rightRatio") private var landscapeRightWidthRatio: Double = 0.38
 
     private enum WorkspaceInlineTool: Equatable {
         case speed
@@ -795,11 +797,21 @@ struct WorkspaceTimelineView: View {
     }
 
     private func landscapeStudioLayout(geo: GeometryProxy, isEditingTransition: Bool) -> some View {
-        let timelineMinHeight: CGFloat = viewModel.workspaceTimeline.textOverlays.isEmpty ? 156 : 188
-        let topHeight = max(150, min(geo.size.height * 0.52, geo.size.height - timelineMinHeight))
-        let rightWidth = min(312, max(248, geo.size.width * 0.34))
-        return VStack(spacing: 4) {
-            HStack(spacing: 6) {
+        let timelineMinHeight: CGFloat = viewModel.workspaceTimeline.textOverlays.isEmpty ? 132 : 164
+        let verticalSpan = max(240, geo.size.height - 4 - 12)
+        let minTopRatio = Double(min(136 / verticalSpan, 0.45))
+        let maxTopRatio = Double(max(minTopRatio, min(0.72, (verticalSpan - timelineMinHeight) / verticalSpan)))
+        let clampedTopRatio = min(max(landscapeTopHeightRatio, minTopRatio), maxTopRatio)
+        let topHeight = verticalSpan * CGFloat(clampedTopRatio)
+
+        let horizontalSpan = max(240, geo.size.width - 12 - 12)
+        let minRightRatio = Double(min(224 / horizontalSpan, 0.42))
+        let maxRightRatio = Double(max(minRightRatio, min(0.58, (horizontalSpan - 210) / horizontalSpan)))
+        let clampedRightRatio = min(max(landscapeRightWidthRatio, minRightRatio), maxRightRatio)
+        let rightWidth = horizontalSpan * CGFloat(clampedRightRatio)
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 0) {
                 monitorSection
                     .padding(.horizontal, -12)
                     .padding(.top, -6)
@@ -822,6 +834,17 @@ struct WorkspaceTimelineView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                LandscapeSplitHandle(
+                    axis: .vertical,
+                    ratio: $landscapeRightWidthRatio,
+                    defaultRatio: 0.38,
+                    range: minRightRatio...maxRightRatio,
+                    totalSpan: horizontalSpan,
+                    inverted: true,
+                    coordinateSpaceName: "workspaceLandscapeHorizontalSplit"
+                )
+                .zIndex(20)
 
                 VStack(spacing: 6) {
                     HStack(spacing: 6) {
@@ -874,7 +897,7 @@ struct WorkspaceTimelineView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
                     } else {
-                        landscapeActionGrid
+                        landscapeActionGrid(panelWidth: rightWidth)
                             .frame(maxHeight: .infinity)
                     }
                 }
@@ -886,9 +909,22 @@ struct WorkspaceTimelineView: View {
                         .stroke(VeyoTheme.border, lineWidth: 1)
                 )
             }
+            .coordinateSpace(name: "workspaceLandscapeHorizontalSplit")
             .padding(.horizontal, 6)
             .padding(.top, 4)
             .frame(height: topHeight)
+
+            LandscapeSplitHandle(
+                axis: .horizontal,
+                ratio: $landscapeTopHeightRatio,
+                defaultRatio: 0.56,
+                range: minTopRatio...maxTopRatio,
+                totalSpan: verticalSpan,
+                inverted: false,
+                coordinateSpaceName: "workspaceLandscapeVerticalSplit"
+            )
+            .padding(.horizontal, 6)
+            .zIndex(20)
 
             if isEditingTransition {
                 WorkspaceTransitionDockView(viewModel: viewModel)
@@ -898,12 +934,14 @@ struct WorkspaceTimelineView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .coordinateSpace(name: "workspaceLandscapeVerticalSplit")
     }
 
-    private var landscapeActionGrid: some View {
-        let columns = Array(repeating: GridItem(.flexible(), spacing: 5), count: 4)
+    private func landscapeActionGrid(panelWidth: CGFloat) -> some View {
+        let columnCount = panelWidth < 252 ? 3 : (panelWidth >= 380 ? 5 : 4)
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 4), count: columnCount)
         return ScrollView(.vertical, showsIndicators: false) {
-            LazyVGrid(columns: columns, spacing: 5) {
+            LazyVGrid(columns: columns, spacing: 4) {
                 if let textItem = viewModel.selectedWorkspaceTextItem {
                     landscapeGridButton(icon: "chevron.left", title: "返回", enabled: true) {
                         activeInlineTool = nil
@@ -1035,7 +1073,7 @@ struct WorkspaceTimelineView: View {
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
+            .padding(.vertical, 5)
             .background(
                 isActive ? VeyoTheme.accent : VeyoTheme.controlSurface,
                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -1198,13 +1236,17 @@ struct WorkspaceTimelineView: View {
                 )
 
                 // Fixed-center white vertical playhead line spanning video + music tracks
+                let playheadHeight = max(72, geo.size.height - 30)
+                let playheadCenterY = min(geo.size.height * 0.5 - 6, playheadHeight * 0.5 + 10)
+                let timecodeY = min(geo.size.height - 11, playheadCenterY + playheadHeight * 0.5 + 10)
+
                 VStack(spacing: 0) {
                     Rectangle()
                         .fill(Color.white)
-                        .frame(width: 2, height: 126)
+                        .frame(width: 2, height: playheadHeight)
                         .shadow(color: .black.opacity(0.6), radius: 2)
                 }
-                .position(x: halfWidth, y: 84)
+                .position(x: halfWidth, y: playheadCenterY)
                 .allowsHitTesting(false)
 
                 Text(formatMMSS(viewModel.workspacePlayheadSeconds))
@@ -1214,7 +1256,7 @@ struct WorkspaceTimelineView: View {
                     .padding(.horizontal, 5)
                     .padding(.vertical, 2)
                     .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                    .position(x: halfWidth, y: 150)
+                    .position(x: halfWidth, y: timecodeY)
                     .allowsHitTesting(false)
 
                 // Floating right '+' button aligned with the video clip track

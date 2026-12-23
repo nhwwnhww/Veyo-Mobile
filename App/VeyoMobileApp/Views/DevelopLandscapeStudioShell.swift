@@ -22,14 +22,23 @@ struct DevelopLandscapeStudioShell<
     @ViewBuilder let inspectorHeaderAction: () -> InspectorHeaderAction
     @ViewBuilder let inspectorBody: () -> InspectorBody
 
-    private let railWidth: CGFloat = 48
+    @AppStorage("veyo.landscape.develop.inspectorRatio")
+    private var inspectorWidthRatio: Double = 0.36
 
-    private var inspectorWidth: CGFloat {
-        min(316, max(256, containerWidth * 0.34))
-    }
+    private let railWidth: CGFloat = 48
+    private let splitterThickness: CGFloat = 12
+    private let railGap: CGFloat = 6
+    private let defaultInspectorRatio: Double = 0.36
 
     var body: some View {
-        HStack(spacing: 6) {
+        let innerWidth = max(320, containerWidth - 12)
+        let splitSpan = max(240, innerWidth - railWidth - railGap - splitterThickness)
+        let minRatio = Double(min(210 / splitSpan, 0.45))
+        let maxRatio = Double(max(minRatio, min(0.56, (splitSpan - 240) / splitSpan)))
+        let clampedRatio = min(max(inspectorWidthRatio, minRatio), maxRatio)
+        let inspectorWidth = splitSpan * CGFloat(clampedRatio)
+
+        HStack(spacing: 0) {
             // Left: Full-Height Canvas with Floating Translucent Top HUD
             ZStack(alignment: .top) {
                 canvas()
@@ -41,8 +50,19 @@ struct DevelopLandscapeStudioShell<
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            // Middle-Right: Full-Height Docked Inspector (Collapsible)
+            // Middle-Right: Single-Finger Draggable Divider + Full-Height Docked Inspector (Collapsible)
             if isInspectorVisible {
+                LandscapeSplitHandle(
+                    axis: .vertical,
+                    ratio: $inspectorWidthRatio,
+                    defaultRatio: defaultInspectorRatio,
+                    range: minRatio...maxRatio,
+                    totalSpan: splitSpan,
+                    inverted: true,
+                    coordinateSpaceName: "developLandscapeSplit"
+                )
+                .zIndex(20)
+
                 VStack(spacing: 0) {
                     // Sticky Inspector Header (never collides with tool tabs)
                     HStack(spacing: 8) {
@@ -94,6 +114,9 @@ struct DevelopLandscapeStudioShell<
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
 
+            Color.clear
+                .frame(width: railGap)
+
             // Far-Right: Full-Height Vertical Tool Rail (Zero Horizontal Clipping)
             DevelopLandscapeToolRail(
                 items: toolItems,
@@ -117,9 +140,129 @@ struct DevelopLandscapeStudioShell<
             .frame(width: railWidth)
             .frame(maxHeight: .infinity)
         }
+        .coordinateSpace(name: "developLandscapeSplit")
         .padding(.horizontal, 6)
         .padding(.vertical, 4)
         .animation(.developPanelSpring, value: isInspectorVisible)
+    }
+}
+
+/// Tactile single-finger draggable split-pane divider for landscape studio layouts.
+/// Uses a named container coordinate space to eliminate drag jitter, widens the touch target
+/// for effortless single-finger grabbing, snaps magnetically to the default ratio with haptics,
+/// and supports double-tap to reset.
+struct LandscapeSplitHandle: View {
+    enum Axis {
+        case vertical
+        case horizontal
+    }
+
+    let axis: Axis
+    @Binding var ratio: Double
+    let defaultRatio: Double
+    let range: ClosedRange<Double>
+    let totalSpan: CGFloat
+    var inverted: Bool = false
+    let coordinateSpaceName: String
+
+    @State private var dragStartRatio: Double? = nil
+    @State private var isDragging: Bool = false
+    @State private var didTriggerSnapHaptic: Bool = false
+    @State private var didHitBoundHaptic: Bool = false
+
+    private let visualThickness: CGFloat = 12
+    private let snapThreshold: Double = 0.014
+
+    var body: some View {
+        ZStack {
+            // Crisp guide hairline visible while actively dragging
+            if isDragging {
+                Rectangle()
+                    .fill(VeyoTheme.accent.opacity(0.65))
+                    .frame(
+                        width: axis == .vertical ? 1.5 : nil,
+                        height: axis == .horizontal ? 1.5 : nil
+                    )
+                    .frame(
+                        maxWidth: axis == .horizontal ? .infinity : nil,
+                        maxHeight: axis == .vertical ? .infinity : nil
+                    )
+            }
+
+            // Center tactile grab pill
+            Capsule()
+                .fill(isDragging ? VeyoTheme.accent : VeyoTheme.textSecondary.opacity(0.45))
+                .frame(
+                    width: axis == .vertical ? (isDragging ? 4.5 : 3.5) : (isDragging ? 48 : 34),
+                    height: axis == .vertical ? (isDragging ? 48 : 34) : (isDragging ? 4.5 : 3.5)
+                )
+                .shadow(color: isDragging ? VeyoTheme.accent.opacity(0.45) : .clear, radius: 4)
+        }
+        .frame(
+            width: axis == .vertical ? visualThickness : nil,
+            height: axis == .horizontal ? visualThickness : nil
+        )
+        .frame(
+            maxWidth: axis == .horizontal ? .infinity : nil,
+            maxHeight: axis == .vertical ? .infinity : nil
+        )
+        // Generous 26pt single-finger hit target without stealing visual pixels
+        .contentShape(Rectangle().inset(by: -7))
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 2, coordinateSpace: .named(coordinateSpaceName))
+                .onChanged { value in
+                    if dragStartRatio == nil {
+                        dragStartRatio = min(max(ratio, range.lowerBound), range.upperBound)
+                        isDragging = true
+                        didTriggerSnapHaptic = false
+                        didHitBoundHaptic = false
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
+                    let start = dragStartRatio ?? defaultRatio
+                    let rawDelta = axis == .vertical ? value.translation.width : value.translation.height
+                    let signedDelta = inverted ? -rawDelta : rawDelta
+                    let safeSpan = max(1, totalSpan)
+                    let unclamped = start + Double(signedDelta / safeSpan)
+                    var next = min(max(unclamped, range.lowerBound), range.upperBound)
+
+                    // Boundary haptic feedback
+                    let atBound = unclamped <= range.lowerBound || unclamped >= range.upperBound
+                    if atBound && !didHitBoundHaptic {
+                        didHitBoundHaptic = true
+                        UIImpactFeedbackGenerator(style: .rigid).impactOccurred(intensity: 0.65)
+                    } else if !atBound {
+                        didHitBoundHaptic = false
+                    }
+
+                    // Magnetic snap to default proportion
+                    if abs(next - defaultRatio) <= snapThreshold {
+                        next = defaultRatio
+                        if !didTriggerSnapHaptic {
+                            didTriggerSnapHaptic = true
+                            UISelectionFeedbackGenerator().selectionChanged()
+                        }
+                    } else {
+                        didTriggerSnapHaptic = false
+                    }
+
+                    ratio = next
+                }
+                .onEnded { _ in
+                    dragStartRatio = nil
+                    didTriggerSnapHaptic = false
+                    didHitBoundHaptic = false
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        isDragging = false
+                    }
+                }
+        )
+        .onTapGesture(count: 2) {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                ratio = min(max(defaultRatio, range.lowerBound), range.upperBound)
+            }
+        }
+        .accessibilityLabel("调整分区比例，双击恢复默认")
     }
 }
 

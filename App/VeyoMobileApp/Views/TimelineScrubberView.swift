@@ -1987,63 +1987,60 @@ struct WorkspaceTimelineView: View {
         height: CGFloat
     ) -> some View {
         let dur = max(0.2, clip.timelineDurationSeconds)
-        let visibleMarkers = analysis.markers.filter {
-            $0.isEnabled && $0.timeSeconds >= clip.sourceStartSeconds && $0.timeSeconds <= clip.sourceEndSeconds
-        }
-        return ZStack(alignment: .leading) {
-            ForEach(visibleMarkers) { marker in
-                let fraction = (marker.timeSeconds - clip.sourceStartSeconds) / dur
-                let xPos = CGFloat(fraction) * width
+        let startSec = clip.sourceStartSeconds
+        let endSec = clip.sourceEndSeconds
+        let markers = analysis.markers
+        let isSlim = height < 24
+
+        return Canvas { context, size in
+            for marker in markers {
+                guard marker.isEnabled, marker.timeSeconds >= startSec, marker.timeSeconds <= endSec else { continue }
+                let fraction = (marker.timeSeconds - startSec) / dur
+                let x = CGFloat(fraction) * size.width
                 switch marker.kind {
                 case .peak:
-                    VStack(spacing: 0) {
-                        Image(systemName: "diamond.fill")
-                            .font(.system(size: height < 24 ? 5 : 6.5))
-                            .foregroundStyle(VeyoTheme.warningAmber)
-                        Rectangle()
-                            .fill(VeyoTheme.warningAmber.opacity(0.8))
-                            .frame(width: 1.5, height: max(4, height - 10))
-                    }
-                    .offset(x: xPos - 3)
+                    let barRect = CGRect(x: x - 0.75, y: 4, width: 1.5, height: max(4, size.height - 8))
+                    context.fill(Path(barRect), with: .color(VeyoTheme.warningAmber.opacity(0.85)))
+                    let r: CGFloat = isSlim ? 2.2 : 3.2
+                    var diamond = Path()
+                    diamond.move(to: CGPoint(x: x, y: 2))
+                    diamond.addLine(to: CGPoint(x: x + r, y: 2 + r))
+                    diamond.addLine(to: CGPoint(x: x, y: 2 + r * 2))
+                    diamond.addLine(to: CGPoint(x: x - r, y: 2 + r))
+                    diamond.closeSubpath()
+                    context.fill(diamond, with: .color(VeyoTheme.warningAmber))
                 case .downbeat:
-                    VStack {
-                        Spacer(minLength: 0)
-                        Capsule()
-                            .fill(VeyoTheme.accent)
-                            .frame(width: 2, height: height < 24 ? 5 : 7)
-                    }
-                    .padding(.bottom, 2)
-                    .offset(x: xPos - 1)
+                    let tickH: CGFloat = isSlim ? 5 : 7
+                    let tickRect = CGRect(x: x - 1, y: size.height - tickH - 2, width: 2, height: tickH)
+                    context.fill(Path(roundedRect: tickRect, cornerRadius: 1), with: .color(VeyoTheme.accent))
                 case .beat:
-                    VStack {
-                        Spacer(minLength: 0)
-                        Circle()
-                            .fill(Color.white.opacity(0.55))
-                            .frame(width: 3, height: 3)
-                    }
-                    .padding(.bottom, 3)
-                    .offset(x: xPos - 1.5)
+                    let dotRect = CGRect(x: x - 1.5, y: size.height - 5.5, width: 3, height: 3)
+                    context.fill(Path(ellipseIn: dotRect), with: .color(Color.white.opacity(0.55)))
                 }
             }
         }
-        .frame(width: width, height: height, alignment: .leading)
-        .clipped()
+        .frame(width: width, height: height)
     }
 
     private func audioWaveformBars(peaks: [Float], width: CGFloat, height: CGFloat) -> some View {
         let barCount = max(8, min(96, Int(width / 4.5)))
         let sourcePeaks = peaks.isEmpty ? [Float](repeating: 0.4, count: barCount) : peaks
-        let maxBarH = max(6, height - 8)
-        return HStack(alignment: .center, spacing: 2) {
-            ForEach(0..<barCount, id: \.self) { idx in
+        return Canvas { context, size in
+            let maxBarH = max(6, size.height - 8)
+            let stepX = size.width / CGFloat(max(1, barCount))
+            let barW: CGFloat = min(2.0, max(1.0, stepX - 1.5))
+            let color = Color.teal.opacity(0.55)
+            for idx in 0..<barCount {
                 let mappedIdx = min(sourcePeaks.count - 1, (idx * sourcePeaks.count) / barCount)
                 let level = CGFloat(max(0.15, min(1.0, sourcePeaks[mappedIdx])))
-                Capsule(style: .continuous)
-                    .fill(Color.teal.opacity(0.55))
-                    .frame(width: 2, height: max(3, level * maxBarH))
+                let h = max(3, level * maxBarH)
+                let x = CGFloat(idx) * stepX + (stepX - barW) * 0.5
+                let y = (size.height - h) * 0.5
+                let rect = CGRect(x: x, y: y, width: barW, height: h)
+                context.fill(Path(roundedRect: rect, cornerRadius: barW * 0.5), with: .color(color))
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        .frame(width: width, height: height)
     }
 
     private func audioTrimHandleView(isLeading: Bool, clip: WorkspaceAudioClip, height: CGFloat) -> some View {

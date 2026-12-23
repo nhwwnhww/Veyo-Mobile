@@ -328,6 +328,8 @@ public final class DarkroomViewModel {
     private var presetThumbTask: Task<Void, Never>?
     private var smartEnhanceTask: Task<Void, Never>?
     private var smartEnhanceThumbnailTask: Task<Void, Never>?
+    @ObservationIgnored private var workspaceActivePhotoMediaID: UUID? = nil
+    @ObservationIgnored private var workspacePrewarmTask: Task<Void, Never>? = nil
     private var smartEnhanceOriginalAnalysis: PhotoAnalysisProfile?
     private var smartEnhanceBaselineGrade: PhotoGradeSettings?
     private var smartEnhanceBaselineBaseRecipe: PhotoPresetRecipe?
@@ -6431,6 +6433,7 @@ public final class DarkroomViewModel {
         }
         workspacePlayheadSeconds = min(max(0, workspacePlayheadSeconds), workspaceTotalDuration)
         workspaceGradedPhotoCache.removeAll()
+        workspaceActivePhotoMediaID = nil
 
         renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
         renderer?.updateBypassGrading(false)
@@ -6440,6 +6443,7 @@ public final class DarkroomViewModel {
             workspaceActivePhotoImage = nil
             renderer?.clearFrameAndFlushCache()
         } else {
+            prewarmWorkspacePlaybackCaches()
             renderWorkspaceFrameAtPlayhead(accurate: true)
         }
     }
@@ -7135,7 +7139,40 @@ public final class DarkroomViewModel {
         isWorkspacePlaying = false
         workspacePlaybackTask?.cancel()
         workspacePlaybackTask = nil
+        workspaceDecoder?.pause()
         workspaceAudioPlayback.pauseTimelineAudio()
+    }
+
+    /// Pre-warms timeline photo renders and transition boundary CGImages in the background
+    /// so playback crosses beat cuts and transitions without disk-decode hitches.
+    private func prewarmWorkspacePlaybackCaches() {
+        let clipsSnapshot = workspaceTimeline.clips
+        guard !clipsSnapshot.isEmpty else { return }
+        workspacePrewarmTask?.cancel()
+        workspacePrewarmTask = Task { [weak self] in
+            guard let self else { return }
+            // 1. Pre-warm graded photo previews at crisp 1280px
+            for clip in clipsSnapshot {
+                if Task.isCancelled { return }
+                guard let item = self.mediaItems.first(where: { $0.id == clip.mediaItemID }),
+                      item.assetType == .photo,
+                      self.workspaceGradedPhotoCache[item.id] == nil else { continue }
+                if let img = await self.resolveWorkspacePhotoImage(for: item, maxPixelSize: 1280) {
+                    self.workspaceGradedPhotoCache[item.id] = img
+                }
+            }
+            // 2. Pre-warm transition boundary CGImages
+            guard clipsSnapshot.count >= 2 else { return }
+            for i in 0..<(clipsSnapshot.count - 1) {
+                if Task.isCancelled { return }
+                let fromClip = clipsSnapshot[i]
+                guard fromClip.resolvedTransition != nil else { continue }
+                let toClip = clipsSnapshot[i + 1]
+                let fromTime = max(fromClip.sourceStartSeconds, fromClip.sourceEndSeconds - 0.04)
+                _ = await self.resolveWorkspaceBoundaryCGImage(for: fromClip, atSourceTime: fromTime)
+                _ = await self.resolveWorkspaceBoundaryCGImage(for: toClip, atSourceTime: toClip.sourceStartSeconds)
+            }
+        }
     }
 
     private func startWorkspacePlayback() {
@@ -7144,16 +7181,18 @@ public final class DarkroomViewModel {
             workspacePlayheadSeconds = 0
         }
         isWorkspacePlaying = true
+        prewarmWorkspacePlaybackCaches()
         workspaceAudioPlayback.sync(timeline: workspaceTimeline, playheadSeconds: workspacePlayheadSeconds, isPlaying: true)
         workspacePlaybackTask?.cancel()
         workspacePlaybackTask = Task { [weak self] in
             guard let self else { return }
-            var lastTick = CACurrentMediaTime()
+            let anchorTimeline = self.workspacePlayheadSeconds
+            let anchorWall = CACurrentMediaTime()
+            let targetFrameInterval: CFTimeInterval = 1.0 / 30.0
+
             while !Task.isCancelled && self.isWorkspacePlaying {
-                let now = CACurrentMediaTime()
-                let dt = min(max(0, now - lastTick), 0.1)
-                lastTick = now
-                let nextTime = self.workspacePlayheadSeconds + dt
+                let frameStart = CACurrentMediaTime()
+                let nextTime = anchorTimeline + (frameStart - anchorWall)
                 if nextTime >= self.workspaceTotalDuration {
                     self.workspacePlayheadSeconds = self.workspaceTotalDuration
                     await self.renderWorkspaceFrameNow(at: self.workspacePlayheadSeconds, accurate: true)
@@ -7164,7 +7203,9 @@ public final class DarkroomViewModel {
                     self.workspaceAudioPlayback.sync(timeline: self.workspaceTimeline, playheadSeconds: nextTime, isPlaying: true)
                     await self.renderWorkspaceFrameNow(at: nextTime, accurate: false)
                 }
-                try? await Task.sleep(nanoseconds: 33_000_000)
+                let elapsed = CACurrentMediaTime() - frameStart
+                let remaining = max(0.004, targetFrameInterval - elapsed)
+                try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
             }
         }
     }
@@ -7185,6 +7226,7 @@ public final class DarkroomViewModel {
 
     private func renderWorkspaceFrameNow(at timelineSeconds: Double, accurate: Bool) async {
         if let activeTrans = workspaceTimeline.activeTransition(at: timelineSeconds) {
+            workspaceDecoder?.pause()
             let fromTime = max(activeTrans.fromClip.sourceStartSeconds, activeTrans.fromClip.sourceEndSeconds - 0.04)
             let toTime = activeTrans.toClip.sourceStartSeconds
             if let fromCG = await resolveWorkspaceBoundaryCGImage(for: activeTrans.fromClip, atSourceTime: fromTime),
@@ -7194,6 +7236,13 @@ public final class DarkroomViewModel {
                 let toBox = SendableCGImageBox(image: toCG)
                 let trans = activeTrans.transition
                 let progress = activeTrans.rawProgress
+                // Cap live playback transition compositing at 640px long edge (~75% faster GPU bloom/blur)
+                let maxEdge: CGFloat = isWorkspacePlaying ? 640.0 : 1080.0
+                let w = CGFloat(fromCG.width)
+                let h = CGFloat(fromCG.height)
+                let scale = min(1.0, maxEdge / max(w, h, 1))
+                let previewSize = CGSize(width: max(2, (w * scale).rounded()), height: max(2, (h * scale).rounded()))
+
                 let rendered = await Task.detached(priority: .userInitiated) {
                     guard let a = fromBox.image, let b = toBox.image else {
                         return SendableCGImageBox(image: nil)
@@ -7202,7 +7251,8 @@ public final class DarkroomViewModel {
                         from: a,
                         to: b,
                         transition: trans,
-                        rawProgress: progress
+                        rawProgress: progress,
+                        outputSize: previewSize
                     )
                     return SendableCGImageBox(image: out)
                 }.value
@@ -7213,30 +7263,47 @@ public final class DarkroomViewModel {
             }
         }
 
-        workspaceTransitionPreviewImage = nil
+        if workspaceTransitionPreviewImage != nil {
+            workspaceTransitionPreviewImage = nil
+        }
 
         guard let hit = workspaceTimeline.hitTest(timelineSeconds: timelineSeconds) else {
-            workspaceActivePhotoImage = nil
+            workspaceDecoder?.pause()
+            if workspaceActivePhotoImage != nil {
+                workspaceActivePhotoImage = nil
+                workspaceActivePhotoMediaID = nil
+            }
             renderer?.clearFrameAndFlushCache()
             return
         }
         guard let item = mediaItems.first(where: { $0.id == hit.clip.mediaItemID }) else { return }
 
         if item.assetType == .photo {
+            workspaceDecoder?.pause()
+            // Skip redundant @Observable writes when the same photo is already displayed
+            if workspaceActivePhotoMediaID == item.id && workspaceActivePhotoImage != nil {
+                return
+            }
             if let cached = workspaceGradedPhotoCache[item.id] {
+                workspaceActivePhotoMediaID = item.id
                 workspaceActivePhotoImage = cached
                 return
             }
-            if let img = await resolveWorkspacePhotoImage(for: item, maxPixelSize: 1920) {
+            if let img = await resolveWorkspacePhotoImage(for: item, maxPixelSize: 1280) {
                 workspaceGradedPhotoCache[item.id] = img
+                workspaceActivePhotoMediaID = item.id
                 workspaceActivePhotoImage = img
             } else {
+                workspaceActivePhotoMediaID = item.id
                 workspaceActivePhotoImage = thumbnails[item.id]
             }
             return
         }
 
-        workspaceActivePhotoImage = nil
+        if workspaceActivePhotoImage != nil {
+            workspaceActivePhotoImage = nil
+            workspaceActivePhotoMediaID = nil
+        }
         guard let decoder = await ensureWorkspaceDecoder(for: item) else { return }
         guard !Task.isCancelled else { return }
 
@@ -7246,15 +7313,32 @@ public final class DarkroomViewModel {
         renderer?.updateBypassGrading(false)
 
         let clampedSource = min(max(0, hit.sourceTimeSeconds), max(0, decoder.durationSeconds - 0.02))
-        await decoder.seek(to: clampedSource, accurate: accurate)
-        if let frame = decoder.pullFrameAtCurrentTime() {
-            renderer?.submitPixelBuffer(frame.pixelBuffer, presentationTime: frame.presentationTime)
-            renderer?.forceRedraw()
-        } else if let asset = await resolveAVAssetForWorkspace(item: item) {
-            let fallbackTime = CMTime(seconds: clampedSource, preferredTimescale: 600)
-            if let fallback = await generateFallbackPixelBuffer(asset: asset, at: fallbackTime) {
-                renderer?.submitPixelBuffer(fallback, presentationTime: fallbackTime)
+
+        if isWorkspacePlaying && abs(hit.clip.speed - 1.0) < 0.05 {
+            // Continuous hardware playback: only seek on clip entry or large drift instead of 30x/sec seek flushes
+            let drift = abs(decoder.currentTimeSeconds - clampedSource)
+            if !decoder.isPlaying || drift > 0.28 {
+                await decoder.seek(to: clampedSource, accurate: false)
+                if isWorkspacePlaying {
+                    decoder.play()
+                }
+            }
+            if let frame = decoder.pullFrameForDisplay(hostTime: CACurrentMediaTime()) ?? decoder.pullFrameAtCurrentTime() {
+                renderer?.submitPixelBuffer(frame.pixelBuffer, presentationTime: frame.presentationTime)
                 renderer?.forceRedraw()
+            }
+        } else {
+            decoder.pause()
+            await decoder.seek(to: clampedSource, accurate: accurate)
+            if let frame = decoder.pullFrameAtCurrentTime() {
+                renderer?.submitPixelBuffer(frame.pixelBuffer, presentationTime: frame.presentationTime)
+                renderer?.forceRedraw()
+            } else if !isWorkspacePlaying, let asset = await resolveAVAssetForWorkspace(item: item) {
+                let fallbackTime = CMTime(seconds: clampedSource, preferredTimescale: 600)
+                if let fallback = await generateFallbackPixelBuffer(asset: asset, at: fallbackTime) {
+                    renderer?.submitPixelBuffer(fallback, presentationTime: fallbackTime)
+                    renderer?.forceRedraw()
+                }
             }
         }
     }

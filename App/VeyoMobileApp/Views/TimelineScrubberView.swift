@@ -529,7 +529,7 @@ struct WorkspaceTimelineView: View {
                     landscapeStudioLayout(geo: geo, isEditingTransition: isEditingTransition)
                 } else {
                     VStack(spacing: 0) {
-                        monitorSection
+                        monitorSection()
                             .frame(maxWidth: .infinity)
                             .frame(maxHeight: .infinity)
 
@@ -592,7 +592,7 @@ struct WorkspaceTimelineView: View {
 
     // MARK: - Top Preview Monitor
 
-    private var monitorSection: some View {
+    private func monitorSection(showsTopBadge: Bool = true) -> some View {
         ZStack {
             Color.black
 
@@ -681,7 +681,8 @@ struct WorkspaceTimelineView: View {
             }
 
             // Subtle active clip badge
-            if let hit = viewModel.workspaceTimeline.hitTest(timelineSeconds: viewModel.workspacePlayheadSeconds),
+            if showsTopBadge,
+               let hit = viewModel.workspaceTimeline.hitTest(timelineSeconds: viewModel.workspacePlayheadSeconds),
                let item = viewModel.workspaceMediaItem(for: hit.clip) {
                 VStack {
                     HStack {
@@ -728,7 +729,7 @@ struct WorkspaceTimelineView: View {
     private var landscapeFullscreenMonitor: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            monitorSection
+            monitorSection()
                 .padding(.horizontal, -12)
                 .padding(.top, -6)
 
@@ -805,16 +806,21 @@ struct WorkspaceTimelineView: View {
         let topHeight = verticalSpan * CGFloat(clampedTopRatio)
 
         let horizontalSpan = max(240, geo.size.width - 12 - 12)
-        let minRightRatio = Double(min(224 / horizontalSpan, 0.42))
-        let maxRightRatio = Double(max(minRightRatio, min(0.58, (horizontalSpan - 210) / horizontalSpan)))
+        let minRightRatio = Double(min(200 / horizontalSpan, 0.40))
+        let maxRightRatio = Double(max(minRightRatio, min(0.56, (horizontalSpan - 220) / horizontalSpan)))
         let clampedRightRatio = min(max(landscapeRightWidthRatio, minRightRatio), maxRightRatio)
         let rightWidth = horizontalSpan * CGFloat(clampedRightRatio)
 
         return VStack(spacing: 0) {
             HStack(spacing: 0) {
-                monitorSection
+                monitorSection(showsTopBadge: false)
                     .padding(.horizontal, -12)
                     .padding(.top, -6)
+                    .overlay(alignment: .top) {
+                        landscapeMonitorTopHUD
+                            .padding(.horizontal, 8)
+                            .padding(.top, 6)
+                    }
                     .overlay(alignment: .bottomTrailing) {
                         if !viewModel.workspaceTimeline.clips.isEmpty {
                             Button {
@@ -838,7 +844,7 @@ struct WorkspaceTimelineView: View {
                 LandscapeSplitHandle(
                     axis: .vertical,
                     ratio: $landscapeRightWidthRatio,
-                    defaultRatio: 0.38,
+                    defaultRatio: 0.36,
                     range: minRightRatio...maxRightRatio,
                     totalSpan: horizontalSpan,
                     inverted: true,
@@ -846,68 +852,7 @@ struct WorkspaceTimelineView: View {
                 )
                 .zIndex(20)
 
-                VStack(spacing: 6) {
-                    HStack(spacing: 6) {
-                        DevelopLandscapeTabSwitcher(
-                            activeTab: viewModel.activeTab,
-                            availableTabs: viewModel.availableWorkspaceTabs,
-                            onSelect: { viewModel.switchTab(to: $0) }
-                        )
-
-                        Spacer()
-
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            OrientationManager.shared.toggleManualLandscape(currentlyLandscape: true)
-                        } label: {
-                            Image(systemName: "rectangle.portrait.rotate")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(VeyoTheme.accent)
-                                .frame(width: 26, height: 26)
-                                .background(VeyoTheme.controlSurface, in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("切换竖屏")
-
-                        if viewModel.canExport {
-                            Button {
-                                viewModel.prepareExportSheet()
-                            } label: {
-                                Text("导出")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(VeyoTheme.onAccent)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(VeyoTheme.accent, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    transportBar(isLandscape: true)
-
-                    if let tool = activeInlineTool {
-                        if let audioClip = viewModel.selectedWorkspaceAudioClip,
-                           (tool == .audioVolume || tool == .audioFade) {
-                            audioInlineToolBar(tool: tool, clip: audioClip)
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        } else if let clip = viewModel.selectedWorkspaceClip,
-                                  (tool == .speed || tool == .volume || tool == .duration) {
-                            inlineToolBar(tool: tool, clip: clip)
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        }
-                    } else {
-                        landscapeActionGrid(panelWidth: rightWidth)
-                            .frame(maxHeight: .infinity)
-                    }
-                }
-                .frame(width: rightWidth)
-                .padding(8)
-                .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(VeyoTheme.border, lineWidth: 1)
-                )
+                landscapeRightInspectorPanel(rightWidth: rightWidth)
             }
             .coordinateSpace(name: "workspaceLandscapeHorizontalSplit")
             .padding(.horizontal, 6)
@@ -937,11 +882,267 @@ struct WorkspaceTimelineView: View {
         .coordinateSpace(name: "workspaceLandscapeVerticalSplit")
     }
 
+    /// Unified floating glass top HUD overlaid on the landscape Workspace monitor,
+    /// matching Photo & Video Develop's top-left 4-tab switcher, center info pill, and top-right rotate + export actions.
+    private var landscapeMonitorTopHUD: some View {
+        HStack(spacing: 6) {
+            DevelopLandscapeTabSwitcher(
+                activeTab: viewModel.activeTab,
+                availableTabs: viewModel.availableWorkspaceTabs,
+                onSelect: { viewModel.switchTab(to: $0) }
+            )
+
+            if let hit = viewModel.workspaceTimeline.hitTest(timelineSeconds: viewModel.workspacePlayheadSeconds),
+               let item = viewModel.workspaceMediaItem(for: hit.clip) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(viewModel.isWorkspaceItemEdited(item) ? VeyoTheme.accent : VeyoTheme.textMuted)
+                        .frame(width: 5.5, height: 5.5)
+                    Text(item.filename)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if item.assetType == .photo {
+                        Text("照片")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(VeyoTheme.accent)
+                            .fixedSize()
+                    } else if abs(hit.clip.speed - 1.0) > 0.01 {
+                        Text(String(format: "%.2gx", hit.clip.speed))
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(VeyoTheme.accent)
+                            .fixedSize()
+                    }
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 28)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.75))
+                .layoutPriority(-1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                OrientationManager.shared.toggleManualLandscape(currentlyLandscape: true)
+            } label: {
+                Image(systemName: "rectangle.portrait.rotate")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.accent)
+                    .frame(width: 28, height: 28)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 0.75))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("切换竖屏")
+
+            if viewModel.canExport {
+                Button {
+                    viewModel.prepareExportSheet()
+                } label: {
+                    Text("导出")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(VeyoTheme.onAccent)
+                        .padding(.horizontal, 11)
+                        .frame(height: 28)
+                        .background(VeyoTheme.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    /// Redesigned right-side studio panel freed from navigation chrome:
+    /// Sticky transport + history header, hairline divider, contextual selection strip, and spacious adaptive tool grid.
+    private func landscapeRightInspectorPanel(rightWidth: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            // Sticky Studio Transport & History Header
+            landscapeRightTransportHeader
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+
+            Rectangle()
+                .fill(VeyoTheme.border.opacity(0.65))
+                .frame(height: 0.75)
+
+            // Contextual Selection Strip (Clip / Audio / Text mode) + Quick Add / Done
+            landscapeSelectionHeaderStrip
+                .padding(.horizontal, 10)
+                .padding(.top, 7)
+                .padding(.bottom, 5)
+
+            // Main Tool Grid or Active Inline Parameter Bar
+            Group {
+                if let tool = activeInlineTool {
+                    if let audioClip = viewModel.selectedWorkspaceAudioClip,
+                       (tool == .audioVolume || tool == .audioFade) {
+                        audioInlineToolBar(tool: tool, clip: audioClip)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .frame(maxHeight: .infinity, alignment: .top)
+                    } else if let clip = viewModel.selectedWorkspaceClip,
+                              (tool == .speed || tool == .volume || tool == .duration) {
+                        inlineToolBar(tool: tool, clip: clip)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .frame(maxHeight: .infinity, alignment: .top)
+                    } else {
+                        landscapeActionGrid(panelWidth: rightWidth)
+                            .frame(maxHeight: .infinity)
+                    }
+                } else {
+                    landscapeActionGrid(panelWidth: rightWidth)
+                        .frame(maxHeight: .infinity)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.bottom, 8)
+        }
+        .frame(width: rightWidth)
+        .frame(maxHeight: .infinity)
+        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(VeyoTheme.border, lineWidth: 1)
+        )
+    }
+
+    private var landscapeRightTransportHeader: some View {
+        let isEditingTransition = viewModel.activeTransitionEditClipID != nil
+        return HStack(spacing: 6) {
+            HStack(spacing: 5) {
+                if !isEditingTransition {
+                    Button {
+                        viewModel.undoWorkspaceEdit()
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(viewModel.canUndoWorkspace ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                            .frame(width: 26, height: 26)
+                            .background(VeyoTheme.controlSurface, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!viewModel.canUndoWorkspace)
+
+                    Button {
+                        viewModel.redoWorkspaceEdit()
+                    } label: {
+                        Image(systemName: "arrow.uturn.forward")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(viewModel.canRedoWorkspace ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                            .frame(width: 26, height: 26)
+                            .background(VeyoTheme.controlSurface, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!viewModel.canRedoWorkspace)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                viewModel.toggleWorkspacePlayback()
+            } label: {
+                Image(systemName: viewModel.isWorkspacePlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(viewModel.workspaceTimeline.clips.isEmpty ? VeyoTheme.textMuted : VeyoTheme.onAccent)
+                    .frame(width: 34, height: 26)
+                    .background(
+                        viewModel.workspaceTimeline.clips.isEmpty ? VeyoTheme.controlSurface : VeyoTheme.accent,
+                        in: Capsule()
+                    )
+            }
+            .buttonStyle(.plain)
+            .disabled(viewModel.workspaceTimeline.clips.isEmpty)
+
+            Spacer(minLength: 4)
+
+            Text("\(formatMMSS(viewModel.workspacePlayheadSeconds)) / \(formatMMSS(viewModel.workspaceTotalDuration))")
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(VeyoTheme.textPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    private var landscapeSelectionHeaderStrip: some View {
+        let status: (color: Color, label: String, detail: String?) = {
+            if let textItem = viewModel.selectedWorkspaceTextItem {
+                return (.purple, "字幕轨", textItem.text)
+            }
+            if let audioClip = viewModel.selectedWorkspaceAudioClip {
+                return (.teal, "音频轨", audioClip.title)
+            }
+            if let clip = viewModel.selectedWorkspaceClip {
+                let idx = viewModel.workspaceTimeline.clips.firstIndex(where: { $0.id == clip.id }).map { $0 + 1 }
+                let total = viewModel.workspaceTimeline.clips.count
+                let isPhoto = viewModel.isWorkspaceClipPhoto(clip)
+                let indexTag = idx.map { "#\($0)/\(total) · " } ?? ""
+                let durTag = String(format: "%.1fs", clip.timelineDurationSeconds)
+                return (VeyoTheme.accent, isPhoto ? "照片片段" : "视频片段", "\(indexTag)\(durTag)")
+            }
+            return (VeyoTheme.textMuted, "时间线工具", "\(viewModel.workspaceTimeline.clips.count) 片段")
+        }()
+
+        return HStack(spacing: 5) {
+            Circle()
+                .fill(status.color)
+                .frame(width: 6, height: 6)
+            Text(status.label)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(VeyoTheme.textPrimary)
+                .fixedSize()
+            if let detail = status.detail, !detail.isEmpty {
+                Text(detail)
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(VeyoTheme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Spacer(minLength: 4)
+            if activeInlineTool != nil {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        activeInlineTool = nil
+                    }
+                } label: {
+                    Text("完成")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(VeyoTheme.onAccent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(VeyoTheme.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button {
+                    viewModel.isReplacingWorkspaceClip = false
+                    viewModel.isShowingWorkspaceAddSheet = true
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text("素材")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(VeyoTheme.accent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(VeyoTheme.accent.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
     private func landscapeActionGrid(panelWidth: CGFloat) -> some View {
         let columnCount = panelWidth < 252 ? 3 : (panelWidth >= 380 ? 5 : 4)
-        let columns = Array(repeating: GridItem(.flexible(), spacing: 4), count: columnCount)
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 5), count: columnCount)
         return ScrollView(.vertical, showsIndicators: false) {
-            LazyVGrid(columns: columns, spacing: 4) {
+            LazyVGrid(columns: columns, spacing: 5) {
                 if let textItem = viewModel.selectedWorkspaceTextItem {
                     landscapeGridButton(icon: "chevron.left", title: "返回", enabled: true) {
                         activeInlineTool = nil
@@ -1073,10 +1274,10 @@ struct WorkspaceTimelineView: View {
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 5)
+            .padding(.vertical, 6.5)
             .background(
                 isActive ? VeyoTheme.accent : VeyoTheme.controlSurface,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
             )
         }
         .buttonStyle(.plain)

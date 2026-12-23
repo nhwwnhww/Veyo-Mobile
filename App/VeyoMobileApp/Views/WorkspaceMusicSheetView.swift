@@ -1231,6 +1231,64 @@ public struct WorkspaceBeatSyncSheetView: View {
                     .labelsHidden()
                     .tint(VeyoTheme.accent)
             }
+
+            Divider().overlay(VeyoTheme.border.opacity(0.5))
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("高潮切点自动加转场")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                        Text("切点落在大鼓点/高潮爆发处时自动叠加冲击转场")
+                            .font(.caption2)
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                    }
+                    Spacer()
+                    Toggle("", isOn: $draftConfig.autoClimaxTransition)
+                        .labelsHidden()
+                        .tint(VeyoTheme.accent)
+                }
+
+                if draftConfig.autoClimaxTransition {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(WorkspaceBeatSyncConfig.climaxTransitionChoices, id: \.id) { choice in
+                                let active = draftConfig.climaxTransitionEffectID == choice.id
+                                Button {
+                                    draftConfig.climaxTransitionEffectID = choice.id
+                                    UISelectionFeedbackGenerator().selectionChanged()
+                                } label: {
+                                    Text(choice.name)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(active ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(active ? VeyoTheme.accent : VeyoTheme.surfaceElevated, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Divider().overlay(VeyoTheme.border.opacity(0.5))
+
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("时间线手剪磁吸节拍")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                    Text("手动拖拽片段尾端时自动吸附附近节拍点 (±0.1s)")
+                        .font(.caption2)
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                }
+                Spacer()
+                Toggle("", isOn: $draftConfig.snapToBeatsEnabled)
+                    .labelsHidden()
+                    .tint(VeyoTheme.accent)
+            }
         }
         .padding(12)
         .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))

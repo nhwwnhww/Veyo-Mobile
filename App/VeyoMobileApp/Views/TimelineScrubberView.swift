@@ -498,6 +498,7 @@ struct WorkspaceTimelineView: View {
     @State private var audioTrimAnchorEnd: Double? = nil
     @State private var audioTrimAnchorTimelineStart: Double? = nil
     @State private var hasCommittedTrimUndo: Bool = false
+    @State private var lastBeatSnapTimelineTime: Double? = nil
     @State private var scrollPosition = ScrollPosition(x: 0)
     @State private var isUserScrollingTimeline: Bool = false
     @State private var isProgrammaticScroll: Bool = false
@@ -1698,14 +1699,30 @@ struct WorkspaceTimelineView: View {
                             let newStart = (trimAnchorStart ?? clip.sourceStartSeconds) + deltaSource
                             viewModel.trimWorkspaceClip(id: clip.id, sourceStart: newStart, sourceEnd: nil, commitUndo: shouldCommitUndo)
                         } else {
-                            let newEnd = (trimAnchorEnd ?? clip.sourceEndSeconds) + deltaSource
-                            viewModel.trimWorkspaceClip(id: clip.id, sourceStart: nil, sourceEnd: newEnd, commitUndo: shouldCommitUndo)
+                            let rawNewEnd = (trimAnchorEnd ?? clip.sourceEndSeconds) + deltaSource
+                            let safeSpeed = max(0.25, clip.speed)
+                            let clipStartTimeline = viewModel.workspaceClipTimelineStartSeconds(id: clip.id)
+                            let rawTimelineDur = max(0.2, (rawNewEnd - clip.sourceStartSeconds) / safeSpeed)
+                            let rawTimelineEnd = clipStartTimeline + rawTimelineDur
+                            var finalSourceEnd = rawNewEnd
+                            if let snappedTimelineEnd = viewModel.snapTimelineSecondsToBeatIfEnabled(rawTimelineEnd, tolerance: 0.10) {
+                                let snappedDur = max(0.25, snappedTimelineEnd - clipStartTimeline)
+                                finalSourceEnd = clip.sourceStartSeconds + snappedDur * safeSpeed
+                                if lastBeatSnapTimelineTime == nil || abs((lastBeatSnapTimelineTime ?? -1) - snappedTimelineEnd) > 0.02 {
+                                    UISelectionFeedbackGenerator().selectionChanged()
+                                    lastBeatSnapTimelineTime = snappedTimelineEnd
+                                }
+                            } else {
+                                lastBeatSnapTimelineTime = nil
+                            }
+                            viewModel.trimWorkspaceClip(id: clip.id, sourceStart: nil, sourceEnd: finalSourceEnd, commitUndo: shouldCommitUndo)
                         }
                     }
                     .onEnded { _ in
                         trimAnchorStart = nil
                         trimAnchorEnd = nil
                         hasCommittedTrimUndo = false
+                        lastBeatSnapTimelineTime = nil
                         viewModel.seekWorkspace(to: viewModel.workspacePlayheadSeconds, accurate: true)
                     }
             )

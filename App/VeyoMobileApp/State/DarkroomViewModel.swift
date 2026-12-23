@@ -7611,6 +7611,12 @@ public final class DarkroomViewModel {
         var cursor: Double = 0
         var cutIdx = 0
         var alignedCount = 0
+        var climaxTransitionCount = 0
+        let offsetSec = config.visualOffsetMs / 1000.0
+        let climaxTransition: WorkspaceTransitionConfig? = config.autoClimaxTransition
+            ? (WorkspaceTransitionCatalogEntry.entry(for: config.climaxTransitionEffectID, cloudEntries: cloudTransitionEntries)?.makeTransitionConfig()
+                ?? WorkspaceTransitionConfig(effectID: config.climaxTransitionEffectID, name: "高潮转场", durationSeconds: 0.35))
+            : nil
 
         for i in workspaceTimeline.clips.indices {
             let clip = workspaceTimeline.clips[i]
@@ -7656,6 +7662,15 @@ public final class DarkroomViewModel {
                     cursor += workspaceTimeline.clips[i].timelineDurationSeconds
                 }
             }
+
+            // Optionally attach punchy transition on climax peak cuts
+            if let climaxTransition, i < workspaceTimeline.clips.count - 1 {
+                let cutSourceTime = entry + cursor - offsetSec
+                if analysis.isNearClimaxPeak(sourceTimeSeconds: cutSourceTime, tolerance: 0.28, sensitivity: config.peakSensitivity) {
+                    workspaceTimeline.clips[i].setTransition(climaxTransition)
+                    climaxTransitionCount += 1
+                }
+            }
         }
 
         // Sync BGM clip tail to cover the newly aligned timeline
@@ -7668,7 +7683,34 @@ public final class DarkroomViewModel {
         schedulePersistActiveProject()
         renderWorkspaceFrameAtPlayhead(accurate: true)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        showToast("已按「\(config.mode.displayName)」对齐 \(alignedCount) 个片段（可一键撤销）")
+        if climaxTransitionCount > 0 {
+            showToast("已按「\(config.mode.displayName)」对齐 \(alignedCount) 个片段，并为 \(climaxTransitionCount) 处高潮自动加转场")
+        } else {
+            showToast("已按「\(config.mode.displayName)」对齐 \(alignedCount) 个片段（可一键撤销）")
+        }
+    }
+
+    /// Returns the snapped timeline timestamp when magnetic beat-snap is active and a marker lies within `tolerance`.
+    public func snapTimelineSecondsToBeatIfEnabled(_ timelineSeconds: Double, tolerance: Double = 0.10) -> Double? {
+        guard workspaceBeatSyncConfig.snapToBeatsEnabled else { return nil }
+        let audioClip = activeBeatSyncAudioClip ?? workspaceTimeline.audioClips.first(where: { $0.beatAnalysis != nil })
+        guard let audioClip, let analysis = audioClip.beatAnalysis else { return nil }
+        return analysis.nearestEnabledMarkerTimelineTime(
+            near: timelineSeconds,
+            audioTimelineStart: audioClip.timelineStartSeconds,
+            audioSourceStart: audioClip.sourceStartSeconds,
+            tolerance: tolerance
+        )
+    }
+
+    /// Returns the cumulative timeline start time (seconds) for the specified video/photo clip.
+    public func workspaceClipTimelineStartSeconds(id: UUID) -> Double {
+        var cursor: Double = 0
+        for clip in workspaceTimeline.clips {
+            if clip.id == id { return cursor }
+            cursor += clip.timelineDurationSeconds
+        }
+        return cursor
     }
 
     public func saveAndFetchWorkspaceMusicCatalog(urlString: String) {
@@ -7709,11 +7751,18 @@ public final class DarkroomViewModel {
     }
 
     /// Creates a new video project and auto-assembles a Workspace timeline from a Smart Template + picked Photos assets.
+    /// When `customSlots` & `beatAnalysis` are supplied (Music-First Beat-Sync mode), builds a beat-synced timeline
+    /// with pre-cached beat markers and optional climax transitions.
     @discardableResult
     public func applySmartTemplate(
         _ template: VeyoSmartTemplate,
         pickedItems: [PhotosPickerItem],
-        selectedMusicItem: LocalMusicLibraryItem?
+        selectedMusicItem: LocalMusicLibraryItem?,
+        customSlots: [SmartTemplateSlot]? = nil,
+        beatAnalysis: WorkspaceAudioBeatAnalysis? = nil,
+        audioEntrySeconds: Double = 0,
+        beatSyncConfig: WorkspaceBeatSyncConfig? = nil,
+        climaxSlotIndices: Set<Int> = []
     ) async -> Bool {
         guard !pickedItems.isEmpty, !isApplyingSmartTemplate else { return false }
         isApplyingSmartTemplate = true
@@ -7746,6 +7795,7 @@ public final class DarkroomViewModel {
             return false
         }
 
+        let activeSlots = (customSlots?.isEmpty == false) ? customSlots! : template.slots
         let formatter = DateFormatter()
         formatter.dateFormat = "MM-dd HH:mm"
         let projectName = "\(template.title) · \(formatter.string(from: Date()))"
@@ -7756,12 +7806,20 @@ public final class DarkroomViewModel {
         refreshProjectsList()
         openProject(created)
 
+        let climaxTransition: WorkspaceTransitionConfig? = (beatSyncConfig?.autoClimaxTransition == true)
+            ? (WorkspaceTransitionCatalogEntry.entry(
+                for: beatSyncConfig?.climaxTransitionEffectID ?? "light_bloom",
+                cloudEntries: cloudTransitionEntries
+            )?.makeTransitionConfig()
+                ?? WorkspaceTransitionConfig(effectID: beatSyncConfig?.climaxTransitionEffectID ?? "light_bloom", name: "高潮转场", durationSeconds: 0.35))
+            : nil
+
         var addedItemIDs: [UUID] = []
         var assembledClips: [WorkspaceTimelineClip] = []
-        let count = min(template.slots.count, orderedAssets.count)
+        let count = min(activeSlots.count, orderedAssets.count)
 
         for idx in 0..<count {
-            let slot = template.slots[idx]
+            let slot = activeSlots[idx]
             let phAsset = orderedAssets[idx]
             let isPhoto = phAsset.mediaType == .image
             let resources = PHAssetResource.assetResources(for: phAsset)
@@ -7804,7 +7862,7 @@ public final class DarkroomViewModel {
                 mediaItem = createdItem
             }
 
-            let clipSpeed = isPhoto ? 1.0 : slot.speed
+            var clipSpeed = isPhoto ? 1.0 : slot.speed
             let sourceStart: Double
             let sourceEnd: Double
             if isPhoto {
@@ -7817,6 +7875,12 @@ public final class DarkroomViewModel {
                     // Skip initial shaky frames by starting ~30% into the clip
                     sourceStart = min((assetDur - neededSrc) * 0.3, assetDur - neededSrc)
                     sourceEnd = min(assetDur, sourceStart + neededSrc)
+                } else if beatSyncConfig?.allowAutoSpeedFit == true && assetDur < neededSrc {
+                    // Gently slow down (down to 0.65x) to hit the musical cut cleanly
+                    clipSpeed = max(0.65, min(clipSpeed, assetDur / max(0.3, slot.durationSeconds)))
+                    clipSpeed = (clipSpeed * 20).rounded() / 20
+                    sourceStart = 0
+                    sourceEnd = min(assetDur, slot.durationSeconds * clipSpeed)
                 } else {
                     sourceStart = 0
                     sourceEnd = assetDur
@@ -7824,7 +7888,7 @@ public final class DarkroomViewModel {
             }
 
             let isLast = (idx == count - 1)
-            let clip = WorkspaceTimelineClip(
+            var clip = WorkspaceTimelineClip(
                 mediaItemID: mediaItem.id,
                 sourceStartSeconds: sourceStart,
                 sourceEndSeconds: max(sourceStart + 0.3, sourceEnd),
@@ -7833,6 +7897,9 @@ public final class DarkroomViewModel {
                 transitionToNext: isLast ? .none : slot.transitionToNext,
                 transitionDurationSeconds: slot.transitionDurationSeconds
             )
+            if !isLast, let climaxTransition, climaxSlotIndices.contains(idx) {
+                clip.setTransition(climaxTransition)
+            }
             assembledClips.append(clip)
         }
 
@@ -7844,11 +7911,23 @@ public final class DarkroomViewModel {
 
         if let musicItem = selectedMusicItem {
             var bgmClip = musicItem.makeWorkspaceAudioClip(preferredTimelineDuration: sequence.totalDurationSeconds)
+            if let beatAnalysis {
+                let safeEntry = min(max(0, audioEntrySeconds), max(0, bgmClip.sourceTotalDurationSeconds - 0.5))
+                bgmClip.sourceStartSeconds = safeEntry
+                bgmClip.sourceEndSeconds = min(
+                    bgmClip.sourceTotalDurationSeconds,
+                    safeEntry + max(1.0, sequence.totalDurationSeconds)
+                )
+                bgmClip.beatAnalysis = beatAnalysis
+            }
             bgmClip.fadeInSeconds = template.musicFadeInSeconds
             bgmClip.fadeOutSeconds = template.musicFadeOutSeconds
             sequence.audioClips = [bgmClip]
         }
 
+        if let beatSyncConfig {
+            workspaceBeatSyncConfig = beatSyncConfig
+        }
         workspaceTimeline = sequence
         selectedWorkspaceClipID = assembledClips.first?.id
         selectedWorkspaceAudioClipID = nil
@@ -7861,7 +7940,11 @@ public final class DarkroomViewModel {
         switchTab(to: .workspace)
         prepareWorkspaceOnEnter()
         UINotificationFeedbackGenerator().notificationOccurred(.success)
-        showToast("已套用模板「\(template.title)」")
+        if beatAnalysis != nil {
+            showToast("已按音乐节拍卡点生成「\(template.title)」（\(assembledClips.count) 镜）")
+        } else {
+            showToast("已套用模板「\(template.title)」")
+        }
         return true
     }
 

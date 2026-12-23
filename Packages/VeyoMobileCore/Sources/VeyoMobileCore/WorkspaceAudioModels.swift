@@ -662,6 +662,19 @@ public struct WorkspaceBeatSyncConfig: Codable, Equatable, Hashable, Sendable {
     public var minPhotoClipSeconds: Double
     /// Gently slows a slightly short video clip (down to 0.65x) so it reaches the target beat cleanly.
     public var allowAutoSpeedFit: Bool
+    /// Automatically attaches a punchy transition when a cut lands on a climax peak.
+    public var autoClimaxTransition: Bool
+    /// Built-in transition effect ID applied at climax cuts (`light_bloom`, `zoom_blur`, `cross_dissolve`, `dip_to_black`).
+    public var climaxTransitionEffectID: String
+    /// Magnetically snaps manual clip trim handles to nearby beat/peak markers (`±0.10s`).
+    public var snapToBeatsEnabled: Bool
+
+    public static let climaxTransitionChoices: [(id: String, name: String)] = [
+        ("light_bloom", "闪白光晕"),
+        ("zoom_blur", "缩放模糊"),
+        ("cross_dissolve", "柔和叠化"),
+        ("dip_to_black", "黑场过渡")
+    ]
 
     public static let `default` = WorkspaceBeatSyncConfig(
         mode: .everyNBeats,
@@ -671,7 +684,10 @@ public struct WorkspaceBeatSyncConfig: Codable, Equatable, Hashable, Sendable {
         visualOffsetMs: -30,
         minVideoClipSeconds: 0.8,
         minPhotoClipSeconds: 0.5,
-        allowAutoSpeedFit: true
+        allowAutoSpeedFit: true,
+        autoClimaxTransition: false,
+        climaxTransitionEffectID: "light_bloom",
+        snapToBeatsEnabled: true
     )
 
     public init(
@@ -682,7 +698,10 @@ public struct WorkspaceBeatSyncConfig: Codable, Equatable, Hashable, Sendable {
         visualOffsetMs: Double = -30,
         minVideoClipSeconds: Double = 0.8,
         minPhotoClipSeconds: Double = 0.5,
-        allowAutoSpeedFit: Bool = true
+        allowAutoSpeedFit: Bool = true,
+        autoClimaxTransition: Bool = false,
+        climaxTransitionEffectID: String = "light_bloom",
+        snapToBeatsEnabled: Bool = true
     ) {
         self.mode = mode
         self.beatStep = min(max(beatStep, 1), 8)
@@ -692,6 +711,54 @@ public struct WorkspaceBeatSyncConfig: Codable, Equatable, Hashable, Sendable {
         self.minVideoClipSeconds = max(0.3, minVideoClipSeconds)
         self.minPhotoClipSeconds = max(0.25, minPhotoClipSeconds)
         self.allowAutoSpeedFit = allowAutoSpeedFit
+        self.autoClimaxTransition = autoClimaxTransition
+        self.climaxTransitionEffectID = climaxTransitionEffectID.isEmpty ? "light_bloom" : climaxTransitionEffectID
+        self.snapToBeatsEnabled = snapToBeatsEnabled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case mode
+        case beatStep
+        case peakStep
+        case peakSensitivity
+        case visualOffsetMs
+        case minVideoClipSeconds
+        case minPhotoClipSeconds
+        case allowAutoSpeedFit
+        case autoClimaxTransition
+        case climaxTransitionEffectID
+        case snapToBeatsEnabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.mode = try container.decodeIfPresent(WorkspaceBeatSyncMode.self, forKey: .mode) ?? .everyNBeats
+        self.beatStep = min(max(try container.decodeIfPresent(Int.self, forKey: .beatStep) ?? 2, 1), 8)
+        self.peakStep = min(max(try container.decodeIfPresent(Int.self, forKey: .peakStep) ?? 1, 1), 4)
+        self.peakSensitivity = min(max(try container.decodeIfPresent(Double.self, forKey: .peakSensitivity) ?? 0.55, 0.25), 0.90)
+        self.visualOffsetMs = min(max(try container.decodeIfPresent(Double.self, forKey: .visualOffsetMs) ?? -30, -80), 80)
+        self.minVideoClipSeconds = max(0.3, try container.decodeIfPresent(Double.self, forKey: .minVideoClipSeconds) ?? 0.8)
+        self.minPhotoClipSeconds = max(0.25, try container.decodeIfPresent(Double.self, forKey: .minPhotoClipSeconds) ?? 0.5)
+        self.allowAutoSpeedFit = try container.decodeIfPresent(Bool.self, forKey: .allowAutoSpeedFit) ?? true
+        self.autoClimaxTransition = try container.decodeIfPresent(Bool.self, forKey: .autoClimaxTransition) ?? false
+        self.climaxTransitionEffectID = try container.decodeIfPresent(String.self, forKey: .climaxTransitionEffectID) ?? "light_bloom"
+        self.snapToBeatsEnabled = try container.decodeIfPresent(Bool.self, forKey: .snapToBeatsEnabled) ?? true
+    }
+}
+
+/// Dynamic storyboard plan generated from real music beats/climax drops for a Smart Template.
+public struct DynamicBeatTemplatePlan: Equatable, Sendable {
+    public let slots: [SmartTemplateSlot]
+    /// Zero-based indices of slots whose outgoing cut lands on a climax peak.
+    public let climaxSlotIndices: Set<Int>
+
+    public init(slots: [SmartTemplateSlot], climaxSlotIndices: Set<Int> = []) {
+        self.slots = slots
+        self.climaxSlotIndices = climaxSlotIndices
+    }
+
+    public var totalDurationSeconds: Double {
+        slots.reduce(0) { $0 + $1.durationSeconds }
     }
 }
 
@@ -717,6 +784,138 @@ public struct WorkspaceAudioBeatAnalysis: Codable, Equatable, Hashable, Sendable
 
     public var peakCount: Int {
         markers.filter { $0.isEnabled && $0.kind == .peak }.count
+    }
+
+    /// Returns `true` when `sourceTimeSeconds` falls within `tolerance` of an active climax peak.
+    public func isNearClimaxPeak(
+        sourceTimeSeconds: Double,
+        tolerance: Double = 0.28,
+        sensitivity: Double = 0.55
+    ) -> Bool {
+        let threshold = Float(max(0.15, 1.05 - sensitivity))
+        let peaks = markers.filter { $0.isEnabled && $0.kind == .peak }
+        let qualifying = peaks.filter { $0.strength >= threshold }
+        let pool = qualifying.isEmpty ? peaks : qualifying
+        return pool.contains { abs($0.timeSeconds - sourceTimeSeconds) <= tolerance }
+    }
+
+    /// Finds the nearest enabled beat/downbeat/peak marker in timeline seconds within `tolerance`.
+    public func nearestEnabledMarkerTimelineTime(
+        near timelineSeconds: Double,
+        audioTimelineStart: Double,
+        audioSourceStart: Double,
+        tolerance: Double = 0.10
+    ) -> Double? {
+        var bestTime: Double?
+        var bestScore: Double = .greatestFiniteMagnitude
+        for marker in markers where marker.isEnabled && marker.timeSeconds >= audioSourceStart - 0.05 {
+            let t = audioTimelineStart + (marker.timeSeconds - audioSourceStart)
+            let dist = abs(t - timelineSeconds)
+            guard dist <= tolerance else { continue }
+            // Slightly prefer climax peaks and bar downbeats when two markers are nearly equidistant
+            let priorityBias: Double = switch marker.kind {
+            case .peak: -0.015
+            case .downbeat: -0.008
+            case .beat: 0
+            }
+            let score = dist + priorityBias
+            if score < bestScore {
+                bestScore = score
+                bestTime = t
+            }
+        }
+        return bestTime
+    }
+
+    /// Dynamically generates storyboard `SmartTemplateSlot`s from real beats/climax drops for a Smart Template.
+    public func generateDynamicTemplatePlan(
+        baseTemplate: VeyoSmartTemplate,
+        entrySeconds: Double,
+        targetDurationSeconds: Double,
+        config: WorkspaceBeatSyncConfig
+    ) -> DynamicBeatTemplatePlan {
+        var effectiveConfig = config
+        if effectiveConfig.mode == .markersOnly {
+            effectiveConfig.mode = .everyNBeats
+        }
+        let rawOffsets = selectedCutOffsets(
+            entrySeconds: entrySeconds,
+            maxWindowSeconds: max(3.0, targetDurationSeconds),
+            config: effectiveConfig
+        )
+        guard !rawOffsets.isEmpty else {
+            return DynamicBeatTemplatePlan(slots: baseTemplate.slots, climaxSlotIndices: [])
+        }
+
+        let minSlotDur = baseTemplate.isPhotoOnly
+            ? max(0.5, effectiveConfig.minPhotoClipSeconds)
+            : max(0.65, effectiveConfig.minVideoClipSeconds)
+        let offsetSec = effectiveConfig.visualOffsetMs / 1000.0
+        let maxSlots = 20
+
+        var slots: [SmartTemplateSlot] = []
+        var climaxIndices: Set<Int> = []
+        var cursor: Double = 0
+
+        for cutOffset in rawOffsets {
+            guard slots.count < maxSlots else { break }
+            let segDur = cutOffset - cursor
+            guard segDur >= minSlotDur else { continue }
+
+            let slotIndex = slots.count
+            let templateRef: SmartTemplateSlot? = baseTemplate.slots.isEmpty
+                ? nil
+                : baseTemplate.slots[slotIndex % baseTemplate.slots.count]
+            let requirement = templateRef?.mediaRequirement ?? .any
+            let speed = requirement == .photo ? 1.0 : (templateRef?.speed ?? 1.0)
+            let cutSourceTime = entrySeconds + cutOffset - offsetSec
+            let isClimaxCut = isNearClimaxPeak(
+                sourceTimeSeconds: cutSourceTime,
+                tolerance: 0.28,
+                sensitivity: effectiveConfig.peakSensitivity
+            )
+
+            let label: String
+            if slotIndex == 0 {
+                label = "开场入镜"
+            } else if isClimaxCut {
+                label = "高潮爆发"
+            } else {
+                label = "卡点镜头 \(slotIndex + 1)"
+            }
+
+            let legacyTransition: WorkspaceTransitionStyle = (isClimaxCut && effectiveConfig.autoClimaxTransition)
+                ? .crossDissolve
+                : .none
+
+            slots.append(SmartTemplateSlot(
+                id: "beat_slot_\(slotIndex + 1)",
+                label: label,
+                mediaRequirement: requirement,
+                durationSeconds: (segDur * 100).rounded() / 100,
+                speed: speed,
+                transitionToNext: legacyTransition,
+                transitionDurationSeconds: 0.35
+            ))
+            if isClimaxCut {
+                climaxIndices.insert(slotIndex)
+            }
+            cursor = cutOffset
+        }
+
+        if slots.isEmpty {
+            return DynamicBeatTemplatePlan(slots: baseTemplate.slots, climaxSlotIndices: [])
+        }
+
+        // Remove outgoing transition on the final slot and polish its label
+        let lastIdx = slots.count - 1
+        slots[lastIdx].transitionToNext = .none
+        climaxIndices.remove(lastIdx)
+        if slots.count >= 3 && slots[lastIdx].label.hasPrefix("卡点镜头") {
+            slots[lastIdx].label = "尾拍收束"
+        }
+
+        return DynamicBeatTemplatePlan(slots: slots, climaxSlotIndices: climaxIndices)
     }
 
     /// Computes timeline-relative cut offsets (seconds after `entrySeconds`) for the requested strategy.

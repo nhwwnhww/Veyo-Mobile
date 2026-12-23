@@ -1752,16 +1752,20 @@ private struct CanonMonitorIntroOverlay: View {
                     url: videoURL,
                     isPhoneLandscape: isPhoneLandscape,
                     onPlaybackEnded: {
-                        triggerDismiss()
+                        triggerDismiss(immediate: false)
                     }
                 )
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
             }
-        }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            triggerDismiss()
+
+            // Full-screen hit target covering safe areas so tapping anywhere skips immediately.
+            Color.black.opacity(0.001)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    triggerDismiss(immediate: true)
+                }
         }
         .scaleEffect(isDismissing ? 1.03 : 1.0)
         .opacity(isDismissing ? 0.0 : 1.0)
@@ -1779,24 +1783,29 @@ private struct CanonMonitorIntroOverlay: View {
             videoURL = url
             // Safety ceiling in case playback notification never fires (video is ~3.75s).
             try? await Task.sleep(for: .milliseconds(4400))
-            triggerDismiss()
+            triggerDismiss(immediate: false)
         } else {
             try? await Task.sleep(for: .milliseconds(150))
-            triggerDismiss()
+            triggerDismiss(immediate: true)
         }
     }
 
     @MainActor
-    private func triggerDismiss() {
+    private func triggerDismiss(immediate: Bool) {
         guard !hasCompleted else { return }
         hasCompleted = true
 
-        withAnimation(.easeOut(duration: 0.32)) {
+        if immediate {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
+
+        let fadeDuration = immediate ? 0.16 : 0.32
+        withAnimation(.easeOut(duration: fadeDuration)) {
             isDismissing = true
         }
 
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(340))
+            try? await Task.sleep(for: .milliseconds(immediate ? 170 : 340))
             onFinished()
         }
     }

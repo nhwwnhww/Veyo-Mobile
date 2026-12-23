@@ -244,7 +244,7 @@ struct DevelopCompactSliderRow: View {
                 range: range,
                 step: step,
                 showsTicks: false,
-                onEditingChanged: onEditingChanged
+                onEditingChanged: onEditingChanged ?? { _ in }
             )
             .disabled(!isEnabled)
         }

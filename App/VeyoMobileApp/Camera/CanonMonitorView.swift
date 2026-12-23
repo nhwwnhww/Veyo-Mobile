@@ -1845,7 +1845,7 @@ private struct MonitorIntroVideoPlayerRepresentable: UIViewRepresentable {
         player.automaticallyWaitsToMinimizeStalling = false
 
         view.playerLayer.player = player
-        view.playerLayer.videoGravity = isPhoneLandscape ? .resizeAspectFit : .resizeAspectFill
+        view.playerLayer.videoGravity = isPhoneLandscape ? .resizeAspect : .resizeAspectFill
         view.playerLayer.backgroundColor = Self.backdropUIColor.cgColor
 
         context.coordinator.attach(player: player, item: item)
@@ -1854,7 +1854,7 @@ private struct MonitorIntroVideoPlayerRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: PlayerContainerView, context: Context) {
-        uiView.playerLayer.videoGravity = isPhoneLandscape ? .resizeAspectFit : .resizeAspectFill
+        uiView.playerLayer.videoGravity = isPhoneLandscape ? .resizeAspect : .resizeAspectFill
     }
 
     static func dismantleUIView(_ uiView: PlayerContainerView, coordinator: Coordinator) {

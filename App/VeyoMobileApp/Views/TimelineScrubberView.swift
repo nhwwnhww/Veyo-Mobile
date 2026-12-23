@@ -1180,6 +1180,10 @@ struct WorkspaceTimelineView: View {
                             activeInlineTool = activeInlineTool == .audioFade ? nil : .audioFade
                         }
                     }
+                    landscapeGridButton(icon: "metronome", title: "卡点", enabled: true) {
+                        activeInlineTool = nil
+                        viewModel.openWorkspaceBeatSyncSheet()
+                    }
                     landscapeGridButton(icon: "arrow.left.arrow.right", title: "替换", enabled: true) {
                         activeInlineTool = nil
                         viewModel.openWorkspaceMusicPicker(replacing: true)
@@ -1199,6 +1203,10 @@ struct WorkspaceTimelineView: View {
                     landscapeGridButton(icon: "music.note", title: "音乐", enabled: true) {
                         activeInlineTool = nil
                         viewModel.openWorkspaceMusicPicker(replacing: false)
+                    }
+                    landscapeGridButton(icon: "metronome", title: "卡点", enabled: hasClips) {
+                        activeInlineTool = nil
+                        viewModel.openWorkspaceBeatSyncSheet()
                     }
                     landscapeGridButton(icon: "textformat", title: "文字", enabled: hasClips) {
                         activeInlineTool = nil
@@ -1914,6 +1922,12 @@ struct WorkspaceTimelineView: View {
                 .padding(.horizontal, 4)
                 .allowsHitTesting(false)
 
+            // Beat / downbeat / climax markers overlay on the audio waveform
+            if let analysis = clip.beatAnalysis {
+                audioBeatMarkersOverlay(clip: clip, analysis: analysis, width: width, height: height)
+                    .allowsHitTesting(false)
+            }
+
             // Title & quick metadata pill
             HStack(spacing: isSlim ? 3 : 5) {
                 Image(systemName: "music.note")
@@ -1922,6 +1936,14 @@ struct WorkspaceTimelineView: View {
                     .font(.system(size: isSlim ? 9.5 : 11, weight: .semibold))
                     .lineLimit(1)
                 Spacer(minLength: 4)
+                if !isSlim, let bpm = clip.beatAnalysis?.bpm {
+                    Text("\(Int(bpm.rounded())) BPM")
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(VeyoTheme.accent)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(.black.opacity(0.42), in: Capsule())
+                }
                 if !isSlim && (clip.fadeInSeconds > 0.05 || clip.fadeOutSeconds > 0.05) {
                     Image(systemName: "chart.line.uptrend.xyaxis")
                         .font(.system(size: 9, weight: .semibold))
@@ -1956,6 +1978,56 @@ struct WorkspaceTimelineView: View {
             activeInlineTool = nil
             viewModel.selectWorkspaceAudioClip(clip.id)
         }
+    }
+
+    private func audioBeatMarkersOverlay(
+        clip: WorkspaceAudioClip,
+        analysis: WorkspaceAudioBeatAnalysis,
+        width: CGFloat,
+        height: CGFloat
+    ) -> some View {
+        let dur = max(0.2, clip.timelineDurationSeconds)
+        let visibleMarkers = analysis.markers.filter {
+            $0.isEnabled && $0.timeSeconds >= clip.sourceStartSeconds && $0.timeSeconds <= clip.sourceEndSeconds
+        }
+        return ZStack(alignment: .leading) {
+            ForEach(visibleMarkers) { marker in
+                let fraction = (marker.timeSeconds - clip.sourceStartSeconds) / dur
+                let xPos = CGFloat(fraction) * width
+                switch marker.kind {
+                case .peak:
+                    VStack(spacing: 0) {
+                        Image(systemName: "diamond.fill")
+                            .font(.system(size: height < 24 ? 5 : 6.5))
+                            .foregroundStyle(VeyoTheme.warningAmber)
+                        Rectangle()
+                            .fill(VeyoTheme.warningAmber.opacity(0.8))
+                            .frame(width: 1.5, height: max(4, height - 10))
+                    }
+                    .offset(x: xPos - 3)
+                case .downbeat:
+                    VStack {
+                        Spacer(minLength: 0)
+                        Capsule()
+                            .fill(VeyoTheme.accent)
+                            .frame(width: 2, height: height < 24 ? 5 : 7)
+                    }
+                    .padding(.bottom, 2)
+                    .offset(x: xPos - 1)
+                case .beat:
+                    VStack {
+                        Spacer(minLength: 0)
+                        Circle()
+                            .fill(Color.white.opacity(0.55))
+                            .frame(width: 3, height: 3)
+                    }
+                    .padding(.bottom, 3)
+                    .offset(x: xPos - 1.5)
+                }
+            }
+        }
+        .frame(width: width, height: height, alignment: .leading)
+        .clipped()
     }
 
     private func audioWaveformBars(peaks: [Float], width: CGFloat, height: CGFloat) -> some View {
@@ -2234,6 +2306,10 @@ struct WorkspaceTimelineView: View {
                                 activeInlineTool = activeInlineTool == .audioFade ? nil : .audioFade
                             }
                         }
+                        workspaceToolButton(icon: "metronome", title: "卡点", enabled: true) {
+                            activeInlineTool = nil
+                            viewModel.openWorkspaceBeatSyncSheet()
+                        }
                         workspaceToolButton(icon: "arrow.left.arrow.right", title: "替换", enabled: true) {
                             activeInlineTool = nil
                             viewModel.openWorkspaceMusicPicker(replacing: true)
@@ -2261,6 +2337,10 @@ struct WorkspaceTimelineView: View {
                     workspaceToolButton(icon: "music.note", title: "音乐", enabled: true) {
                         activeInlineTool = nil
                         viewModel.openWorkspaceMusicPicker(replacing: false)
+                    }
+                    workspaceToolButton(icon: "metronome", title: "卡点", enabled: hasClips) {
+                        activeInlineTool = nil
+                        viewModel.openWorkspaceBeatSyncSheet()
                     }
                     workspaceToolButton(icon: "textformat", title: "文字", enabled: hasClips) {
                         activeInlineTool = nil

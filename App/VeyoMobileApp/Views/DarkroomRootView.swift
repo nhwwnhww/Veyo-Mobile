@@ -175,6 +175,11 @@ struct DarkroomRootView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
+        .sheet(isPresented: $viewModel.isShowingWorkspaceBeatSyncSheet) {
+            WorkspaceBeatSyncSheetView(viewModel: viewModel)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+        }
         .onOpenURL { url in
             viewModel.handleIncomingExternalURL(url)
         }

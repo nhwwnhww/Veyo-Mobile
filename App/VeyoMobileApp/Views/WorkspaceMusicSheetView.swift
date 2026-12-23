@@ -1,3 +1,4 @@
+import AVFoundation
 import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
@@ -758,5 +759,570 @@ public struct WorkspaceMusicSheetView: View {
     private func formatDuration(_ seconds: Double) -> String {
         let total = max(0, Int(seconds.rounded()))
         return String(format: "%02d:%02d", total / 60, total % 60)
+    }
+}
+
+// MARK: - Adaptive Audio Beat-Sync Control Sheet
+
+public struct WorkspaceBeatSyncSheetView: View {
+    @Bindable var viewModel: DarkroomViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var draftConfig: WorkspaceBeatSyncConfig = .default
+    @State private var entrySeconds: Double = 0
+    @State private var previewPlayer: AVPlayer? = nil
+    @State private var isAuditioningEntry: Bool = false
+
+    public init(viewModel: DarkroomViewModel) {
+        self.viewModel = viewModel
+    }
+
+    private var audioClip: WorkspaceAudioClip? {
+        viewModel.activeBeatSyncAudioClip
+    }
+
+    private var previewCutOffsets: [Double] {
+        guard let clip = audioClip, let analysis = clip.beatAnalysis else { return [] }
+        let window = max(1.0, clip.sourceTotalDurationSeconds - entrySeconds)
+        return analysis.selectedCutOffsets(entrySeconds: entrySeconds, maxWindowSeconds: window, config: draftConfig)
+    }
+
+    public var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if let clip = audioClip {
+                    ScrollView(showsIndicators: false) {
+                        VStack(spacing: 14) {
+                            trackSummaryCard(clip: clip)
+
+                            if viewModel.isAnalyzingWorkspaceBeats {
+                                analyzingCard
+                            } else if let analysis = clip.beatAnalysis {
+                                waveformAndEntryCard(clip: clip, analysis: analysis)
+                                strategySelectorCard(analysis: analysis)
+                                fineTuneCard
+                            } else {
+                                Button {
+                                    viewModel.analyzeBeatsForActiveAudio(force: true)
+                                } label: {
+                                    Label("开始本地节拍与高潮识别", systemImage: "waveform.badge.magnifyingglass")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(VeyoTheme.onAccent)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 12)
+                                        .background(VeyoTheme.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 10)
+                        .padding(.bottom, 20)
+                    }
+
+                    stickyApplyFooter(clip: clip)
+                } else {
+                    VStack(spacing: 12) {
+                        Image(systemName: "music.note.list")
+                            .font(.system(size: 34))
+                            .foregroundStyle(VeyoTheme.textMuted)
+                        Text("当前时间线还没有背景音乐")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                        Button {
+                            dismiss()
+                            viewModel.openWorkspaceMusicPicker(replacing: false)
+                        } label: {
+                            Text("去添加背景音乐")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(VeyoTheme.onAccent)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 9)
+                                .background(VeyoTheme.accent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .background(VeyoTheme.canvas.ignoresSafeArea())
+            .navigationTitle("音乐节拍卡点")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("关闭") {
+                        stopAudition()
+                        dismiss()
+                    }
+                    .foregroundStyle(VeyoTheme.textSecondary)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        stopAudition()
+                        viewModel.analyzeBeatsForActiveAudio(force: true)
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    .disabled(viewModel.isAnalyzingWorkspaceBeats || audioClip == nil)
+                }
+            }
+            .onAppear {
+                draftConfig = viewModel.workspaceBeatSyncConfig
+                entrySeconds = audioClip?.sourceStartSeconds ?? 0
+                if let clip = audioClip, clip.beatAnalysis == nil {
+                    viewModel.analyzeBeatsForActiveAudio(force: false)
+                }
+            }
+            .onDisappear {
+                stopAudition()
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    // MARK: - Track Summary Card
+
+    private func trackSummaryCard(clip: WorkspaceAudioClip) -> some View {
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(VeyoTheme.accent.opacity(0.16))
+                    .frame(width: 40, height: 40)
+                Image(systemName: "metronome")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(VeyoTheme.accent)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(clip.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.textPrimary)
+                    .lineLimit(1)
+                if let analysis = clip.beatAnalysis {
+                    HStack(spacing: 6) {
+                        Text("\(Int(analysis.bpm.rounded())) BPM")
+                            .foregroundStyle(VeyoTheme.accent)
+                        Text("·")
+                        Text("\(analysis.beatCount) 节拍")
+                        Text("·")
+                        Text("\(analysis.peakCount) 高潮点")
+                            .foregroundStyle(VeyoTheme.warningAmber)
+                    }
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(VeyoTheme.textSecondary)
+                } else {
+                    Text("Apple vDSP 本地离线识别 · 零上传")
+                        .font(.caption2)
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                toggleAudition(clip: clip)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: isAuditioningEntry ? "stop.fill" : "play.fill")
+                        .font(.system(size: 10, weight: .bold))
+                    Text(isAuditioningEntry ? "停止" : "试听进曲")
+                        .font(.caption2.weight(.semibold))
+                }
+                .foregroundStyle(isAuditioningEntry ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(isAuditioningEntry ? VeyoTheme.accent : VeyoTheme.controlSurface, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(12)
+        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(VeyoTheme.border, lineWidth: 1))
+    }
+
+    private var analyzingCard: some View {
+        VStack(spacing: 10) {
+            ProgressView()
+                .tint(VeyoTheme.accent)
+            Text("正在本地分析鼓点节奏与高潮爆发点…")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(VeyoTheme.textSecondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 30)
+        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(VeyoTheme.border, lineWidth: 1))
+    }
+
+    // MARK: - Waveform + Adjustable Entry Point
+
+    private func waveformAndEntryCard(clip: WorkspaceAudioClip, analysis: WorkspaceAudioBeatAnalysis) -> some View {
+        let totalDur = max(1.0, clip.sourceTotalDurationSeconds)
+        let activeCutTimes = Set(previewCutOffsets.prefix(max(1, viewModel.workspaceTimeline.clips.count)).map { Int(($0 + entrySeconds) * 10) })
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("进曲起点")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.textSecondary)
+                Spacer()
+                Text(formatTimecode(entrySeconds))
+                    .font(.caption.monospacedDigit().weight(.bold))
+                    .foregroundStyle(VeyoTheme.accent)
+            }
+
+            // Visual waveform + beat/peak markers + entry playhead
+            GeometryReader { geo in
+                let w = max(1, geo.size.width)
+                let h = geo.size.height
+                let entryX = CGFloat(min(1, max(0, entrySeconds / totalDur))) * w
+                let peaks = clip.waveformPeaks.isEmpty ? [Float](repeating: 0.4, count: 64) : clip.waveformPeaks
+
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(VeyoTheme.canvas)
+
+                    // Dim region before entry point
+                    Rectangle()
+                        .fill(Color.black.opacity(0.45))
+                        .frame(width: entryX, height: h)
+
+                    // Waveform bars
+                    HStack(alignment: .center, spacing: 2) {
+                        ForEach(0..<peaks.count, id: \.self) { i in
+                            let level = CGFloat(max(0.12, min(1.0, peaks[i])))
+                            Capsule(style: .continuous)
+                                .fill(Color.teal.opacity(0.55))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: max(4, level * (h - 14)))
+                        }
+                    }
+                    .padding(.horizontal, 4)
+
+                    // Beat & climax pins
+                    ForEach(analysis.markers.filter(\.isEnabled)) { marker in
+                        let frac = min(1, max(0, marker.timeSeconds / totalDur))
+                        let x = CGFloat(frac) * w
+                        let isChosenCut = activeCutTimes.contains(Int(marker.timeSeconds * 10))
+                        if marker.kind == .peak {
+                            Rectangle()
+                                .fill(VeyoTheme.warningAmber.opacity(isChosenCut ? 0.95 : 0.45))
+                                .frame(width: isChosenCut ? 2 : 1, height: h - 6)
+                                .offset(x: x)
+                        } else if marker.kind == .downbeat {
+                            Rectangle()
+                                .fill(VeyoTheme.accent.opacity(isChosenCut ? 0.95 : 0.32))
+                                .frame(width: isChosenCut ? 1.8 : 1, height: isChosenCut ? h - 10 : 12)
+                                .offset(x: x)
+                        }
+                    }
+
+                    // Draggable entry line
+                    Rectangle()
+                        .fill(Color.white)
+                        .frame(width: 2, height: h)
+                        .offset(x: entryX)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            let frac = min(max(0, value.location.x / w), 1)
+                            let next = Double(frac) * max(0, totalDur - 1.0)
+                            entrySeconds = next
+                            viewModel.setBeatSyncAudioEntryPoint(next)
+                        }
+                )
+            }
+            .frame(height: 62)
+
+            Slider(
+                value: Binding(
+                    get: { entrySeconds },
+                    set: { val in
+                        entrySeconds = val
+                        viewModel.setBeatSyncAudioEntryPoint(val)
+                    }
+                ),
+                in: 0...max(0.5, totalDur - 1.0)
+            )
+            .tint(VeyoTheme.accent)
+
+            // Smart recommended entry chips
+            if !analysis.recommendedEntries.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(analysis.recommendedEntries) { suggestion in
+                            let active = abs(entrySeconds - suggestion.timeSeconds) < 0.25
+                            Button {
+                                entrySeconds = suggestion.timeSeconds
+                                viewModel.setBeatSyncAudioEntryPoint(suggestion.timeSeconds)
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(suggestion.label)
+                                    Text(formatTimecode(suggestion.timeSeconds))
+                                        .monospacedDigit()
+                                        .opacity(0.75)
+                                }
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(active ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(active ? VeyoTheme.accent : VeyoTheme.controlSurface, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(VeyoTheme.border, lineWidth: 1))
+    }
+
+    // MARK: - Adaptive Strategy Selector
+
+    private func strategySelectorCard(analysis: WorkspaceAudioBeatAnalysis) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("卡点策略（不必全卡，按节奏自定义）")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(VeyoTheme.textSecondary)
+
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                ForEach(WorkspaceBeatSyncMode.allCases) { mode in
+                    let active = draftConfig.mode == mode
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            draftConfig.mode = mode
+                        }
+                        UISelectionFeedbackGenerator().selectionChanged()
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 5) {
+                                Image(systemName: mode.systemImage)
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text(mode.displayName)
+                                    .font(.caption.weight(.bold))
+                            }
+                            Text(mode.subtitle)
+                                .font(.system(size: 10))
+                                .opacity(active ? 0.9 : 0.7)
+                                .lineLimit(2)
+                        }
+                        .foregroundStyle(active ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .background(
+                            active ? VeyoTheme.accent : VeyoTheme.controlSurface,
+                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            // Context-specific adjustable parameters
+            if draftConfig.mode == .everyNBeats {
+                HStack {
+                    Text("切镜频率")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                    Spacer()
+                    HStack(spacing: 6) {
+                        ForEach([1, 2, 4, 8], id: \.self) { step in
+                            let active = draftConfig.beatStep == step
+                            Button {
+                                draftConfig.beatStep = step
+                                UISelectionFeedbackGenerator().selectionChanged()
+                            } label: {
+                                Text("每 \(step) 拍")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(active ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(active ? VeyoTheme.accent : VeyoTheme.controlSurface, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            } else if draftConfig.mode == .peakDrops {
+                VStack(spacing: 10) {
+                    HStack {
+                        Text("高潮间隔")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                        Spacer()
+                        HStack(spacing: 6) {
+                            ForEach([1, 2, 3], id: \.self) { step in
+                                let active = draftConfig.peakStep == step
+                                Button {
+                                    draftConfig.peakStep = step
+                                    UISelectionFeedbackGenerator().selectionChanged()
+                                } label: {
+                                    Text(step == 1 ? "每次高潮" : "每 \(step) 个高潮")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(active ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(active ? VeyoTheme.warningAmber : VeyoTheme.controlSurface, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    VStack(spacing: 4) {
+                        HStack {
+                            Text("高潮灵敏度")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                            Spacer()
+                            Text("\(Int(round(draftConfig.peakSensitivity * 100)))%")
+                                .font(.caption2.monospacedDigit().weight(.bold))
+                                .foregroundStyle(VeyoTheme.warningAmber)
+                        }
+                        Slider(value: $draftConfig.peakSensitivity, in: 0.25...0.90, step: 0.05)
+                            .tint(VeyoTheme.warningAmber)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(VeyoTheme.border, lineWidth: 1))
+    }
+
+    // MARK: - Fine-Tune Guardrails
+
+    private var fineTuneCard: some View {
+        VStack(spacing: 10) {
+            VStack(spacing: 4) {
+                HStack {
+                    Text("视觉提前量（抵消人眼延迟）")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                    Spacer()
+                    Text(String(format: "%+.0f ms", draftConfig.visualOffsetMs))
+                        .font(.caption2.monospacedDigit().weight(.bold))
+                        .foregroundStyle(VeyoTheme.accent)
+                }
+                Slider(value: $draftConfig.visualOffsetMs, in: -80...80, step: 5)
+                    .tint(VeyoTheme.accent)
+            }
+
+            Divider().overlay(VeyoTheme.border.opacity(0.5))
+
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("片段偏短时自动微调慢放")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                    Text("最低 0.65x 弹性贴合节拍，避免出现黑帧")
+                        .font(.caption2)
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                }
+                Spacer()
+                Toggle("", isOn: $draftConfig.allowAutoSpeedFit)
+                    .labelsHidden()
+                    .tint(VeyoTheme.accent)
+            }
+        }
+        .padding(12)
+        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(VeyoTheme.border, lineWidth: 1))
+    }
+
+    // MARK: - Sticky Bottom CTA
+
+    private func stickyApplyFooter(clip: WorkspaceAudioClip) -> some View {
+        let clipCount = viewModel.workspaceTimeline.clips.count
+        let cutCount = previewCutOffsets.count
+        return VStack(spacing: 8) {
+            HStack {
+                if draftConfig.mode == .markersOnly {
+                    Text("仅在音频轨展示节拍/高潮参考点")
+                        .font(.caption2)
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                } else {
+                    Text("将对齐 \(clipCount) 个片段 · 可用卡点 \(cutCount) 个")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                }
+                Spacer()
+                if !viewModel.workspaceUndoStack.isEmpty {
+                    Button("撤销上次") {
+                        viewModel.undoWorkspaceEdit()
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.accent)
+                }
+            }
+
+            Button {
+                stopAudition()
+                viewModel.applyWorkspaceBeatSync(config: draftConfig)
+                dismiss()
+            } label: {
+                Label(
+                    draftConfig.mode == .markersOnly ? "仅保留音轨参考点" : "一键应用卡点到时间线",
+                    systemImage: draftConfig.mode == .markersOnly ? "mappin.and.ellipse" : "sparkles"
+                )
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(clip.beatAnalysis == nil ? VeyoTheme.textMuted : VeyoTheme.onAccent)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 13)
+                .background(
+                    clip.beatAnalysis == nil ? VeyoTheme.controlSurface : VeyoTheme.accent,
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(clip.beatAnalysis == nil || viewModel.isAnalyzingWorkspaceBeats)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 14)
+        .background(VeyoTheme.surface)
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(VeyoTheme.border)
+                .frame(height: 0.5)
+        }
+    }
+
+    // MARK: - Local Entry Audition
+
+    private func toggleAudition(clip: WorkspaceAudioClip) {
+        if isAuditioningEntry {
+            stopAudition()
+            return
+        }
+        let url = WorkspaceMusicStorage.resolveLocalURL(forRelativePath: clip.localRelativePath)
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let player = AVPlayer(url: url)
+        let target = CMTime(seconds: entrySeconds, preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        player.play()
+        previewPlayer = player
+        isAuditioningEntry = true
+    }
+
+    private func stopAudition() {
+        previewPlayer?.pause()
+        previewPlayer = nil
+        isAuditioningEntry = false
+    }
+
+    private func formatTimecode(_ seconds: Double) -> String {
+        let clamped = max(0, seconds)
+        let m = Int(clamped) / 60
+        let s = Int(clamped) % 60
+        let tenths = Int((clamped - floor(clamped)) * 10)
+        return String(format: "%02d:%02d.%d", m, s, tenths)
     }
 }

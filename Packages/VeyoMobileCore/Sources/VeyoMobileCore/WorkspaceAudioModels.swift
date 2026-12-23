@@ -43,6 +43,8 @@ public struct WorkspaceAudioClip: Identifiable, Codable, Equatable, Sendable {
     public var fadeOutSeconds: Double
     /// Normalized waveform peaks (`0.0 ... 1.0`) for lightweight timeline rendering.
     public var waveformPeaks: [Float]
+    /// Optional offline beat & climax analysis cached for adaptive beat-sync editing.
+    public var beatAnalysis: WorkspaceAudioBeatAnalysis?
 
     public init(
         id: UUID = UUID(),
@@ -58,7 +60,8 @@ public struct WorkspaceAudioClip: Identifiable, Codable, Equatable, Sendable {
         volume: Double = 0.85,
         fadeInSeconds: Double = 0,
         fadeOutSeconds: Double = 0,
-        waveformPeaks: [Float] = []
+        waveformPeaks: [Float] = [],
+        beatAnalysis: WorkspaceAudioBeatAnalysis? = nil
     ) {
         self.id = id
         self.title = title
@@ -77,6 +80,7 @@ public struct WorkspaceAudioClip: Identifiable, Codable, Equatable, Sendable {
         self.fadeInSeconds = min(max(fadeInSeconds, 0.0), 5.0)
         self.fadeOutSeconds = min(max(fadeOutSeconds, 0.0), 5.0)
         self.waveformPeaks = waveformPeaks
+        self.beatAnalysis = beatAnalysis
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -94,6 +98,7 @@ public struct WorkspaceAudioClip: Identifiable, Codable, Equatable, Sendable {
         case fadeInSeconds
         case fadeOutSeconds
         case waveformPeaks
+        case beatAnalysis
     }
 
     public init(from decoder: Decoder) throws {
@@ -115,6 +120,7 @@ public struct WorkspaceAudioClip: Identifiable, Codable, Equatable, Sendable {
         self.fadeInSeconds = min(max(try container.decodeIfPresent(Double.self, forKey: .fadeInSeconds) ?? 0, 0.0), 5.0)
         self.fadeOutSeconds = min(max(try container.decodeIfPresent(Double.self, forKey: .fadeOutSeconds) ?? 0, 0.0), 5.0)
         self.waveformPeaks = try container.decodeIfPresent([Float].self, forKey: .waveformPeaks) ?? []
+        self.beatAnalysis = try container.decodeIfPresent(WorkspaceAudioBeatAnalysis.self, forKey: .beatAnalysis)
     }
 
     public var timelineDurationSeconds: Double {
@@ -550,3 +556,236 @@ public struct VeyoCloudAssetManifest: Codable, Equatable, Sendable {
         try container.encode(templates, forKey: .templates)
     }
 }
+
+// MARK: - Adaptive Audio Beat-Sync Models
+
+/// Semantic tier of a detected musical marker on a Workspace audio track.
+public enum WorkspaceBeatKind: String, Codable, Equatable, Hashable, Sendable {
+    /// Standard rhythmic pulse on the beat grid.
+    case beat
+    /// Strong downbeat (e.g. beat 1 of a 4/4 bar).
+    case downbeat
+    /// High-energy climax / drop / transient burst.
+    case peak
+}
+
+/// A single beat, downbeat, or climax marker detected in source audio seconds.
+public struct WorkspaceBeatMarker: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public let id: UUID
+    /// Timestamp within the source audio file (seconds from 0.0).
+    public var timeSeconds: Double
+    public var kind: WorkspaceBeatKind
+    /// Normalized prominence (`0.0 ... 1.0`).
+    public var strength: Float
+    /// Allows users to manually mute or re-enable individual markers.
+    public var isEnabled: Bool
+
+    public init(
+        id: UUID = UUID(),
+        timeSeconds: Double,
+        kind: WorkspaceBeatKind,
+        strength: Float,
+        isEnabled: Bool = true
+    ) {
+        self.id = id
+        self.timeSeconds = max(0, timeSeconds)
+        self.kind = kind
+        self.strength = min(max(strength, 0), 1)
+        self.isEnabled = isEnabled
+    }
+}
+
+/// Suggested musical entry point (e.g. first downbeat or main drop) for quick one-tap cueing.
+public struct WorkspaceMusicEntrySuggestion: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public let id: String
+    public var label: String
+    public var timeSeconds: Double
+
+    public init(id: String, label: String, timeSeconds: Double) {
+        self.id = id
+        self.label = label
+        self.timeSeconds = max(0, timeSeconds)
+    }
+}
+
+/// Adaptive cutting rhythm strategy chosen by the editor (never forces rigid every-beat cuts).
+public enum WorkspaceBeatSyncMode: String, Codable, CaseIterable, Identifiable, Equatable, Sendable {
+    case everyNBeats
+    case peakDrops
+    case progressive
+    case markersOnly
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .everyNBeats: "按节拍"
+        case .peakDrops: "高潮点"
+        case .progressive: "前松后紧"
+        case .markersOnly: "仅打点"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .everyNBeats: "每 N 拍切一次，节奏稳健"
+        case .peakDrops: "只在强高潮/鼓点爆发处切镜"
+        case .progressive: "前奏舒缓，进高潮自动加密卡点"
+        case .markersOnly: "仅在音轨显示参考点，不改片段"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .everyNBeats: "metronome"
+        case .peakDrops: "bolt.fill"
+        case .progressive: "chart.line.uptrend.xyaxis"
+        case .markersOnly: "mappin.and.ellipse"
+        }
+    }
+}
+
+/// User-adjustable beat-sync parameters applied to the Workspace timeline.
+public struct WorkspaceBeatSyncConfig: Codable, Equatable, Hashable, Sendable {
+    public var mode: WorkspaceBeatSyncMode
+    /// Cut every `beatStep` beats when `mode == .everyNBeats` (e.g. 1, 2, 4, 8).
+    public var beatStep: Int
+    /// Cut every `peakStep` peaks when `mode == .peakDrops` (e.g. 1, 2, 3).
+    public var peakStep: Int
+    /// Normalized threshold (`0.25 ... 0.90`) for qualifying peak/drop markers.
+    public var peakSensitivity: Double
+    /// Visual lead/lag offset in milliseconds (`-80 ... +80`; `-30ms` feels snappiest to human vision).
+    public var visualOffsetMs: Double
+    /// Minimum allowed duration for aligned video clips (seconds).
+    public var minVideoClipSeconds: Double
+    /// Minimum allowed duration for aligned photo clips (seconds).
+    public var minPhotoClipSeconds: Double
+    /// Gently slows a slightly short video clip (down to 0.65x) so it reaches the target beat cleanly.
+    public var allowAutoSpeedFit: Bool
+
+    public static let `default` = WorkspaceBeatSyncConfig(
+        mode: .everyNBeats,
+        beatStep: 2,
+        peakStep: 1,
+        peakSensitivity: 0.55,
+        visualOffsetMs: -30,
+        minVideoClipSeconds: 0.8,
+        minPhotoClipSeconds: 0.5,
+        allowAutoSpeedFit: true
+    )
+
+    public init(
+        mode: WorkspaceBeatSyncMode = .everyNBeats,
+        beatStep: Int = 2,
+        peakStep: Int = 1,
+        peakSensitivity: Double = 0.55,
+        visualOffsetMs: Double = -30,
+        minVideoClipSeconds: Double = 0.8,
+        minPhotoClipSeconds: Double = 0.5,
+        allowAutoSpeedFit: Bool = true
+    ) {
+        self.mode = mode
+        self.beatStep = min(max(beatStep, 1), 8)
+        self.peakStep = min(max(peakStep, 1), 4)
+        self.peakSensitivity = min(max(peakSensitivity, 0.25), 0.90)
+        self.visualOffsetMs = min(max(visualOffsetMs, -80), 80)
+        self.minVideoClipSeconds = max(0.3, minVideoClipSeconds)
+        self.minPhotoClipSeconds = max(0.25, minPhotoClipSeconds)
+        self.allowAutoSpeedFit = allowAutoSpeedFit
+    }
+}
+
+/// Cached offline audio analysis result (BPM + tiered beat/downbeat/peak markers + entry suggestions).
+public struct WorkspaceAudioBeatAnalysis: Codable, Equatable, Hashable, Sendable {
+    public var bpm: Double
+    public var markers: [WorkspaceBeatMarker]
+    public var recommendedEntries: [WorkspaceMusicEntrySuggestion]
+
+    public init(
+        bpm: Double,
+        markers: [WorkspaceBeatMarker],
+        recommendedEntries: [WorkspaceMusicEntrySuggestion] = []
+    ) {
+        self.bpm = bpm
+        self.markers = markers.sorted { $0.timeSeconds < $1.timeSeconds }
+        self.recommendedEntries = recommendedEntries
+    }
+
+    public var beatCount: Int {
+        markers.filter { $0.isEnabled && ($0.kind == .beat || $0.kind == .downbeat) }.count
+    }
+
+    public var peakCount: Int {
+        markers.filter { $0.isEnabled && $0.kind == .peak }.count
+    }
+
+    /// Computes timeline-relative cut offsets (seconds after `entrySeconds`) for the requested strategy.
+    public func selectedCutOffsets(
+        entrySeconds: Double,
+        maxWindowSeconds: Double,
+        config: WorkspaceBeatSyncConfig
+    ) -> [Double] {
+        guard maxWindowSeconds > 0.2 else { return [] }
+        let offsetSec = config.visualOffsetMs / 1000.0
+        let activeMarkers = markers.filter {
+            $0.isEnabled && $0.timeSeconds > entrySeconds + 0.22 && $0.timeSeconds <= entrySeconds + maxWindowSeconds
+        }
+        guard !activeMarkers.isEmpty else { return [] }
+
+        let rhythmic = activeMarkers.filter { $0.kind == .beat || $0.kind == .downbeat }
+        let peaks = activeMarkers.filter { $0.kind == .peak }
+
+        var chosenSourceTimes: [Double] = []
+
+        switch config.mode {
+        case .markersOnly:
+            return []
+
+        case .everyNBeats:
+            let step = max(1, config.beatStep)
+            for (idx, m) in rhythmic.enumerated() where (idx + 1) % step == 0 {
+                chosenSourceTimes.append(m.timeSeconds)
+            }
+
+        case .peakDrops:
+            // Higher sensitivity -> lower strength threshold
+            let threshold = Float(max(0.15, 1.05 - config.peakSensitivity))
+            let qualifyingPeaks = peaks.filter { $0.strength >= threshold }
+            let pool = qualifyingPeaks.isEmpty ? peaks : qualifyingPeaks
+            let step = max(1, config.peakStep)
+            for (idx, m) in pool.enumerated() where (idx + 1) % step == 0 {
+                chosenSourceTimes.append(m.timeSeconds)
+            }
+
+        case .progressive:
+            // Relaxed every-4-beats in the intro, tightening to every-2-beats once the first major peak hits
+            let dropTime = peaks.max(by: { $0.strength < $1.strength })?.timeSeconds ?? (entrySeconds + maxWindowSeconds * 0.45)
+            var counterSinceDrop = 0
+            for (idx, m) in rhythmic.enumerated() {
+                if m.timeSeconds < dropTime - 0.15 {
+                    if (idx + 1) % 4 == 0 {
+                        chosenSourceTimes.append(m.timeSeconds)
+                    }
+                } else {
+                    counterSinceDrop += 1
+                    if counterSinceDrop == 1 || counterSinceDrop % 2 == 0 {
+                        chosenSourceTimes.append(m.timeSeconds)
+                    }
+                }
+            }
+        }
+
+        // Convert to positive offsets from entrySeconds and deduplicate close cuts
+        var offsets: [Double] = []
+        var lastOffset: Double = 0
+        for srcT in chosenSourceTimes {
+            let rel = max(0.25, (srcT - entrySeconds) + offsetSec)
+            if rel - lastOffset >= 0.35 {
+                offsets.append(rel)
+                lastOffset = rel
+            }
+        }
+        return offsets
+    }
+}
+

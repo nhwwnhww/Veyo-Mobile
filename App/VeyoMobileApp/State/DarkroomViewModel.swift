@@ -265,6 +265,9 @@ public final class DarkroomViewModel {
     public var isReplacingWorkspaceClip: Bool = false
     public var isShowingWorkspaceMusicSheet: Bool = false
     public var isReplacingWorkspaceAudioClip: Bool = false
+    public var isShowingWorkspaceBeatSyncSheet: Bool = false
+    public var isAnalyzingWorkspaceBeats: Bool = false
+    public var workspaceBeatSyncConfig: WorkspaceBeatSyncConfig = .default
     public var workspaceMusicCatalogURL: String = UserDefaults.standard.string(forKey: WorkspaceMusicStorage.catalogURLDefaultsKey) ?? ""
     public var workspaceMusicCatalogTracks: [WorkspaceMusicCatalogEntry] = []
     public var cloudLUTEntries: [VeyoCloudLUTEntry] = []
@@ -7415,6 +7418,173 @@ public final class DarkroomViewModel {
            workspaceMusicCatalogTracks.isEmpty {
             refreshWorkspaceMusicCatalog()
         }
+    }
+
+    // MARK: - Adaptive Audio Beat-Sync
+
+    public var activeBeatSyncAudioClip: WorkspaceAudioClip? {
+        if let sel = selectedWorkspaceAudioClip {
+            return sel
+        }
+        return workspaceTimeline.audioClips.first
+    }
+
+    public func openWorkspaceBeatSyncSheet() {
+        pauseWorkspacePlayback()
+        guard let audioClip = activeBeatSyncAudioClip else {
+            showToast("请先添加一首背景音乐，再开启节拍卡点")
+            openWorkspaceMusicPicker(replacing: false)
+            return
+        }
+        selectWorkspaceAudioClip(audioClip.id)
+        isShowingWorkspaceBeatSyncSheet = true
+        if audioClip.beatAnalysis == nil {
+            analyzeBeatsForActiveAudio(force: false)
+        }
+    }
+
+    public func analyzeBeatsForActiveAudio(force: Bool = false) {
+        guard let targetClip = activeBeatSyncAudioClip else { return }
+        if !force, targetClip.beatAnalysis != nil { return }
+        guard !isAnalyzingWorkspaceBeats else { return }
+        let targetID = targetClip.id
+        let localURL = WorkspaceMusicStorage.resolveLocalURL(forRelativePath: targetClip.localRelativePath)
+        guard FileManager.default.fileExists(atPath: localURL.path) else {
+            showToast("未找到本地音频文件，请重新导入音乐")
+            return
+        }
+        isAnalyzingWorkspaceBeats = true
+        Task { [weak self] in
+            let analysis = await WorkspaceBeatAnalyzer.analyze(url: localURL)
+            guard let self else { return }
+            self.isAnalyzingWorkspaceBeats = false
+            if let idx = self.workspaceTimeline.audioClips.firstIndex(where: { $0.id == targetID }) {
+                self.workspaceTimeline.audioClips[idx].beatAnalysis = analysis
+                self.schedulePersistActiveProject()
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+        }
+    }
+
+    public func setBeatSyncAudioEntryPoint(_ sourceStartSeconds: Double) {
+        guard let targetClip = activeBeatSyncAudioClip,
+              let idx = workspaceTimeline.audioClips.firstIndex(where: { $0.id == targetClip.id }) else { return }
+        let total = workspaceTimeline.audioClips[idx].sourceTotalDurationSeconds
+        let clampedStart = min(max(0, sourceStartSeconds), max(0, total - 1.0))
+        let currentWindow = max(2.0, workspaceTimeline.audioClips[idx].timelineDurationSeconds)
+        workspaceTimeline.audioClips[idx].sourceStartSeconds = clampedStart
+        workspaceTimeline.audioClips[idx].sourceEndSeconds = min(total, clampedStart + max(currentWindow, workspaceTotalDuration))
+        schedulePersistActiveProject()
+    }
+
+    public func toggleWorkspaceBeatMarker(audioClipID: UUID, markerID: UUID) {
+        guard let aIdx = workspaceTimeline.audioClips.firstIndex(where: { $0.id == audioClipID }),
+              var analysis = workspaceTimeline.audioClips[aIdx].beatAnalysis,
+              let mIdx = analysis.markers.firstIndex(where: { $0.id == markerID }) else { return }
+        analysis.markers[mIdx].isEnabled.toggle()
+        workspaceTimeline.audioClips[aIdx].beatAnalysis = analysis
+        schedulePersistActiveProject()
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    public func applyWorkspaceBeatSync(config: WorkspaceBeatSyncConfig) {
+        workspaceBeatSyncConfig = config
+        guard let audioClip = activeBeatSyncAudioClip,
+              let audioIdx = workspaceTimeline.audioClips.firstIndex(where: { $0.id == audioClip.id }),
+              let analysis = workspaceTimeline.audioClips[audioIdx].beatAnalysis else {
+            showToast("请先完成音乐节拍分析")
+            return
+        }
+
+        if config.mode == .markersOnly {
+            schedulePersistActiveProject()
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            showToast("已在音轨显示节拍参考点")
+            return
+        }
+
+        guard !workspaceTimeline.clips.isEmpty else {
+            showToast("时间线暂无片段可对齐")
+            return
+        }
+
+        pauseWorkspacePlayback()
+        pushWorkspaceUndoSnapshot()
+
+        let entry = audioClip.sourceStartSeconds
+        let availableAudio = max(1.0, audioClip.sourceTotalDurationSeconds - entry)
+        let cutOffsets = analysis.selectedCutOffsets(
+            entrySeconds: entry,
+            maxWindowSeconds: availableAudio,
+            config: config
+        )
+
+        guard !cutOffsets.isEmpty else {
+            showToast("当前参数下未找到足够卡点，请调低高潮阈值或改用按节拍")
+            return
+        }
+
+        var cursor: Double = 0
+        var cutIdx = 0
+        var alignedCount = 0
+
+        for i in workspaceTimeline.clips.indices {
+            let clip = workspaceTimeline.clips[i]
+            let isPhoto = isWorkspaceClipPhoto(clip)
+            let minDur = isPhoto ? config.minPhotoClipSeconds : config.minVideoClipSeconds
+
+            // Advance to the next cut offset that satisfies the minimum clip duration guardrail
+            while cutIdx < cutOffsets.count && (cutOffsets[cutIdx] - cursor) < minDur {
+                cutIdx += 1
+            }
+            guard cutIdx < cutOffsets.count else { break }
+            let targetEnd = cutOffsets[cutIdx]
+            let targetDur = max(minDur, targetEnd - cursor)
+            cutIdx += 1
+
+            if isPhoto {
+                workspaceTimeline.clips[i].speed = 1.0
+                workspaceTimeline.clips[i].sourceStartSeconds = 0
+                workspaceTimeline.clips[i].sourceEndSeconds = targetDur
+                cursor += targetDur
+                alignedCount += 1
+            } else {
+                let itemDuration = mediaItems.first(where: { $0.id == clip.mediaItemID })?.metadata?.durationSeconds
+                let maxSourceDur = max(clip.sourceEndSeconds, itemDuration ?? clip.sourceEndSeconds)
+                let availableSource = max(0.3, maxSourceDur - clip.sourceStartSeconds)
+                let currentSpeed = max(0.25, clip.speed)
+                let neededSource = targetDur * currentSpeed
+
+                if neededSource <= availableSource + 0.02 {
+                    workspaceTimeline.clips[i].sourceEndSeconds = min(maxSourceDur, clip.sourceStartSeconds + neededSource)
+                    cursor += workspaceTimeline.clips[i].timelineDurationSeconds
+                    alignedCount += 1
+                } else if config.allowAutoSpeedFit {
+                    // Gently slow down (no slower than 0.65x) to reach the beat cut without black frames
+                    let fittedSpeed = max(0.65, min(currentSpeed, availableSource / targetDur))
+                    workspaceTimeline.clips[i].speed = (fittedSpeed * 20).rounded() / 20
+                    let fittedSource = min(availableSource, targetDur * workspaceTimeline.clips[i].speed)
+                    workspaceTimeline.clips[i].sourceEndSeconds = min(maxSourceDur, clip.sourceStartSeconds + fittedSource)
+                    cursor += workspaceTimeline.clips[i].timelineDurationSeconds
+                    alignedCount += 1
+                } else {
+                    workspaceTimeline.clips[i].sourceEndSeconds = maxSourceDur
+                    cursor += workspaceTimeline.clips[i].timelineDurationSeconds
+                }
+            }
+        }
+
+        // Sync BGM clip tail to cover the newly aligned timeline
+        let newTotal = max(1.0, workspaceTotalDuration)
+        let maxAudioEnd = workspaceTimeline.audioClips[audioIdx].sourceTotalDurationSeconds
+        workspaceTimeline.audioClips[audioIdx].timelineStartSeconds = 0
+        workspaceTimeline.audioClips[audioIdx].sourceEndSeconds = min(maxAudioEnd, entry + newTotal)
+
+        workspacePlayheadSeconds = min(workspacePlayheadSeconds, workspaceTotalDuration)
+        schedulePersistActiveProject()
+        renderWorkspaceFrameAtPlayhead(accurate: true)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        showToast("已按「\(config.mode.displayName)」对齐 \(alignedCount) 个片段（可一键撤销）")
     }
 
     public func saveAndFetchWorkspaceMusicCatalog(urlString: String) {

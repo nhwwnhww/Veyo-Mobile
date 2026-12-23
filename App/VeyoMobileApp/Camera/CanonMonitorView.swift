@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import UIKit
 import VeyoMobileCore
@@ -15,6 +16,7 @@ struct CanonMonitorView: View {
     @State private var zoomScale: CGFloat = 1.0
     @State private var lastZoomScale: CGFloat = 1.0
     @State private var isLandscapeHUDVisible = true
+    @State private var isShowingMonitorIntro = true
 
     var body: some View {
         GeometryReader { screenProxy in
@@ -63,7 +65,7 @@ struct CanonMonitorView: View {
                     }
                 }
 
-                if let toast = controller.statusToast {
+                if let toast = controller.statusToast, !isShowingMonitorIntro {
                     VStack {
                         Spacer()
                         Text(toast)
@@ -77,6 +79,13 @@ struct CanonMonitorView: View {
                     }
                     .allowsHitTesting(false)
                     .transition(.opacity)
+                }
+
+                if isShowingMonitorIntro {
+                    CanonMonitorIntroOverlay(isPhoneLandscape: isPhoneLandscape) {
+                        isShowingMonitorIntro = false
+                    }
+                    .zIndex(10)
                 }
             }
         }
@@ -1717,6 +1726,183 @@ private struct CanonMediaBrowserSheet: View {
                     }
                 }
             }
+        }
+    }
+}
+
+// MARK: - Monitor Opening Video Intro Overlay
+
+private struct CanonMonitorIntroOverlay: View {
+    let isPhoneLandscape: Bool
+    let onFinished: () -> Void
+
+    @State private var videoURL: URL?
+    @State private var isDismissing = false
+    @State private var hasCompleted = false
+
+    private static let backdropColor = Color(red: 0.055, green: 0.06, blue: 0.065)
+
+    var body: some View {
+        ZStack {
+            Self.backdropColor
+                .ignoresSafeArea()
+
+            if let videoURL {
+                MonitorIntroVideoPlayerRepresentable(
+                    url: videoURL,
+                    isPhoneLandscape: isPhoneLandscape,
+                    onPlaybackEnded: {
+                        triggerDismiss()
+                    }
+                )
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            triggerDismiss()
+        }
+        .scaleEffect(isDismissing ? 1.03 : 1.0)
+        .opacity(isDismissing ? 0.0 : 1.0)
+        .allowsHitTesting(!isDismissing)
+        .task {
+            await prepareAndRunSafetyTimer()
+        }
+    }
+
+    @MainActor
+    private func prepareAndRunSafetyTimer() async {
+        try? AVAudioSession.sharedInstance().setCategory(.ambient, options: [.mixWithOthers])
+
+        if let url = Self.resolveCachedVideoURL() {
+            videoURL = url
+            // Safety ceiling in case playback notification never fires (video is ~3.75s).
+            try? await Task.sleep(for: .milliseconds(4400))
+            triggerDismiss()
+        } else {
+            try? await Task.sleep(for: .milliseconds(150))
+            triggerDismiss()
+        }
+    }
+
+    @MainActor
+    private func triggerDismiss() {
+        guard !hasCompleted else { return }
+        hasCompleted = true
+
+        withAnimation(.easeOut(duration: 0.32)) {
+            isDismissing = true
+        }
+
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(340))
+            onFinished()
+        }
+    }
+
+    private static func resolveCachedVideoURL() -> URL? {
+        guard let dataAsset = NSDataAsset(name: "VeyoMonitorOpenVideo") else {
+            return nil
+        }
+        let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let fileURL = cachesDir.appendingPathComponent("VeyoMonitorOpenVideo_v1.mp4")
+
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+           let existingSize = attrs[.size] as? Int,
+           existingSize == dataAsset.data.count {
+            return fileURL
+        }
+
+        do {
+            try dataAsset.data.write(to: fileURL, options: .atomic)
+            return fileURL
+        } catch {
+            return nil
+        }
+    }
+}
+
+private struct MonitorIntroVideoPlayerRepresentable: UIViewRepresentable {
+    let url: URL
+    let isPhoneLandscape: Bool
+    let onPlaybackEnded: @MainActor @Sendable () -> Void
+
+    private static let backdropUIColor = UIColor(red: 0.055, green: 0.06, blue: 0.065, alpha: 1.0)
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPlaybackEnded: onPlaybackEnded)
+    }
+
+    func makeUIView(context: Context) -> PlayerContainerView {
+        let view = PlayerContainerView()
+        view.backgroundColor = Self.backdropUIColor
+
+        let item = AVPlayerItem(url: url)
+        let player = AVPlayer(playerItem: item)
+        player.actionAtItemEnd = .pause
+        player.automaticallyWaitsToMinimizeStalling = false
+
+        view.playerLayer.player = player
+        view.playerLayer.videoGravity = isPhoneLandscape ? .resizeAspectFit : .resizeAspectFill
+        view.playerLayer.backgroundColor = Self.backdropUIColor.cgColor
+
+        context.coordinator.attach(player: player, item: item)
+        player.play()
+        return view
+    }
+
+    func updateUIView(_ uiView: PlayerContainerView, context: Context) {
+        uiView.playerLayer.videoGravity = isPhoneLandscape ? .resizeAspectFit : .resizeAspectFill
+    }
+
+    static func dismantleUIView(_ uiView: PlayerContainerView, coordinator: Coordinator) {
+        coordinator.detach()
+        uiView.playerLayer.player?.pause()
+        uiView.playerLayer.player = nil
+    }
+
+    final class PlayerContainerView: UIView {
+        override static var layerClass: AnyClass { AVPlayerLayer.self }
+
+        var playerLayer: AVPlayerLayer {
+            layer as! AVPlayerLayer
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        private let onPlaybackEnded: @MainActor @Sendable () -> Void
+        private var endObserver: NSObjectProtocol?
+        private var player: AVPlayer?
+
+        init(onPlaybackEnded: @MainActor @Sendable @escaping () -> Void) {
+            self.onPlaybackEnded = onPlaybackEnded
+        }
+
+        func attach(player: AVPlayer, item: AVPlayerItem) {
+            detach()
+            self.player = player
+            let callback = onPlaybackEnded
+            endObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime,
+                object: item,
+                queue: .main
+            ) { _ in
+                Task { @MainActor in
+                    callback()
+                }
+            }
+        }
+
+        func detach() {
+            if let endObserver {
+                NotificationCenter.default.removeObserver(endObserver)
+                self.endObserver = nil
+            }
+            player?.pause()
+            player = nil
         }
     }
 }

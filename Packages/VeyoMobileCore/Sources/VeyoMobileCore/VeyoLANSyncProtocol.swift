@@ -16,7 +16,8 @@ public enum VeyoLANSyncConstants {
     public static let udpBeaconIntervalSeconds: TimeInterval = 4.0
 
     public static let defaultHeartbeatMs: Int = 5000
-    public static let heartbeatTimeoutSeconds: TimeInterval = 15.0
+    public static let heartbeatTimeoutSeconds: TimeInterval = 35.0
+    public static let activeTransferHeartbeatTimeoutSeconds: TimeInterval = 90.0
     public static let peerReconnectingThresholdSeconds: TimeInterval = 30.0
     public static let peerOfflineRemovalSeconds: TimeInterval = 120.0
 
@@ -42,6 +43,11 @@ public extension NWParameters {
     static func veyoLANSyncTCP() -> NWParameters {
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.noDelay = true
+        tcpOptions.enableKeepalive = true
+        tcpOptions.keepaliveIdle = 10
+        tcpOptions.keepaliveInterval = 5
+        tcpOptions.keepaliveCount = 4
+        tcpOptions.connectionTimeout = 15
         let params = NWParameters(tls: nil, tcp: tcpOptions)
         params.includePeerToPeer = true
         return params

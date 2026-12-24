@@ -474,10 +474,19 @@ public actor LANSyncV3Session {
                 return
             }
             if closed { return }
+            let isStreamingMedia = !streamWaiters.isEmpty
+            let timeout = isStreamingMedia
+                ? VeyoLANSyncConstants.activeTransferHeartbeatTimeoutSeconds
+                : VeyoLANSyncConstants.heartbeatTimeoutSeconds
             let elapsed = Date().timeIntervalSince(lastActivityAt)
-            if elapsed >= VeyoLANSyncConstants.heartbeatTimeoutSeconds {
+            if elapsed >= timeout {
                 closeInternal(error: LANSyncFramingError.connectionClosed)
                 return
+            }
+            // Skip queueing extra pings while a large media stream is actively in flight so
+            // single-loop servers aren't forced to interleave pongs during chunked file reads.
+            if isStreamingMedia {
+                continue
             }
             let ping = LANSyncFrameHeader(
                 version: VeyoLANSyncConstants.maxProtocolVersion,

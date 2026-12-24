@@ -129,19 +129,25 @@ final class MobileLANSyncManager: ObservableObject {
 
     /// Rebuilds NWListener and refreshes Bonjour/UDP broadcast/browser whenever the app returns to foreground.
     func handleAppDidBecomeActive() {
-        listener?.cancel()
-        listener = nil
-        isListening = false
-        setListeningPort(0)
-        startListener()
+        if listener == nil || !isListening {
+            listener?.cancel()
+            listener = nil
+            isListening = false
+            setListeningPort(0)
+            startListener()
+        } else {
+            udpBeaconService?.broadcastNow()
+        }
 
-        browser?.cancel()
-        browser = nil
-        startBrowser()
+        if !isSyncing {
+            browser?.cancel()
+            browser = nil
+            startBrowser()
 
-        udpBeaconService?.stop()
-        udpBeaconService = nil
-        startUDPBeacon()
+            udpBeaconService?.stop()
+            udpBeaconService = nil
+            startUDPBeacon()
+        }
 
         probeRememberedPeers()
         for peer in discoveredPeers {
@@ -196,7 +202,7 @@ final class MobileLANSyncManager: ObservableObject {
             )
             newListener.stateUpdateHandler = { [weak self] state in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.listener === newListener else { return }
                     switch state {
                     case .ready:
                         self.isListening = true
@@ -204,10 +210,19 @@ final class MobileLANSyncManager: ObservableObject {
                             self.setListeningPort(port)
                             self.udpBeaconService?.broadcastNow()
                         }
+                    case .waiting:
+                        self.isListening = false
                     case .failed(let err):
                         self.isListening = false
                         self.setListeningPort(0)
                         self.errorMessage = "局域网服务异常：\(err.localizedDescription)"
+                        Task { @MainActor [weak self] in
+                            try? await Task.sleep(for: .seconds(1.5))
+                            guard let self, self.listener === newListener else { return }
+                            self.listener?.cancel()
+                            self.listener = nil
+                            self.startListener()
+                        }
                     case .cancelled:
                         self.isListening = false
                         self.setListeningPort(0)
@@ -1351,6 +1366,20 @@ final class MobileLANSyncManager: ObservableObject {
             let mediaDir = Self.syncedMediaDirectory(for: pack.effectiveAlbumSyncID)
             try? FileManager.default.createDirectory(at: mediaDir, withIntermediateDirectories: true)
 
+            var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+            bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "VeyoLANSyncMediaPull") {
+                if bgTaskID != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTaskID)
+                    bgTaskID = .invalid
+                }
+            }
+            defer {
+                if bgTaskID != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTaskID)
+                    bgTaskID = .invalid
+                }
+            }
+
             let total = missingItems.count
             for (index, item) in missingItems.enumerated() {
                 syncProgress = Double(index) / Double(max(1, total))
@@ -1403,10 +1432,16 @@ final class MobileLANSyncManager: ObservableObject {
                     cachedSpecBadge: isPreviewFallback ? "2048px 预览" : nil
                 )
                 project.entries.append(entry)
+                if project.coverEntryID == nil {
+                    project.coverEntryID = entry.id
+                }
                 if assetType == .photo,
                    let thumb = Self.makeThumbnailImage(from: localURL, maxPixelSize: 320) {
                     ProjectStore.saveThumbnail(thumb, projectID: project.id, entryID: entry.id)
                 }
+                // Persist incrementally so album item count updates live and progress survives interruption.
+                ProjectStore.saveProject(project)
+                onProjectsDidUpdate?()
             }
         }
 
@@ -1479,6 +1514,7 @@ final class MobileLANSyncManager: ObservableObject {
                         initialOffset: resumeOffset
                     )
                     touchPeerActivity(deviceID: peer.id)
+                    errorMessage = nil
                     return .original
                 } else {
                     let req = LANSyncFrameHeader(
@@ -1495,6 +1531,7 @@ final class MobileLANSyncManager: ObservableObject {
                     let (reply, payload) = try await sendFrameExpectingSingleReply(req, to: peer)
                     if reply.kind == .mediaFileData, !payload.isEmpty {
                         try payload.write(to: targetURL, options: [.atomic])
+                        errorMessage = nil
                         return .original
                     }
                     throw LANSyncRemoteError(

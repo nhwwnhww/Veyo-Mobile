@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v1.3.0-0ABAB5.svg?style=flat-square" alt="v1.3.0" />
+  <img src="https://img.shields.io/badge/version-v1.4.0-0ABAB5.svg?style=flat-square" alt="v1.4.0" />
   <img src="https://img.shields.io/badge/Swift-6.0%20%2F%20SwiftUI-0ABAB5?style=flat-square" alt="Swift 6.0 / SwiftUI" />
   <img src="https://img.shields.io/badge/Metal-10--bit-0ABAB5?style=flat-square" alt="Metal / 10-bit" />
   <img src="https://img.shields.io/badge/Platform-iOS%2018%2B%20(arm64)-24292D?style=flat-square" alt="Platform iOS 18+ (arm64)" />
@@ -94,16 +94,15 @@ xcodegen generate
 
 ## 更新日志 (Changelog)
 
-### Unreleased（v1.3.0 之后持续迭代）
-*Landscape Studio Editing, Video Grading Overhaul, T1 Text Track, Batch Copy/Paste Grade & Cross-Device Parity*
+### v1.4.0
+*Landscape Studio (Develop / Workspace / Export), On-Device Accelerate Beat-Sync, Music-First Smart Templates, Video Grading Overhaul, Canon Field Monitor & GPU Liquify*
 
-- **Develop 与视频工作台横屏编辑 + 可拖拽自定义分区**：基于照片与视频暗房共享的 `DevelopLandscapeStudioShell` 实现零浪费专业横屏工作台——全高无边画布 + 顶部悬浮毛玻璃 HUD（内置板块切换与前后切换步进器、支持左右滑动切图）、右侧可一键收起的全高检查器面板（内置直接堆叠滑块与 3 列预设/滤镜网格）及最右侧 48pt 纵向工具导轨；视频剪辑工作台同步升级宽屏监视器 + 自适应 3/4/5 列快捷操作网格 + 通栏超宽时间线与一键横屏全屏预览。Develop 竖向分割线与 Workspace 双向分割线（监视器/工具区左右分割 + 上方舞台/底部时间线上下分割）均支持**单指直接拖拽调整比例、默认比例磁吸与触感反馈、双击恢复默认布局及 `@AppStorage` 自动持久化记忆**。
-- **视频暗房全面重构（LUT/滤镜分离 + GPU 氛围特效 + 悬浮直方图）**：5-Tab 独立解耦 `LUT` 与 `滤镜`（12 款创意电影滤镜 + 实时视频帧缩略图 + 自定义视频预设保存/管理）；新增 GPU 氛围特效（黑柔高光 Bloom、胶片颗粒、暗角/防暗角）、Tone Curve 实时 64-bin 亮度直方图与预览区可拖拽缩放实时直方图，并与 macOS Veyo 完成 `bloom`/`grain`/`vignette` 全链路双向同步。
-- **照片与视频批量复制/粘贴调色**：暗房头部支持一键复制/粘贴当前照片或视频调色，Media Bin 多选栏支持批量粘贴调色（自动保留每张照片独立裁切/旋转与每段视频独立剪辑入出点）。
-- **视频工作台独立 `T1` 文字/字幕轨**：支持多条时间轴字幕、字号/颜色/位置/半透明底框调节、监视器画布实时预览与 CoreText 硬件导出烧录。
+- **端侧 `Accelerate/vDSP` 按需音乐卡点与音乐驱动智慧模板**：采用 `AVAssetReader` + `Accelerate/vDSP` 512 点 FFT 频谱通量、自相关 BPM 与 RMS 高潮点检测，严格按需分析（仅在开启卡点时识别）；支持按节拍（每 `1/2/4/8` 拍）、高潮点（每 `1/2/3` 个高潮）、前松后紧与仅打点模式、一键智能进曲点、高潮切点自动叠加转场（闪白光晕/缩放模糊/叠化/黑场）、素材偏短自动微调慢放（最低 0.65x）及时间线手剪尾端磁吸节拍（`±0.10s` + 触感反馈）；**Smart Templates** 升级为「先选音乐 → 按需识别节拍自动算出分镜数量 → 按顺序选素材一键卡点成片」。
+- **全流程横屏专业工作台（Landscape Studio）与播放性能重构**：覆盖 **Develop / Workspace / Export** 三大工作区，配备左上角四点式悬浮毛玻璃 HUD、可单指拖拽调节比例并持久化记忆的分割线（支持磁吸与双击复原）、Workspace 底部集成播控栏与可拖拽分栏导出页；音频波形与节拍标记升级为单次绘制 GPU `Canvas`，叠加连续硬解回放、预热缓存与 640px 快速转场预览，彻底消除时间线播放卡顿。
+- **视频暗房全面重构（LUT/滤镜分离 + GPU 氛围特效 + `T1` 字幕轨）**：5-Tab 独立解耦 `LUT` 与 `滤镜`（12 款创意电影滤镜 + 实时视频帧缩略图 + 自定义视频预设保存/管理）；新增 GPU 氛围特效（黑柔高光 Bloom、胶片颗粒、暗角/防暗角）、可拖拽缩放实时直方图、照片/视频批量复制粘贴调色，以及独立 `T1` 文字/字幕轨（画布实时预览 + CoreText 硬件烧录），并与 macOS Veyo 完成 `bloom`/`grain`/`vignette` 全链路双向同步。
 - **佳能无线监看与蓝牙遥控（Field Monitor）**：新增 CCAPI + PTP/IP 双协议无线图传、DIGIC X `0x9153` 实时 AF 对焦框与合焦锁定、Camera Connect BLE 握手与静默自动重连、BR-E1 GATT 蓝牙遥控、横竖屏自适应监看、实时 LUT / 峰值 / 斑马纹 / 直方图与可点击跳过电影感启动片头。
 - **GPU Metal 液化工作台（Phase 1–3）**：新增 `512×512` 非破坏性液化引擎、手动四笔刷、多人脸 AI 美颜、3-signal 人体识别 + 骨骼对齐胶囊瘦腿/人物蒙版护背景拉长腿/背景防畸变保护，以及「美颜 ↔ 瘦身」双向人物锁定与聚焦跟随，并打通 `.veyopack` 跨端液化同步。
-- **智能选片、灵感模板与统一资源中心**：新增 Leica 风格 1:1 人脸检视、3 档对焦快筛、闭眼检测、路人忽略、本机人物注册、手势滑动快筛与两阶段端侧场景标签预打标；新增 Smart Templates 一键装配时间线、音乐库与统一资源中心（音乐 / LUTs / 照片与视频自定义预设）。
+- **智能选片与统一资源中心（Asset Hub）**：新增 Leica 风格 1:1 人脸检视、3 档对焦快筛、闭眼检测、路人忽略、本机人物注册、手势滑动快筛与两阶段端侧场景标签预打标；内置音乐库与统一资源中心（音乐 / LUTs / 照片与视频自定义预设）。
 
 ### v1.3.0
 *Built-In Pro Camera, Metal Beauty v2 & Multi-Device Sync*

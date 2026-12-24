@@ -343,6 +343,7 @@ public struct HandoffPhotoGrade: Codable, Equatable, Sendable {
     public var pointColor: HandoffPointColor?
     public var maskCount: Int
     public var liquify: PhotoLiquifySettings? = nil
+    public var aiDenoise: PhotoAIDenoiseSettings? = nil
 
     public static func from(_ settings: PhotoGradeSettings) -> HandoffPhotoGrade {
         let activeMaskCount = settings.masks.filter { $0.isEnabled && !$0.adjustments.isDefault }.count
@@ -373,7 +374,8 @@ public struct HandoffPhotoGrade: Codable, Equatable, Sendable {
             colorMixer: settings.colorMixer.isDefault ? nil : .from(settings.colorMixer),
             pointColor: settings.pointColor.isDefault ? nil : .from(settings.pointColor),
             maskCount: activeMaskCount,
-            liquify: settings.liquify.isDefault ? nil : settings.liquify
+            liquify: settings.liquify.isDefault ? nil : settings.liquify,
+            aiDenoise: settings.aiDenoise.isDefault ? nil : settings.aiDenoise
         )
     }
 
@@ -430,6 +432,9 @@ public struct HandoffPhotoGrade: Codable, Equatable, Sendable {
         if let syncedLiquify = liquify {
             settings.liquify = syncedLiquify
         }
+        if let syncedDenoise = aiDenoise {
+            settings.aiDenoise = syncedDenoise
+        }
         return settings
     }
 }
@@ -452,6 +457,7 @@ public struct HandoffVideoGrade: Codable, Equatable, Sendable {
     public var bloom: Double? = nil
     public var grain: Double? = nil
     public var vignette: Double? = nil
+    public var denoise: VideoDenoiseSettings? = nil
 
     public static func from(_ grade: MobileGradeConfiguration) -> HandoffVideoGrade {
         HandoffVideoGrade(
@@ -471,7 +477,8 @@ public struct HandoffVideoGrade: Codable, Equatable, Sendable {
             lookPresetID: grade.hasActiveLook ? grade.lookPresetID : nil,
             bloom: grade.effects.bloom > 0 ? grade.effects.bloom : nil,
             grain: grade.effects.grain > 0 ? grade.effects.grain : nil,
-            vignette: abs(grade.effects.vignette) > 1e-4 ? grade.effects.vignette : nil
+            vignette: abs(grade.effects.vignette) > 1e-4 ? grade.effects.vignette : nil,
+            denoise: grade.denoise.isDefault ? nil : grade.denoise
         )
     }
 }
@@ -612,6 +619,9 @@ extension VeyoHandoffPack {
             grain: incoming.grain ?? 0,
             vignette: incoming.vignette ?? 0
         )
+        if let incomingDenoise = incoming.denoise {
+            next.denoise = incomingDenoise
+        }
         return next
     }
 

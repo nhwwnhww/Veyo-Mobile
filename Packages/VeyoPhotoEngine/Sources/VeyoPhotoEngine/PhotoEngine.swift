@@ -125,6 +125,7 @@ public final class PhotoEngine: @unchecked Sendable {
     private let portraitAnalyzer = PhotoPortraitAnalyzer()
     private let lensCorrectionProcessor = PhotoLensCorrectionProcessor()
     private let liquifyProcessor = PhotoLiquifyProcessor()
+    private let aiDenoiseProcessor = PhotoAIDenoiseProcessor()
     private let clippingOverlayProcessor = PhotoClippingOverlayProcessor()
     private let whiteBalanceSolver = PhotoWhiteBalanceSolver()
 
@@ -744,6 +745,17 @@ public final class PhotoEngine: @unchecked Sendable {
         }
     }
 
+    /// Estimates photo luminance/chroma noise levels on-device and returns recommended AI Denoise parameters.
+    public func estimateNoise(for proxy: PhotoProxyPayload) -> PhotoNoiseAnalysis {
+        autoreleasepool {
+            aiDenoiseProcessor.estimateNoise(
+                in: normalizeOrigin(proxy.proxyCIImage),
+                ciContext: ciContext,
+                isNativeRAW: proxy.decodeMode == .rawFull
+            )
+        }
+    }
+
     public func analyzeAndRecommendAutoStyles(
         for proxy: PhotoProxyPayload,
         hasPortrait: Bool = false,
@@ -832,13 +844,23 @@ public final class PhotoEngine: @unchecked Sendable {
         let baseExtent = base.extent
         var image = base
 
-        // 1. Optical Lens Correction + Global basic adjustments + Tone Curve + HSL Color Mixer + Point Color
+        // 1. Optical Lens Correction + Photo AI Denoise + Global basic adjustments + Tone Curve + HSL + Point Color
         if applyColorAdjustments {
             if !grade.lensCorrection.isDefault {
                 image = lensCorrectionProcessor.apply(
                     to: image,
                     settings: grade.lensCorrection,
                     metadata: lensMetadata
+                )
+            }
+            if grade.aiDenoise.hasActiveEffect {
+                let subjectHint = maskImages[.subject].map { fit($0, to: baseExtent) }
+                image = aiDenoiseProcessor.apply(
+                    to: image,
+                    settings: grade.aiDenoise,
+                    ciContext: ciContext,
+                    subjectMask: subjectHint,
+                    isPreview: isPreview
                 )
             }
             image = applyColorPipeline(

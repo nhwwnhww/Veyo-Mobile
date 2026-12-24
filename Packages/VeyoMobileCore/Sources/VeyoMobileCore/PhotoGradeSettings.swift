@@ -836,6 +836,7 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
     public var presetIntensity: Double
     public var lensCorrection: PhotoLensCorrectionSettings
     public var liquify: PhotoLiquifySettings
+    public var aiDenoise: PhotoAIDenoiseSettings
 
     public static let `default` = PhotoGradeSettings()
 
@@ -866,7 +867,8 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         activePresetID: String? = nil,
         presetIntensity: Double = 1.0,
         lensCorrection: PhotoLensCorrectionSettings = .default,
-        liquify: PhotoLiquifySettings = .default
+        liquify: PhotoLiquifySettings = .default,
+        aiDenoise: PhotoAIDenoiseSettings = .default
     ) {
         self.exposure = exposure
         self.contrast = contrast
@@ -895,6 +897,7 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         self.presetIntensity = min(max(presetIntensity, 0.0), 1.0)
         self.lensCorrection = lensCorrection
         self.liquify = liquify
+        self.aiDenoise = aiDenoise
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -925,6 +928,7 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         case presetIntensity
         case lensCorrection
         case liquify
+        case aiDenoise
     }
 
     public init(from decoder: Decoder) throws {
@@ -960,6 +964,7 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         self.presetIntensity = min(max(rawIntensity, 0.0), 1.0)
         self.lensCorrection = try container.decodeIfPresent(PhotoLensCorrectionSettings.self, forKey: .lensCorrection) ?? .default
         self.liquify = try container.decodeIfPresent(PhotoLiquifySettings.self, forKey: .liquify) ?? .default
+        self.aiDenoise = try container.decodeIfPresent(PhotoAIDenoiseSettings.self, forKey: .aiDenoise) ?? .default
     }
 
     public var hasBasicAdjustments: Bool {
@@ -1010,6 +1015,10 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         !liquify.isDefault
     }
 
+    public var hasAIDenoiseAdjustments: Bool {
+        aiDenoise.hasActiveEffect
+    }
+
     public var isDefault: Bool {
         !hasBasicAdjustments &&
         !hasCropOrRotation &&
@@ -1019,7 +1028,8 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         pointColor.isDefault &&
         !hasAtmosphereAdjustments &&
         !hasLensCorrectionAdjustments &&
-        !hasLiquifyAdjustments
+        !hasLiquifyAdjustments &&
+        !hasAIDenoiseAdjustments
     }
 
     public var isEdited: Bool {
@@ -1122,12 +1132,17 @@ public struct PhotoGradeSettings: Codable, Equatable, Hashable, Sendable {
         liquify.reset()
     }
 
+    public mutating func resetAIDenoise() {
+        aiDenoise.reset()
+    }
+
     public mutating func resetAll() {
         resetColorAndAtmosphere()
         resetCrop()
         resetMasks()
         resetLensCorrection()
         resetLiquify()
+        resetAIDenoise()
     }
 }
 

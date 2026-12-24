@@ -188,6 +188,7 @@ enum VideoDevelopDeckMode: String, CaseIterable, Identifiable {
     case lut
     case filter
     case grade
+    case denoise
     case trim
     case rating
 
@@ -198,6 +199,7 @@ enum VideoDevelopDeckMode: String, CaseIterable, Identifiable {
         case .lut: return "LUT"
         case .filter: return "滤镜"
         case .grade: return "调色"
+        case .denoise: return "降噪"
         case .trim: return "剪辑"
         case .rating: return "评分"
         }
@@ -208,6 +210,7 @@ enum VideoDevelopDeckMode: String, CaseIterable, Identifiable {
         case .lut: return "cube.transparent"
         case .filter: return "camera.filters"
         case .grade: return "slider.horizontal.3"
+        case .denoise: return "sparkles"
         case .trim: return "scissors"
         case .rating: return "star.fill"
         }
@@ -283,6 +286,12 @@ struct GradingControlsDeckView: View {
     let onDeleteCustomVideoPreset: (UUID) -> Void
     let onEnsureVideoFilterThumbnails: () -> Void
     let onOpenSmartGrade: () -> Void
+    var videoNoiseAnalysis: VideoNoiseAnalysis? = nil
+    var isAnalyzingVideoNoise: Bool = false
+    var videoCoreMLSlotStatus: AIDenoiseCoreMLSlotStatus = .unconfigured
+    var onUpdateDenoise: ((inout VideoDenoiseSettings) -> Void) -> Void = { _ in }
+    var onResetDenoise: () -> Void = {}
+    var onAnalyzeVideoNoise: () -> Void = {}
     var isLandscapeInspector: Bool = false
     var externalMode: VideoDevelopDeckMode? = nil
 
@@ -337,6 +346,13 @@ struct GradingControlsDeckView: View {
                 title: "调色",
                 icon: "slider.horizontal.3",
                 isModified: hasGradeChange,
+                isDisabled: !isEnabled
+            ),
+            DevelopToolbarItem(
+                id: VideoDevelopDeckMode.denoise.rawValue,
+                title: "降噪",
+                icon: "sparkles",
+                isModified: grade.denoise.hasActiveEffect,
                 isDisabled: !isEnabled
             ),
             DevelopToolbarItem(
@@ -470,6 +486,16 @@ struct GradingControlsDeckView: View {
                                             .foregroundStyle(!grade.effects.isDefault ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
                                     }
                                     .disabled(!isEnabled || grade.effects.isDefault)
+                                } else if activeMode == .denoise {
+                                    Button {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        onResetDenoise()
+                                    } label: {
+                                        Label("重置降噪", systemImage: "arrow.counterclockwise")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(grade.denoise.hasActiveEffect ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                                    }
+                                    .disabled(!isEnabled || !grade.denoise.hasActiveEffect)
                                 } else if activeMode == .trim {
                                     Button {
                                         onResetTrimRange()
@@ -552,6 +578,9 @@ struct GradingControlsDeckView: View {
                 .transition(.opacity)
         case .grade:
             videoGradingContent
+                .transition(.opacity)
+        case .denoise:
+            videoDenoiseContent
                 .transition(.opacity)
         case .trim:
             let bounds = grade.trimRange.resolved(forDuration: durationSeconds)
@@ -1235,6 +1264,143 @@ struct GradingControlsDeckView: View {
                 showsTicks: false
             )
         }
+    }
+
+    private var videoDenoiseContent: some View {
+        let denoise = grade.denoise
+        return VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onUpdateDenoise { d in
+                        d.isEnabled.toggle()
+                        if d.isEnabled && d.strength <= 0.1 {
+                            d.strength = 35.0
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: denoise.isEnabled ? "sparkles" : "sparkle")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(denoise.isEnabled ? "AI 降噪已开启" : "开启 AI 降噪")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(denoise.isEnabled ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(denoise.isEnabled ? VeyoTheme.accent : VeyoTheme.controlSurface, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!isEnabled)
+
+                Button {
+                    onAnalyzeVideoNoise()
+                } label: {
+                    HStack(spacing: 5) {
+                        if isAnalyzingVideoNoise {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(VeyoTheme.accent)
+                        } else {
+                            Image(systemName: "wand.and.stars")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        Text(isAnalyzingVideoNoise ? "评估中…" : "AI 帧噪点评估")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(VeyoTheme.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(VeyoTheme.controlSurface, in: Capsule())
+                    .overlay(Capsule().stroke(VeyoTheme.accent.opacity(0.45), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(!isEnabled || isAnalyzingVideoNoise)
+
+                Spacer(minLength: 4)
+
+                Text(videoCoreMLSlotStatus.isReady ? videoCoreMLSlotStatus.badgeText : "GPU 实时")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.textSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(VeyoTheme.controlSurface, in: Capsule())
+            }
+
+            if let analysis = videoNoiseAnalysis {
+                HStack(spacing: 8) {
+                    Text("噪点等级：\(analysis.severityLabel)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.accent)
+                    Spacer(minLength: 4)
+                    Text(String(format: "亮度 %.0f · 彩噪 %.0f", analysis.lumaNoiseScore, analysis.chromaNoiseScore))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            videoEffectSliderRow(
+                title: "空域降噪",
+                icon: "sparkles",
+                valueText: String(format: "%.0f", denoise.strength),
+                isModified: denoise.isEnabled && denoise.strength > 0.5,
+                value: Binding(
+                    get: { denoise.strength },
+                    set: { val in
+                        onUpdateDenoise { d in
+                            d.strength = val
+                            if val > 0.5 && !d.isEnabled { d.isEnabled = true }
+                        }
+                    }
+                ),
+                range: 0...100,
+                step: 1
+            )
+
+            videoEffectSliderRow(
+                title: "时域防闪烁",
+                icon: "film.stack",
+                valueText: String(format: "%.0f", denoise.temporalStrength),
+                isModified: denoise.isEnabled && abs(denoise.temporalStrength - 50.0) > 0.5,
+                value: Binding(
+                    get: { denoise.temporalStrength },
+                    set: { val in onUpdateDenoise { $0.temporalStrength = val } }
+                ),
+                range: 0...100,
+                step: 1
+            )
+
+            videoEffectSliderRow(
+                title: "彩噪抑制",
+                icon: "paintpalette",
+                valueText: String(format: "%.0f", denoise.chromaStrength),
+                isModified: denoise.isEnabled && abs(denoise.chromaStrength - 50.0) > 0.5,
+                value: Binding(
+                    get: { denoise.chromaStrength },
+                    set: { val in onUpdateDenoise { $0.chromaStrength = val } }
+                ),
+                range: 0...100,
+                step: 1
+            )
+
+            videoEffectSliderRow(
+                title: "细节保留",
+                icon: "viewfinder",
+                valueText: String(format: "%.0f", denoise.detailPreservation),
+                isModified: denoise.isEnabled && abs(denoise.detailPreservation - 65.0) > 0.5,
+                value: Binding(
+                    get: { denoise.detailPreservation },
+                    set: { val in onUpdateDenoise { $0.detailPreservation = val } }
+                ),
+                range: 0...100,
+                step: 1
+            )
+        }
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1.0 : 0.45)
     }
 
     private var videoBasicGradingContent: some View {

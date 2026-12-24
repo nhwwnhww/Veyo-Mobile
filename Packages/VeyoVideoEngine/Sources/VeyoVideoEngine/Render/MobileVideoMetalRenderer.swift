@@ -9,6 +9,35 @@ import QuartzCore
 import simd
 import VeyoMobileCore
 
+/// Reserved CoreML video AI denoise plugin protocol (for future neural video denoise weights).
+public protocol VideoAIDenoiseModelProvider: Sendable {
+    var modelDisplayName: String { get }
+    func denoiseFrame(_ pixelBuffer: CVPixelBuffer, settings: VideoDenoiseSettings) -> CVPixelBuffer?
+}
+
+/// Global registry for optional external CoreML video AI denoise models.
+public final class VideoAIDenoiseModelRegistry: @unchecked Sendable {
+    public static let shared = VideoAIDenoiseModelRegistry()
+    private let lock = OSAllocatedUnfairLock<any VideoAIDenoiseModelProvider?>(initialState: nil)
+
+    private init() {}
+
+    public func register(_ provider: (any VideoAIDenoiseModelProvider)?) {
+        lock.withLockUnchecked { $0 = provider }
+    }
+
+    public var activeProvider: (any VideoAIDenoiseModelProvider)? {
+        lock.withLockUnchecked { $0 }
+    }
+
+    public var slotStatus: AIDenoiseCoreMLSlotStatus {
+        if let provider = activeProvider {
+            return AIDenoiseCoreMLSlotStatus(isInstalled: true, modelName: provider.modelDisplayName)
+        }
+        return .notInstalled
+    }
+}
+
 /// Zero-copy iOS Metal video grading and `MTKView` presentation renderer.
 /// Uses `CVMetalTextureCache` for zero-copy 10-bit YCbCr input binding and `.rgba16Float`
 /// intermediate textures for live 60fps grading + Display P3 OLED output.
@@ -37,6 +66,8 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         public static let hasPointColor              = GradingFlags(rawValue: 1 << 12)
         public static let visualizePointColorRange = GradingFlags(rawValue: 1 << 13)
         public static let hasEffects                 = GradingFlags(rawValue: 1 << 14)
+        public static let hasDenoise                 = GradingFlags(rawValue: 1 << 15)
+        public static let hasPrevFrame               = GradingFlags(rawValue: 1 << 16)
     }
 
     private typealias Float4x8Tuple = (
@@ -55,6 +86,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         var primaryBasic3: SIMD4<Float>
         var lutDomainMin: SIMD4<Float>
         var lutDomainMax: SIMD4<Float>
+        var denoiseParams: SIMD4<Float>
         var flags: UInt32
         var rotationQuarterTurns: UInt32
         var isMirrored: UInt32
@@ -259,12 +291,15 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
     private let renderQueue = DispatchQueue(label: "com.veyo.mobile.metal", qos: .userInteractive)
     private var textureCache: CVMetalTextureCache?
     private let dummyChromaTexture: MTLTexture
+    private let dummyPrevFrameTexture: MTLTexture
     private let lutCache: MetalLUTTextureCache
     private let liveToneCurveCache: ToneCurveTextureCache
     private let exportToneCurveCache: ToneCurveTextureCache
 
     /// Owned by main thread (`MTKViewDelegate` `draw(in:)`).
     private var gradedTexture: MTLTexture?
+    private var prevGradedTexture: MTLTexture?
+    private var lastTemporalPTS: CMTime = .invalid
     private var drawFrameCounter: Int = 0
     private var customLUTRetryCount: Int = 0
     private weak var attachedView: MTKView?
@@ -278,6 +313,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         self.commandQueue = queue
         self.shaderLibrary = try MobileShaderLibrary.shared(for: device)
         self.dummyChromaTexture = try Self.makeDummyChromaTexture(device: device)
+        self.dummyPrevFrameTexture = try Self.makeDummyPrevFrameTexture(device: device)
         self.lutCache = try MetalLUTTextureCache(device: device)
         self.liveToneCurveCache = try ToneCurveTextureCache(device: device)
         self.exportToneCurveCache = try ToneCurveTextureCache(device: device)
@@ -581,10 +617,134 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         requestRedraw()
     }
 
+    /// Estimates luminance and chroma noise on the currently displayed video frame using a
+    /// 3x3 Laplacian MAD estimator and returns recommended Video AI Denoise settings.
+    public func analyzeCurrentFrameNoise() -> VideoNoiseAnalysis? {
+        let snapshot = stateLock.withLockUnchecked { $0 }
+        guard let pixelBuffer = snapshot.lastPixelBuffer else { return nil }
+        let srcW = CVPixelBufferGetWidth(pixelBuffer)
+        let srcH = CVPixelBufferGetHeight(pixelBuffer)
+        let outDims = snapshot.orientation.displayDimensions(forWidth: srcW, height: srcH)
+        let fullW = max(1, outDims.width)
+        let fullH = max(1, outDims.height)
+        let longEdge = max(fullW, fullH)
+        let scale = min(1.0, 320.0 / Double(longEdge))
+        let width = max(8, Int((Double(fullW) * scale).rounded()) & ~1)
+        let height = max(8, Int((Double(fullH) * scale).rounded()) & ~1)
+
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferMetalCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+        ]
+        var outPB: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            attrs as CFDictionary,
+            &outPB
+        )
+        guard status == kCVReturnSuccess, let outPB else { return nil }
+
+        var probeGrade = snapshot.grade
+        probeGrade.denoise = .default
+        do {
+            try renderPixelBuffer(
+                pixelBuffer,
+                into: outPB,
+                outputMetalFormat: .bgra8Unorm,
+                grade: probeGrade,
+                orientation: snapshot.orientation,
+                clampUnormOutput: true
+            )
+        } catch {
+            return nil
+        }
+
+        CVPixelBufferLockBaseAddress(outPB, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(outPB, .readOnly) }
+        guard let baseAddress = CVPixelBufferGetBaseAddress(outPB) else { return nil }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(outPB)
+        let ptr = baseAddress.assumingMemoryBound(to: UInt8.self)
+
+        var lumaRes: [Double] = []
+        var chromaRes: [Double] = []
+        lumaRes.reserveCapacity((width / 2) * (height / 2))
+        chromaRes.reserveCapacity((width / 2) * (height / 2))
+
+        @inline(__always) func sampleYCC(_ x: Int, _ y: Int) -> (Double, Double, Double) {
+            let off = y * bytesPerRow + x * 4
+            let b = Double(ptr[off + 0]) / 255.0
+            let g = Double(ptr[off + 1]) / 255.0
+            let r = Double(ptr[off + 2]) / 255.0
+            let yv = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            return (yv, b - yv, r - yv)
+        }
+
+        for y in stride(from: 1, to: height - 1, by: 2) {
+            for x in stride(from: 1, to: width - 1, by: 2) {
+                let c = sampleYCC(x, y)
+                let l = sampleYCC(x - 1, y)
+                let r = sampleYCC(x + 1, y)
+                let u = sampleYCC(x, y - 1)
+                let d = sampleYCC(x, y + 1)
+                let edge = abs(l.0 - r.0) + abs(u.0 - d.0)
+                if edge > 0.18 { continue }
+                let lapY = abs(4.0 * c.0 - l.0 - r.0 - u.0 - d.0)
+                let lapCb = abs(4.0 * c.1 - l.1 - r.1 - u.1 - d.1)
+                let lapCr = abs(4.0 * c.2 - l.2 - r.2 - u.2 - d.2)
+                lumaRes.append(lapY)
+                chromaRes.append(0.5 * (lapCb + lapCr))
+            }
+        }
+
+        guard !lumaRes.isEmpty else {
+            let fallback = VideoDenoiseSettings(isEnabled: true, strength: 30, temporalStrength: 28, chromaSuppression: 45, detailPreservation: 65)
+            return VideoNoiseAnalysis(estimatedNoiseLevel: 0.22, lumaNoiseSigma: 0.012, chromaNoiseSigma: 0.014, recommendedSettings: fallback)
+        }
+        lumaRes.sort()
+        chromaRes.sort()
+        let medY = lumaRes[lumaRes.count / 2]
+        let medC = chromaRes[chromaRes.count / 2]
+        let sigmaY = (medY / 0.6745) / sqrt(20.0)
+        let sigmaC = (medC / 0.6745) / sqrt(20.0)
+        let normalized = min(max((sigmaY * 0.68 + sigmaC * 0.32) / 0.055, 0.0), 1.0)
+
+        let recStrength = (18.0 + normalized * 56.0).rounded()
+        let recTemporal = (16.0 + normalized * 54.0).rounded()
+        let recChroma = (28.0 + min(1.0, sigmaC / 0.045) * 58.0).rounded()
+        let recDetail = (78.0 - normalized * 30.0).rounded()
+
+        let recommended = VideoDenoiseSettings(
+            isEnabled: true,
+            strength: recStrength,
+            temporalStrength: recTemporal,
+            chromaSuppression: recChroma,
+            detailPreservation: recDetail,
+            engineMode: snapshot.grade.denoise.engineMode
+        )
+        return VideoNoiseAnalysis(
+            estimatedNoiseLevel: normalized,
+            lumaNoiseSigma: sigmaY,
+            chromaNoiseSigma: sigmaC,
+            recommendedSettings: recommended
+        )
+    }
+
     public func clearFrameAndFlushCache() {
         stateLock.withLockUnchecked { state in
             state.lastPixelBuffer = nil
             state.lastPresentationTime = .invalid
+        }
+        if Thread.isMainThread {
+            prevGradedTexture = nil
+            lastTemporalPTS = .invalid
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.prevGradedTexture = nil
+                self?.lastTemporalPTS = .invalid
+            }
         }
         if let cache = textureCache {
             CVMetalTextureCacheFlush(cache, 0)
@@ -649,6 +809,21 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
             retainedObjects = bound.retained
             let outDims = snapshot.orientation.displayDimensions(forWidth: bound.srcWidth, height: bound.srcHeight)
             if let graded = ensureGradedTexture(width: outDims.width, height: outDims.height) {
+                let wantsTemporal = snapshot.grade.denoise.isActive
+                    && snapshot.grade.denoise.temporalStrength > 0.001
+                    && !snapshot.isBypassingGrading
+                let curPTS = snapshot.lastPresentationTime
+                let isSequentialAdvance: Bool = {
+                    guard curPTS.isValid, lastTemporalPTS.isValid else { return false }
+                    let delta = abs(CMTimeGetSeconds(curPTS) - CMTimeGetSeconds(lastTemporalPTS))
+                    return delta > 0.001 && delta < 0.25
+                }()
+                let canUsePrevFrame = wantsTemporal
+                    && isSequentialAdvance
+                    && prevGradedTexture != nil
+                    && prevGradedTexture?.width == outDims.width
+                    && prevGradedTexture?.height == outDims.height
+
                 var prepared = makeGradingUniforms(
                     pixelBuffer: pixelBuffer,
                     descriptor: descriptor,
@@ -658,6 +833,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
                     clampUnormOutput: false,
                     visualizePointColorRange: snapshot.isVisualizingPointColorRange,
                     selectedPointColorIndex: snapshot.selectedPointColorIndex,
+                    hasPrevFrame: canUsePrevFrame,
                     frameSeed: UInt32(truncatingIfNeeded: drawFrameCounter),
                     toneCurveCache: liveToneCurveCache
                 )
@@ -680,6 +856,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
                     chromaTexture: bound.chromaTexture,
                     lutTexture: prepared.lutTexture,
                     toneCurveTexture: prepared.toneCurveTexture,
+                    prevGradedTexture: canUsePrevFrame ? (prevGradedTexture ?? dummyPrevFrameTexture) : dummyPrevFrameTexture,
                     outputTexture: graded,
                     uniforms: &prepared.uniforms
                 )
@@ -691,6 +868,19 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
                     contentAspect: aspect,
                     backgroundGray: snapshot.backgroundGray
                 )
+                if wantsTemporal && curPTS.isValid {
+                    let ptsChanged = !lastTemporalPTS.isValid || abs(CMTimeGetSeconds(curPTS) - CMTimeGetSeconds(lastTemporalPTS)) > 0.0005
+                    if ptsChanged {
+                        let nextPrev = ensurePrevGradedTexture(width: outDims.width, height: outDims.height)
+                        if let nextPrev {
+                            prevGradedTexture = graded
+                            gradedTexture = nextPrev
+                        }
+                        lastTemporalPTS = curPTS
+                    }
+                } else if !wantsTemporal {
+                    lastTemporalPTS = .invalid
+                }
             } else {
                 encodeClearPass(commandBuffer: commandBuffer, targetTexture: drawable.texture, backgroundGray: snapshot.backgroundGray)
             }
@@ -768,6 +958,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
                 chromaTexture: bound.chromaTexture,
                 lutTexture: prepared.lutTexture,
                 toneCurveTexture: prepared.toneCurveTexture,
+                prevGradedTexture: dummyPrevFrameTexture,
                 outputTexture: outTexture,
                 uniforms: &prepared.uniforms
             )
@@ -848,6 +1039,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
                 chromaTexture: bound.chromaTexture,
                 lutTexture: prepared.lutTexture,
                 toneCurveTexture: prepared.toneCurveTexture,
+                prevGradedTexture: self.dummyPrevFrameTexture,
                 outputTexture: outMTL,
                 uniforms: &prepared.uniforms
             )
@@ -969,6 +1161,26 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         return created
     }
 
+    private func ensurePrevGradedTexture(width: Int, height: Int) -> MTLTexture? {
+        let safeW = max(1, width)
+        let safeH = max(1, height)
+        if let existing = prevGradedTexture, existing.width == safeW, existing.height == safeH {
+            return existing
+        }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: safeW,
+            height: safeH,
+            mipmapped: false
+        )
+        desc.usage = [.shaderRead, .shaderWrite]
+        desc.storageMode = .private
+        let created = device.makeTexture(descriptor: desc)
+        created?.label = "VeyoMobile.PrevGradedFrame"
+        prevGradedTexture = created
+        return created
+    }
+
     private func makeGradingUniforms(
         pixelBuffer: CVPixelBuffer,
         descriptor: VideoPixelFormatDescriptor,
@@ -978,6 +1190,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         clampUnormOutput: Bool,
         visualizePointColorRange: Bool,
         selectedPointColorIndex: Int32,
+        hasPrevFrame: Bool = false,
         frameSeed: UInt32 = 1,
         toneCurveCache: ToneCurveTextureCache
     ) -> (uniforms: MobileGradingUniforms, lutTexture: MTLTexture, toneCurveTexture: MTLTexture) {
@@ -992,8 +1205,9 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         let activeSwatches = Array(grade.pointColor.swatches.prefix(PhotoPointColorSettings.maxSwatches))
         let hasPointColor = grade.pointColor.isEnabled && !activeSwatches.isEmpty && !grade.pointColor.isDefault
         let hasEffects = !grade.effects.isDefault
+        let hasDenoise = grade.denoise.isActive
         let shouldVisualizeRange = visualizePointColorRange && !activeSwatches.isEmpty && !bypassGrading
-        let hasAnyColorOp = hasBasic || hasActiveLook || hasToneCurve || hasColorMixer || hasPointColor || hasEffects || shouldVisualizeRange
+        let hasAnyColorOp = hasBasic || hasActiveLook || hasToneCurve || hasColorMixer || hasPointColor || hasEffects || hasDenoise || shouldVisualizeRange
 
         var flags: GradingFlags = []
         if descriptor.isRGBA {
@@ -1037,6 +1251,12 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         }
         if hasEffects {
             flags.insert(.hasEffects)
+        }
+        if hasDenoise {
+            flags.insert(.hasDenoise)
+            if hasPrevFrame && grade.denoise.temporalStrength > 0.001 {
+                flags.insert(.hasPrevFrame)
+            }
         }
         if shouldVisualizeRange {
             flags.insert(.visualizePointColorRange)
@@ -1157,6 +1377,13 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
             shiftVec(at: 4), shiftVec(at: 5), shiftVec(at: 6), shiftVec(at: 7)
         )
 
+        let denoiseParams = SIMD4<Float>(
+            Float(min(max(grade.denoise.strength / 100.0, 0.0), 1.0)),
+            Float(min(max(grade.denoise.temporalStrength / 100.0, 0.0), 1.0)),
+            Float(min(max(grade.denoise.chromaSuppression / 100.0, 0.0), 1.0)),
+            Float(min(max(grade.denoise.detailPreservation / 100.0, 0.0), 1.0))
+        )
+
         let uniforms = MobileGradingUniforms(
             ycbcrToRGB: ycbcrToRGB,
             gamutMatrix: gamutMatrix,
@@ -1168,6 +1395,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
             primaryBasic3: primaryBasic3,
             lutDomainMin: SIMD4<Float>(domainMin.x, domainMin.y, domainMin.z, intensity),
             lutDomainMax: SIMD4<Float>(domainMax.x, domainMax.y, domainMax.z, 0),
+            denoiseParams: denoiseParams,
             flags: flags.rawValue,
             rotationQuarterTurns: UInt32(orientation.quarterTurns),
             isMirrored: orientation.isMirrored ? 1 : 0,
@@ -1194,6 +1422,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         chromaTexture: MTLTexture,
         lutTexture: MTLTexture,
         toneCurveTexture: MTLTexture,
+        prevGradedTexture: MTLTexture,
         outputTexture: MTLTexture,
         uniforms: inout MobileGradingUniforms
     ) {
@@ -1205,6 +1434,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         encoder.setTexture(outputTexture, index: 2)
         encoder.setTexture(lutTexture, index: 3)
         encoder.setTexture(toneCurveTexture, index: 4)
+        encoder.setTexture(prevGradedTexture, index: 5)
         encoder.setBytes(&uniforms, length: MemoryLayout<MobileGradingUniforms>.stride, index: 0)
 
         let threadsPerGroup = MTLSize(
@@ -1318,6 +1548,27 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
             mipmapLevel: 0,
             withBytes: &zeroPixel,
             bytesPerRow: MemoryLayout<UInt16>.stride * 2
+        )
+        return texture
+    }
+
+    private static func makeDummyPrevFrameTexture(device: MTLDevice) throws -> MTLTexture {
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: 1,
+            height: 1,
+            mipmapped: false
+        )
+        desc.usage = [.shaderRead]
+        guard let texture = device.makeTexture(descriptor: desc) else {
+            throw VideoEngineError.pipelineCreationFailed("Failed to allocate dummy temporal denoise texture.")
+        }
+        var zeroPixel: [UInt16] = [0, 0, 0, 0x3C00]
+        texture.replace(
+            region: MTLRegionMake2D(0, 0, 1, 1),
+            mipmapLevel: 0,
+            withBytes: &zeroPixel,
+            bytesPerRow: MemoryLayout<UInt16>.stride * 4
         )
         return texture
     }

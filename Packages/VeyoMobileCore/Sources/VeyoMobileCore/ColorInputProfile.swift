@@ -165,6 +165,7 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
     public var colorMixer: PhotoColorMixerSettings
     public var pointColor: PhotoPointColorSettings
     public var effects: VideoEffectsSettings
+    public var denoise: VideoDenoiseSettings
     public var trimRange: VideoTrimRange
 
     public static let `default` = MobileGradeConfiguration()
@@ -182,6 +183,7 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
             && (!colorMixer.isEnabled || colorMixer.isDefault)
             && (!pointColor.isEnabled || pointColor.isDefault)
             && effects.isDefault
+            && denoise.isDefault
             && trimRange.isDefault
     }
 
@@ -199,6 +201,7 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
         colorMixer: PhotoColorMixerSettings = .default,
         pointColor: PhotoPointColorSettings = .default,
         effects: VideoEffectsSettings = .default,
+        denoise: VideoDenoiseSettings = .default,
         trimRange: VideoTrimRange = .full
     ) {
         self.inputProfile = inputProfile
@@ -210,6 +213,7 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
         self.colorMixer = colorMixer
         self.pointColor = pointColor
         self.effects = effects
+        self.denoise = denoise
         self.trimRange = trimRange
     }
 
@@ -223,6 +227,7 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
         case colorMixer
         case pointColor
         case effects
+        case denoise
         case trimRange
     }
 
@@ -239,6 +244,7 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
         self.colorMixer = try container.decodeIfPresent(PhotoColorMixerSettings.self, forKey: .colorMixer) ?? .default
         self.pointColor = try container.decodeIfPresent(PhotoPointColorSettings.self, forKey: .pointColor) ?? .default
         self.effects = try container.decodeIfPresent(VideoEffectsSettings.self, forKey: .effects) ?? .default
+        self.denoise = try container.decodeIfPresent(VideoDenoiseSettings.self, forKey: .denoise) ?? .default
         self.trimRange = try container.decodeIfPresent(VideoTrimRange.self, forKey: .trimRange) ?? .full
     }
 

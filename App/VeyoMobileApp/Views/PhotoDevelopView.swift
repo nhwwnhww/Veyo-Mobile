@@ -9,6 +9,7 @@ struct PhotoDevelopView: View {
 
     private enum PhotoDeckMode: String, CaseIterable, Identifiable {
         case grade
+        case denoise
         case presets
         case rating
         case crop
@@ -20,6 +21,7 @@ struct PhotoDevelopView: View {
         var title: String {
             switch self {
             case .grade: return "调色"
+            case .denoise: return "降噪"
             case .crop: return "裁切"
             case .mask: return "遮罩"
             case .optics: return "镜头"
@@ -31,6 +33,7 @@ struct PhotoDevelopView: View {
         var icon: String {
             switch self {
             case .grade: return "slider.horizontal.3"
+            case .denoise: return "sparkles"
             case .crop: return "crop.rotate"
             case .mask: return "wand.and.stars"
             case .optics: return "camera.aperture"
@@ -1020,6 +1023,13 @@ struct PhotoDevelopView: View {
             .font(.caption2.weight(.medium))
             .foregroundStyle(viewModel.photoGrade.hasLensCorrectionAdjustments ? VeyoTheme.destructive : VeyoTheme.textMuted)
             .disabled(!isEditingAvailable || !viewModel.photoGrade.hasLensCorrectionAdjustments)
+        } else if activeDeckMode == .denoise {
+            Button("重置降噪") {
+                viewModel.resetPhotoAIDenoise()
+            }
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(viewModel.photoGrade.hasAIDenoiseAdjustments ? VeyoTheme.destructive : VeyoTheme.textMuted)
+            .disabled(!isEditingAvailable || !viewModel.photoGrade.hasAIDenoiseAdjustments)
         }
     }
 
@@ -1107,6 +1117,11 @@ struct PhotoDevelopView: View {
                 .disabled(!isEditingAvailable)
                 .opacity(isEditingAvailable ? 1.0 : 0.45)
                 .transition(.opacity)
+        case .denoise:
+            denoiseToolbar
+                .disabled(!isEditingAvailable)
+                .opacity(isEditingAvailable ? 1.0 : 0.45)
+                .transition(.opacity)
         case .optics:
             opticsToolbar
                 .disabled(!isEditingAvailable)
@@ -1174,6 +1189,13 @@ struct PhotoDevelopView: View {
                 title: "液化",
                 icon: "waveform.path",
                 isModified: viewModel.photoGrade.hasLiquifyAdjustments,
+                isDisabled: !isEditingAvailable
+            ),
+            DevelopToolbarItem(
+                id: PhotoDeckMode.denoise.rawValue,
+                title: "降噪",
+                icon: "sparkles",
+                isModified: viewModel.photoGrade.hasAIDenoiseAdjustments,
                 isDisabled: !isEditingAvailable
             ),
             DevelopToolbarItem(
@@ -2609,6 +2631,183 @@ struct PhotoDevelopView: View {
                 value: Binding(
                     get: { viewModel.photoGrade.lensCorrection.value(for: viewModel.selectedPhotoLensParameter) },
                     set: { viewModel.updateSelectedPhotoLensParameterValue($0) }
+                ),
+                range: param.range,
+                step: param.step,
+                onEditingChanged: { editing in
+                    if !editing {
+                        viewModel.commitPhotoParameterEdit()
+                    }
+                }
+            )
+        }
+    }
+
+    private var denoiseToolbar: some View {
+        let settings = viewModel.photoGrade.aiDenoise
+        let param = viewModel.selectedPhotoAIDenoiseParameter
+        let currentValue = settings.value(for: param)
+        let slotStatus = viewModel.photoAIDenoiseCoreMLSlotStatus
+
+        return VStack(spacing: 10) {
+            // Row 1: Enable toggle + One-tap AI Noise Analysis + CoreML slot badge
+            HStack(spacing: 8) {
+                Button {
+                    viewModel.togglePhotoAIDenoise()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: settings.isEnabled ? "sparkles" : "sparkle")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(settings.isEnabled ? "AI 降噪已开启" : "开启 AI 降噪")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(settings.isEnabled ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(settings.isEnabled ? VeyoTheme.accent : VeyoTheme.controlSurface, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    viewModel.analyzeActivePhotoNoise()
+                } label: {
+                    HStack(spacing: 5) {
+                        if viewModel.isAnalyzingPhotoNoise {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(VeyoTheme.accent)
+                        } else {
+                            Image(systemName: "wand.and.stars")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        Text(viewModel.isAnalyzingPhotoNoise ? "评估中…" : "AI 噪点评估")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(VeyoTheme.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(VeyoTheme.controlSurface, in: Capsule())
+                    .overlay(Capsule().stroke(VeyoTheme.accent.opacity(0.45), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(viewModel.isAnalyzingPhotoNoise)
+
+                Spacer(minLength: 4)
+
+                // Engine selector menu (GPU / CoreML plugin slot)
+                Menu {
+                    ForEach(AIDenoiseEngineMode.allCases) { mode in
+                        Button {
+                            viewModel.setPhotoAIDenoiseEngineMode(mode)
+                        } label: {
+                            if settings.engineMode == mode {
+                                Label(mode.title, systemImage: "checkmark")
+                            } else {
+                                Text(mode.title)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(settings.engineMode.shortBadge)
+                            .font(.caption2.weight(.semibold))
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundStyle(VeyoTheme.textSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(VeyoTheme.controlSurface, in: Capsule())
+                }
+            }
+
+            // Optional noise analysis summary or CoreML slot hint
+            if let analysis = viewModel.photoNoiseAnalysis {
+                HStack(spacing: 8) {
+                    Text("噪点等级：\(analysis.severityLabel)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.accent)
+                    Spacer(minLength: 4)
+                    Text(String(format: "亮度 %.0f · 彩噪 %.0f · 暗部 %.1fx", analysis.lumaNoiseScore, analysis.chromaNoiseScore, analysis.shadowNoiseRatio))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            } else if settings.engineMode == .coreML && !slotStatus.isReady {
+                HStack(spacing: 6) {
+                    Image(systemName: "cpu")
+                        .font(.caption2)
+                        .foregroundStyle(VeyoTheme.accent)
+                    Text(slotStatus.detailText)
+                        .font(.caption2)
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            // Row 2: Parameter pills
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(PhotoAIDenoiseParameter.allCases) { item in
+                        let selected = item == param
+                        let itemValue = settings.value(for: item)
+                        let modified = abs(itemValue - item.defaultValue) > 0.01
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            viewModel.selectedPhotoAIDenoiseParameter = item
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: item.systemImage)
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text(item.title)
+                                    .font(.caption.weight(.semibold))
+                                if modified {
+                                    Circle()
+                                        .fill(selected ? VeyoTheme.onActivePill : VeyoTheme.accent)
+                                        .frame(width: 4, height: 4)
+                                }
+                            }
+                            .foregroundStyle(selected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                selected ? VeyoTheme.activePill : VeyoTheme.controlSurface,
+                                in: Capsule()
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // Row 3: Active parameter readout + reset + precision slider
+            HStack(spacing: 8) {
+                Text(param.title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.textPrimary)
+                Text(param.formattedValue(currentValue))
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(VeyoTheme.accent)
+                Spacer()
+                if abs(currentValue - param.defaultValue) > 0.01 {
+                    Button("重置此项") {
+                        viewModel.resetSelectedPhotoAIDenoiseParameter()
+                    }
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(VeyoTheme.textSecondary)
+                }
+            }
+
+            VeyoPrecisionSlider(
+                value: Binding(
+                    get: { currentValue },
+                    set: { viewModel.updateSelectedPhotoAIDenoiseParameterValue($0) }
                 ),
                 range: param.range,
                 step: param.step,

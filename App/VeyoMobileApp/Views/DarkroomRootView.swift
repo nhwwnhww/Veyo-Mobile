@@ -331,6 +331,13 @@ struct DarkroomRootView: View {
                 isDisabled: !isEnabled
             ),
             DevelopToolbarItem(
+                id: VideoDevelopDeckMode.denoise.rawValue,
+                title: "降噪",
+                icon: "sparkles",
+                isModified: viewModel.grade.denoise.hasActiveEffect,
+                isDisabled: !isEnabled
+            ),
+            DevelopToolbarItem(
                 id: VideoDevelopDeckMode.trim.rawValue,
                 title: "剪辑",
                 icon: "scissors",
@@ -390,6 +397,15 @@ struct DarkroomRootView: View {
                 .foregroundStyle(changed ? VeyoTheme.accent : VeyoTheme.textMuted)
                 .disabled(!isEnabled || !changed)
             }
+        case .denoise:
+            let changed = viewModel.grade.denoise.hasActiveEffect
+            Button("重置降噪") {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                viewModel.resetVideoDenoise()
+            }
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(changed ? VeyoTheme.accent : VeyoTheme.textMuted)
+            .disabled(!isEnabled || !changed)
         case .trim:
             let trimmed = viewModel.grade.trimRange.isTrimmed(forDuration: viewModel.durationSeconds)
             Button("重置剪辑") {
@@ -618,6 +634,12 @@ struct DarkroomRootView: View {
             onDeleteCustomVideoPreset: { viewModel.deleteUserVideoPreset(id: $0) },
             onEnsureVideoFilterThumbnails: { viewModel.generateVideoFilterThumbnailsIfNeeded() },
             onOpenSmartGrade: { viewModel.openVideoSmartGradeSheet() },
+            videoNoiseAnalysis: viewModel.videoNoiseAnalysis,
+            isAnalyzingVideoNoise: viewModel.isAnalyzingVideoNoise,
+            videoCoreMLSlotStatus: viewModel.videoAIDenoiseCoreMLSlotStatus,
+            onUpdateDenoise: { viewModel.updateVideoDenoise($0) },
+            onResetDenoise: { viewModel.resetVideoDenoise() },
+            onAnalyzeVideoNoise: { viewModel.analyzeActiveVideoNoise() },
             isLandscapeInspector: isLandscapeInspector,
             externalMode: isLandscapeInspector ? videoLandscapeDeckMode : nil
         )

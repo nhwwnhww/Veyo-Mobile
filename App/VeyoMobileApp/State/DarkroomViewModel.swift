@@ -155,6 +155,11 @@ public final class DarkroomViewModel {
     public var photoGrade: PhotoGradeSettings = .default
     public var selectedPhotoParameter: PhotoGradeParameter = .exposure
     public var selectedPhotoLensParameter: PhotoLensParameter = .distortion
+    public var selectedPhotoAIDenoiseParameter: PhotoAIDenoiseParameter = .strength
+    public var photoNoiseAnalysis: PhotoNoiseAnalysis? = nil
+    public var isAnalyzingPhotoNoise: Bool = false
+    public var videoNoiseAnalysis: VideoNoiseAnalysis? = nil
+    public var isAnalyzingVideoNoise: Bool = false
     public var selectedGradeSubTab: PhotoGradeSubTab = .basic
     public var selectedCurveChannel: ToneCurveChannel = .rgb
     public var selectedHSLBand: HSLColorBand = .red
@@ -896,6 +901,10 @@ public final class DarkroomViewModel {
         activeDevelopLoadTask = nil
         presetThumbTask?.cancel()
         presetThumbTask = nil
+        photoNoiseAnalysis = nil
+        isAnalyzingPhotoNoise = false
+        videoNoiseAnalysis = nil
+        isAnalyzingVideoNoise = false
         trimFilmstripTask?.cancel()
         trimFilmstripTask = nil
         videoTrimFilmstrip.removeAll()
@@ -1561,6 +1570,10 @@ public final class DarkroomViewModel {
         activeClipAvailability = .available
         activeOfflineReason = nil
         grade = .default
+        photoNoiseAnalysis = nil
+        isAnalyzingPhotoNoise = false
+        videoNoiseAnalysis = nil
+        isAnalyzingVideoNoise = false
         selectedVideoPointColorID = nil
         isSamplingVideoPointColor = false
         isVisualizingVideoPointColorRange = false
@@ -1861,6 +1874,10 @@ public final class DarkroomViewModel {
         isMaskOverlayVisible = false
         isSamplingPointColor = false
         isVisualizingPointColorRange = false
+        photoNoiseAnalysis = nil
+        isAnalyzingPhotoNoise = false
+        videoNoiseAnalysis = nil
+        isAnalyzingVideoNoise = false
         clearWhiteBalanceEyedropperState()
         selectedPointColorID = nil
         selectedMaskPointColorID = nil
@@ -3206,6 +3223,57 @@ public final class DarkroomViewModel {
         persistActiveProject()
     }
 
+    public var videoAIDenoiseCoreMLSlotStatus: AIDenoiseCoreMLSlotStatus {
+        VideoAIDenoiseModelRegistry.shared.slotStatus
+    }
+
+    public func updateVideoDenoise(_ update: (inout VideoDenoiseSettings) -> Void) {
+        update(&grade.denoise)
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        renderer?.updateGrade(grade)
+        schedulePersistActiveProject()
+    }
+
+    public func resetVideoDenoise() {
+        grade.denoise = .default
+        videoNoiseAnalysis = nil
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        renderer?.updateGrade(grade)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        persistActiveProject()
+    }
+
+    public func commitVideoDenoise() {
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        persistActiveProject()
+    }
+
+    public func analyzeActiveVideoNoise() {
+        guard activeAssetType == .video, !isAnalyzingVideoNoise, let renderer else { return }
+        isAnalyzingVideoNoise = true
+        let targetClipID = selectedClipID
+        Task { [weak self] in
+            let analysis = await Task.detached(priority: .userInitiated) {
+                renderer.analyzeCurrentFrameNoise()
+            }.value
+            guard let self, self.selectedClipID == targetClipID else { return }
+            self.isAnalyzingVideoNoise = false
+            guard let analysis else {
+                self.showToast("请先播放或定位到有效视频帧")
+                return
+            }
+            self.videoNoiseAnalysis = analysis
+            self.grade.denoise = analysis.recommended
+            if let selectedClipID = self.selectedClipID {
+                self.gradesByClipID[selectedClipID] = self.grade
+            }
+            self.renderer?.updateGrade(self.grade)
+            self.schedulePersistActiveProject()
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            self.showToast("AI 帧噪点评估：\(analysis.severityLabel)")
+        }
+    }
+
     public func setVideoToneCurve(_ curve: ToneCurveSettings) {
         grade.toneCurve = curve
         if let selectedClipID { gradesByClipID[selectedClipID] = grade }
@@ -4436,6 +4504,102 @@ public final class DarkroomViewModel {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         refreshPhotoPreview()
         schedulePersistActiveProject()
+    }
+
+    public var photoAIDenoiseCoreMLSlotStatus: AIDenoiseCoreMLSlotStatus {
+        PhotoAIDenoiseModelRegistry.shared.slotStatus
+    }
+
+    public func togglePhotoAIDenoise() {
+        photoGrade.aiDenoise.isEnabled.toggle()
+        if photoGrade.aiDenoise.isEnabled && photoGrade.aiDenoise.strength <= 0.1 {
+            photoGrade.aiDenoise.strength = 35.0
+        }
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func setPhotoAIDenoiseEngineMode(_ mode: AIDenoiseEngineMode) {
+        guard photoGrade.aiDenoise.engineMode != mode else { return }
+        photoGrade.aiDenoise.engineMode = mode
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func updateSelectedPhotoAIDenoiseParameterValue(_ newValue: Double) {
+        let param = selectedPhotoAIDenoiseParameter
+        let clamped = min(max(newValue, param.range.lowerBound), param.range.upperBound)
+        switch param {
+        case .strength: photoGrade.aiDenoise.strength = clamped
+        case .colorStrength: photoGrade.aiDenoise.colorStrength = clamped
+        case .detailPreservation: photoGrade.aiDenoise.detailPreservation = clamped
+        case .shadowBoost: photoGrade.aiDenoise.shadowBoost = clamped
+        }
+        if !photoGrade.aiDenoise.isEnabled && param == .strength && clamped > 0.1 {
+            photoGrade.aiDenoise.isEnabled = true
+        }
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+    }
+
+    public func resetSelectedPhotoAIDenoiseParameter() {
+        let param = selectedPhotoAIDenoiseParameter
+        switch param {
+        case .strength: photoGrade.aiDenoise.strength = param.defaultValue
+        case .colorStrength: photoGrade.aiDenoise.colorStrength = param.defaultValue
+        case .detailPreservation: photoGrade.aiDenoise.detailPreservation = param.defaultValue
+        case .shadowBoost: photoGrade.aiDenoise.shadowBoost = param.defaultValue
+        }
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func resetPhotoAIDenoise() {
+        photoGrade.resetAIDenoise()
+        photoNoiseAnalysis = nil
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+    }
+
+    public func analyzeActivePhotoNoise() {
+        guard activeAssetType == .photo, !isAnalyzingPhotoNoise, let proxy = activePhotoProxy else { return }
+        isAnalyzingPhotoNoise = true
+        let targetClipID = selectedClipID
+        let engine = photoEngine
+        Task { [weak self] in
+            let analysis = await Task.detached(priority: .userInitiated) {
+                engine.estimateNoise(for: proxy)
+            }.value
+            guard let self, self.selectedClipID == targetClipID else { return }
+            self.isAnalyzingPhotoNoise = false
+            self.photoNoiseAnalysis = analysis
+            self.photoGrade.aiDenoise = analysis.recommended
+            if let selectedClipID = self.selectedClipID {
+                self.photoGradesByClipID[selectedClipID] = self.photoGrade
+            }
+            self.refreshPhotoPreview()
+            self.schedulePersistActiveProject()
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            self.showToast("AI 噪点评估：\(analysis.severityLabel)")
+        }
     }
 
     public func applyPhotoLiquify(_ settings: PhotoLiquifySettings) {

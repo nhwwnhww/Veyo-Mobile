@@ -25,6 +25,8 @@ public enum MobileGradingShaderSource {
     constant uint FLAG_HAS_POINT_COLOR               = 1u << 12;
     constant uint FLAG_VISUALIZE_POINT_COLOR_RANGE   = 1u << 13;
     constant uint FLAG_HAS_EFFECTS                   = 1u << 14;
+    constant uint FLAG_HAS_DENOISE                   = 1u << 15;
+    constant uint FLAG_HAS_PREV_FRAME                = 1u << 16;
 
     struct MobileGradingUniforms {
         float3x3 ycbcrToRGB;
@@ -37,6 +39,7 @@ public enum MobileGradingShaderSource {
         float4 primaryBasic3;       // (clarityNorm, bloomNorm[0..1], grainNorm[0..1], vignetteNorm[-1..1])
         float4 lutDomainMin;        // (minR, minG, minB, lutIntensity)
         float4 lutDomainMax;        // (maxR, maxG, maxB, unused)
+        float4 denoiseParams;       // (strengthNorm, temporalNorm, chromaNorm, detailNorm)
         uint flags;
         uint rotationQuarterTurns;
         uint isMirrored;
@@ -535,12 +538,120 @@ public enum MobileGradingShaderSource {
         return mix(float3(gray), rgb, clamp(w, 0.0f, 1.0f));
     }
 
+    inline float3 sampleSourceRGBAtCoord(
+        texture2d<float, access::read> lumaTex,
+        texture2d<float, access::sample> chromaTex,
+        int2 coord,
+        int2 maxCoord,
+        float2 srcDim,
+        float2 chromaDim,
+        constant MobileGradingUniforms& u
+    ) {
+        uint2 c = uint2(clamp(coord, int2(0), maxCoord));
+        if ((u.flags & FLAG_INPUT_IS_RGBA) != 0u) {
+            return lumaTex.read(c).rgb;
+        }
+        float sY = lumaTex.read(c).r;
+        constexpr sampler chromaSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+        float2 uv = (float2(c) + 0.5f) / max(srcDim, float2(1.0f));
+        float2 lumaPos = uv * srcDim - 0.5f;
+        float chromaU = (chromaDim.x < srcDim.x)
+            ? ((lumaPos.x * 0.5f + 0.5f) / max(chromaDim.x, 1.0f))
+            : uv.x;
+        float chromaV = (chromaDim.y < srcDim.y)
+            ? ((lumaPos.y * 0.5f + 0.5f) / max(chromaDim.y, 1.0f))
+            : uv.y;
+        float2 sCbCr = chromaTex.sample(chromaSampler, float2(chromaU, chromaV)).rg;
+
+        float codeScale = u.ycbcrParams0.x;
+        float lumaOffset = u.ycbcrParams0.y;
+        float lumaRange = max(u.ycbcrParams0.z, 1e-6f);
+        float chromaOffset = u.ycbcrParams0.w;
+        float chromaRange = max(u.ycbcrParams1.x, 1e-6f);
+
+        float yNorm = (sY * codeScale - lumaOffset) / lumaRange;
+        float cbNorm = (sCbCr.x * codeScale - chromaOffset) / chromaRange;
+        float crNorm = (sCbCr.y * codeScale - chromaOffset) / chromaRange;
+        return u.ycbcrToRGB * float3(yNorm, cbNorm, crNorm);
+    }
+
+    inline float3 rgbToYCbCr709(float3 rgb) {
+        float y = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+        float cb = (rgb.b - y) * 0.5389f;
+        float cr = (rgb.r - y) * 0.6350f;
+        return float3(y, cb, cr);
+    }
+
+    inline float3 ycbcr709ToRGB(float3 ycc) {
+        float r = ycc.x + 1.5748f * ycc.z;
+        float g = ycc.x - 0.1873f * ycc.y - 0.4681f * ycc.z;
+        float b = ycc.x + 1.8556f * ycc.y;
+        return float3(r, g, b);
+    }
+
+    inline float3 applySpatialBilateralDenoise(
+        float3 centerRGB,
+        texture2d<float, access::read> lumaTex,
+        texture2d<float, access::sample> chromaTex,
+        int2 centerCoord,
+        int2 maxCoord,
+        float2 srcDim,
+        float2 chromaDim,
+        constant MobileGradingUniforms& u
+    ) {
+        float strength = clamp(u.denoiseParams.x, 0.0f, 1.0f);
+        float chromaAmt = clamp(u.denoiseParams.z, 0.0f, 1.0f);
+        float detail = clamp(u.denoiseParams.w, 0.0f, 1.0f);
+        if (strength <= 1e-4f && chromaAmt <= 1e-4f) {
+            return centerRGB;
+        }
+
+        float3 centerYCC = rgbToYCbCr709(centerRGB);
+        float shadowBoost = 1.0f + (1.0f - smoothstep(0.05f, 0.42f, centerYCC.x)) * 0.45f;
+        float sigmaY = mix(0.018f, 0.095f, strength * (1.0f - detail * 0.55f)) * shadowBoost;
+        float sigmaC = mix(0.035f, 0.180f, chromaAmt) * shadowBoost;
+        float inv2SigmaY2 = 1.0f / max(2.0f * sigmaY * sigmaY, 1e-6f);
+        float inv2SigmaC2 = 1.0f / max(2.0f * sigmaC * sigmaC, 1e-6f);
+        int stepPx = (strength > 0.55f || chromaAmt > 0.65f) ? 2 : 1;
+
+        float yAcc = centerYCC.x;
+        float yWAcc = 1.0f;
+        float2 cAcc = centerYCC.yz;
+        float cWAcc = 1.0f;
+
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) { continue; }
+                float spatialW = (dx == 0 || dy == 0) ? 0.72f : 0.45f;
+                float3 nRGB = sampleSourceRGBAtCoord(
+                    lumaTex, chromaTex,
+                    centerCoord + int2(dx * stepPx, dy * stepPx),
+                    maxCoord, srcDim, chromaDim, u
+                );
+                float3 nYCC = rgbToYCbCr709(nRGB);
+                float dY = nYCC.x - centerYCC.x;
+                float2 dC = nYCC.yz - centerYCC.yz;
+                float wY = spatialW * exp(-(dY * dY) * inv2SigmaY2);
+                float wC = spatialW * exp(-(dot(dC, dC) + dY * dY * 0.35f) * inv2SigmaC2);
+                yAcc += nYCC.x * wY;
+                yWAcc += wY;
+                cAcc += nYCC.yz * wC;
+                cWAcc += wC;
+            }
+        }
+
+        float outY = mix(centerYCC.x, yAcc / max(yWAcc, 1e-5f), strength * 0.92f);
+        float2 outC = mix(centerYCC.yz, cAcc / max(cWAcc, 1e-5f), chromaAmt * 0.95f);
+        return ycbcr709ToRGB(float3(outY, outC.x, outC.y));
+    }
+
     kernel void mobile_video_grade_kernel(
         texture2d<float, access::read> lumaTex [[texture(0)]],
         texture2d<float, access::sample> chromaTex [[texture(1)]],
         texture2d<float, access::write> outTex [[texture(2)]],
         texture3d<float, access::sample> lutTex [[texture(3)]],
         texture2d<float, access::sample> toneCurveTex [[texture(4)]],
+        texture2d<float, access::read> prevGradedTex [[texture(5)]],
         constant MobileGradingUniforms& u [[buffer(0)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
@@ -569,39 +680,20 @@ public enum MobileGradingShaderSource {
 
         uint srcW = lumaTex.get_width();
         uint srcH = lumaTex.get_height();
-        float2 srcMaxCoord = float2(float(max(int(srcW) - 1, 0)), float(max(int(srcH) - 1, 0)));
-        uint2 srcCoord = uint2(clamp(floor(float2(su, sv) * float2(float(srcW), float(srcH))), float2(0.0f), srcMaxCoord));
+        float2 srcDim = float2(float(srcW), float(srcH));
+        float2 chromaDim = float2(float(chromaTex.get_width()), float(chromaTex.get_height()));
+        int2 maxSrcInt = int2(max(int(srcW) - 1, 0), max(int(srcH) - 1, 0));
+        float2 srcMaxCoord = float2(float(maxSrcInt.x), float(maxSrcInt.y));
+        uint2 srcCoord = uint2(clamp(floor(float2(su, sv) * srcDim), float2(0.0f), srcMaxCoord));
 
-        float3 rgb;
-        if ((u.flags & FLAG_INPUT_IS_RGBA) != 0u) {
-            rgb = lumaTex.read(srcCoord).rgb;
-        } else {
-            float sY = lumaTex.read(srcCoord).r;
-            constexpr sampler chromaSampler(coord::normalized, address::clamp_to_edge, filter::linear);
-            float2 srcDim = float2(float(srcW), float(srcH));
-            float2 chromaDim = float2(float(chromaTex.get_width()), float(chromaTex.get_height()));
-            float2 lumaPos = float2(su, sv) * srcDim - 0.5f;
-            float chromaU = (chromaDim.x < srcDim.x)
-                ? ((lumaPos.x * 0.5f + 0.5f) / max(chromaDim.x, 1.0f))
-                : su;
-            float chromaV = (chromaDim.y < srcDim.y)
-                ? ((lumaPos.y * 0.5f + 0.5f) / max(chromaDim.y, 1.0f))
-                : sv;
-            float2 sCbCr = chromaTex.sample(chromaSampler, float2(chromaU, chromaV)).rg;
-
-            float codeScale = u.ycbcrParams0.x;
-            float lumaOffset = u.ycbcrParams0.y;
-            float lumaRange = max(u.ycbcrParams0.z, 1e-6f);
-            float chromaOffset = u.ycbcrParams0.w;
-            float chromaRange = max(u.ycbcrParams1.x, 1e-6f);
-
-            float yNorm = (sY * codeScale - lumaOffset) / lumaRange;
-            float cbNorm = (sCbCr.x * codeScale - chromaOffset) / chromaRange;
-            float crNorm = (sCbCr.y * codeScale - chromaOffset) / chromaRange;
-            rgb = u.ycbcrToRGB * float3(yNorm, cbNorm, crNorm);
-        }
+        float3 rgb = sampleSourceRGBAtCoord(lumaTex, chromaTex, int2(srcCoord), maxSrcInt, srcDim, chromaDim, u);
 
         bool bypassAll = (u.bypassGrading != 0u);
+        if (!bypassAll && ((u.flags & FLAG_HAS_DENOISE) != 0u)) {
+            rgb = applySpatialBilateralDenoise(
+                rgb, lumaTex, chromaTex, int2(srcCoord), maxSrcInt, srcDim, chromaDim, u
+            );
+        }
         if (!bypassAll && ((u.flags & FLAG_BYPASS_CST) == 0u)) {
             float3 linearInput;
             bool isLog = false;
@@ -712,6 +804,23 @@ public enum MobileGradingShaderSource {
                 rgb = visualizePointColorMask(rgb, u);
             } else if ((u.flags & FLAG_HAS_POINT_COLOR) != 0u) {
                 rgb = applyPointColor(rgb, u);
+            }
+
+            // Motion-Adaptive Temporal Anti-Flicker (applied before creative film grain/bloom/vignette)
+            if (((u.flags & FLAG_HAS_DENOISE) != 0u) && ((u.flags & FLAG_HAS_PREV_FRAME) != 0u)) {
+                float temporalAmt = clamp(u.denoiseParams.y, 0.0f, 1.0f);
+                if (temporalAmt > 1e-4f) {
+                    uint2 prevMax = uint2(max(int(prevGradedTex.get_width()) - 1, 0), max(int(prevGradedTex.get_height()) - 1, 0));
+                    float3 prevRGB = prevGradedTex.read(min(gid, prevMax)).rgb;
+                    float3 diffVec = rgb - prevRGB;
+                    float diffLen = length(diffVec);
+                    float lumaDiff = abs(dot(diffVec, float3(0.2126f, 0.7152f, 0.0722f)));
+                    float detail = clamp(u.denoiseParams.w, 0.0f, 1.0f);
+                    float motionThresh = mix(0.032f, 0.105f, temporalAmt * (1.0f - detail * 0.45f));
+                    float motionGate = exp(-(diffLen * diffLen + lumaDiff * lumaDiff * 2.0f) / max(motionThresh * motionThresh, 1e-5f));
+                    float blendW = clamp(temporalAmt * 0.60f * motionGate, 0.0f, 0.60f);
+                    rgb = mix(rgb, prevRGB, blendW);
+                }
             }
 
             if ((u.flags & FLAG_HAS_EFFECTS) != 0u) {

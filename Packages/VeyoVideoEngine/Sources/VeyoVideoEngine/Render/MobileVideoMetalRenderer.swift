@@ -11,14 +11,15 @@ import VeyoMobileCore
 
 /// Reserved CoreML video AI denoise plugin protocol (for future neural video denoise weights).
 public protocol VideoAIDenoiseModelProvider: Sendable {
-    var modelDisplayName: String { get }
+    var modelName: String { get }
+    var modelVersion: String { get }
     func denoiseFrame(_ pixelBuffer: CVPixelBuffer, settings: VideoDenoiseSettings) -> CVPixelBuffer?
 }
 
 /// Global registry for optional external CoreML video AI denoise models.
 public final class VideoAIDenoiseModelRegistry: @unchecked Sendable {
     public static let shared = VideoAIDenoiseModelRegistry()
-    private let lock = OSAllocatedUnfairLock<any VideoAIDenoiseModelProvider?>(initialState: nil)
+    private let lock = OSAllocatedUnfairLock<(any VideoAIDenoiseModelProvider)?>(initialState: nil)
 
     private init() {}
 
@@ -32,9 +33,9 @@ public final class VideoAIDenoiseModelRegistry: @unchecked Sendable {
 
     public var slotStatus: AIDenoiseCoreMLSlotStatus {
         if let provider = activeProvider {
-            return AIDenoiseCoreMLSlotStatus(isInstalled: true, modelName: provider.modelDisplayName)
+            return .ready(modelName: provider.modelName, version: provider.modelVersion)
         }
-        return .notInstalled
+        return .unconfigured
     }
 }
 
@@ -700,8 +701,8 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         }
 
         guard !lumaRes.isEmpty else {
-            let fallback = VideoDenoiseSettings(isEnabled: true, strength: 30, temporalStrength: 28, chromaSuppression: 45, detailPreservation: 65)
-            return VideoNoiseAnalysis(estimatedNoiseLevel: 0.22, lumaNoiseSigma: 0.012, chromaNoiseSigma: 0.014, recommendedSettings: fallback)
+            let fallback = VideoDenoiseSettings(isEnabled: true, strength: 30, temporalStrength: 28, chromaStrength: 45, detailPreservation: 65)
+            return VideoNoiseAnalysis(lumaNoiseScore: 22.0, chromaNoiseScore: 26.0, severityLabel: "轻度噪点", recommended: fallback)
         }
         lumaRes.sort()
         chromaRes.sort()
@@ -710,6 +711,19 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         let sigmaY = (medY / 0.6745) / sqrt(20.0)
         let sigmaC = (medC / 0.6745) / sqrt(20.0)
         let normalized = min(max((sigmaY * 0.68 + sigmaC * 0.32) / 0.055, 0.0), 1.0)
+        let lumaScore = min(100.0, max(0.0, (sigmaY / 0.055) * 100.0))
+        let chromaScore = min(100.0, max(0.0, (sigmaC / 0.045) * 100.0))
+
+        let severity: String
+        if lumaScore < 18.0 {
+            severity = "极低噪点"
+        } else if lumaScore < 38.0 {
+            severity = "轻度噪点"
+        } else if lumaScore < 65.0 {
+            severity = "中度噪点"
+        } else {
+            severity = "高感光噪点"
+        }
 
         let recStrength = (18.0 + normalized * 56.0).rounded()
         let recTemporal = (16.0 + normalized * 54.0).rounded()
@@ -720,15 +734,15 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
             isEnabled: true,
             strength: recStrength,
             temporalStrength: recTemporal,
-            chromaSuppression: recChroma,
+            chromaStrength: recChroma,
             detailPreservation: recDetail,
             engineMode: snapshot.grade.denoise.engineMode
         )
         return VideoNoiseAnalysis(
-            estimatedNoiseLevel: normalized,
-            lumaNoiseSigma: sigmaY,
-            chromaNoiseSigma: sigmaC,
-            recommendedSettings: recommended
+            lumaNoiseScore: lumaScore,
+            chromaNoiseScore: chromaScore,
+            severityLabel: severity,
+            recommended: recommended
         )
     }
 
@@ -809,7 +823,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
             retainedObjects = bound.retained
             let outDims = snapshot.orientation.displayDimensions(forWidth: bound.srcWidth, height: bound.srcHeight)
             if let graded = ensureGradedTexture(width: outDims.width, height: outDims.height) {
-                let wantsTemporal = snapshot.grade.denoise.isActive
+                let wantsTemporal = snapshot.grade.denoise.hasActiveEffect
                     && snapshot.grade.denoise.temporalStrength > 0.001
                     && !snapshot.isBypassingGrading
                 let curPTS = snapshot.lastPresentationTime
@@ -1205,7 +1219,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         let activeSwatches = Array(grade.pointColor.swatches.prefix(PhotoPointColorSettings.maxSwatches))
         let hasPointColor = grade.pointColor.isEnabled && !activeSwatches.isEmpty && !grade.pointColor.isDefault
         let hasEffects = !grade.effects.isDefault
-        let hasDenoise = grade.denoise.isActive
+        let hasDenoise = grade.denoise.hasActiveEffect
         let shouldVisualizeRange = visualizePointColorRange && !activeSwatches.isEmpty && !bypassGrading
         let hasAnyColorOp = hasBasic || hasActiveLook || hasToneCurve || hasColorMixer || hasPointColor || hasEffects || hasDenoise || shouldVisualizeRange
 
@@ -1380,7 +1394,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         let denoiseParams = SIMD4<Float>(
             Float(min(max(grade.denoise.strength / 100.0, 0.0), 1.0)),
             Float(min(max(grade.denoise.temporalStrength / 100.0, 0.0), 1.0)),
-            Float(min(max(grade.denoise.chromaSuppression / 100.0, 0.0), 1.0)),
+            Float(min(max(grade.denoise.chromaStrength / 100.0, 0.0), 1.0)),
             Float(min(max(grade.denoise.detailPreservation / 100.0, 0.0), 1.0))
         )
 

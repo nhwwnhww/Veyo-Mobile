@@ -1264,7 +1264,7 @@ public struct WorkspaceBeatSyncSheetView: View {
                                         .foregroundStyle(active ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 5)
-                                        .background(active ? VeyoTheme.accent : VeyoTheme.surfaceElevated, in: Capsule())
+                                        .background(active ? VeyoTheme.accent : VeyoTheme.controlSurface, in: Capsule())
                                 }
                                 .buttonStyle(.plain)
                             }

@@ -272,19 +272,24 @@ private struct SmartTemplateApplySheet: View {
                         .padding(.vertical, 13)
                         .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 13))
                     } else {
+                        let slotCountSnapshot = effectiveSlots.count
+                        let isBeatDrivenSnapshot = isBeatDrivenActive
+                        let isPhotoOnlySnapshot = template.isPhotoOnly
+                        let isVideoOnlySnapshot = template.isVideoOnly
+                        let accentHexSnapshot = template.accentHex
                         PhotosPicker(
                             selection: $pickedItems,
-                            maxSelectionCount: effectiveSlots.count,
+                            maxSelectionCount: slotCountSnapshot,
                             selectionBehavior: .ordered,
                             matching: pickerFilter,
                             photoLibrary: .shared()
                         ) {
                             SmartTemplateApplyButtonLabel(
-                                slotCount: effectiveSlots.count,
-                                isPhotoOnly: template.isPhotoOnly,
-                                isVideoOnly: template.isVideoOnly,
-                                accentHex: template.accentHex,
-                                isBeatDriven: isBeatDrivenActive
+                                slotCount: slotCountSnapshot,
+                                isPhotoOnly: isPhotoOnlySnapshot,
+                                isVideoOnly: isVideoOnlySnapshot,
+                                accentHex: accentHexSnapshot,
+                                isBeatDriven: isBeatDrivenSnapshot
                             )
                         }
                     }
@@ -842,7 +847,8 @@ private struct SmartTemplateApplySheet: View {
             beatAnalysisError = nil
             return
         }
-        guard let localURL = WorkspaceMusicStorage.resolveLocalURL(forRelativePath: music.localRelativePath) else {
+        let localURL = WorkspaceMusicStorage.resolveLocalURL(forRelativePath: music.localRelativePath)
+        guard FileManager.default.fileExists(atPath: localURL.path) else {
             beatAnalysisError = "无法读取音频文件，请先重新导入该曲目"
             return
         }
@@ -856,7 +862,7 @@ private struct SmartTemplateApplySheet: View {
             await MainActor.run {
                 guard !Task.isCancelled, selectedMusicID == targetMusicID else { return }
                 isAnalyzingBeats = false
-                if let result {
+                if !result.markers.isEmpty {
                     beatAnalysisCache[targetMusicID] = result
                     if let firstSuggested = result.recommendedEntries.first {
                         audioEntrySeconds = firstSuggested.timeSeconds

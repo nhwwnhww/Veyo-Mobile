@@ -7614,7 +7614,7 @@ public final class DarkroomViewModel {
         var climaxTransitionCount = 0
         let offsetSec = config.visualOffsetMs / 1000.0
         let climaxTransition: WorkspaceTransitionConfig? = config.autoClimaxTransition
-            ? (WorkspaceTransitionCatalogEntry.entry(for: config.climaxTransitionEffectID, cloudEntries: cloudTransitionEntries)?.makeTransitionConfig()
+            ? (WorkspaceTransitionCatalog.entry(for: config.climaxTransitionEffectID, cloudEntries: cloudTransitionEntries)?.makeTransitionConfig()
                 ?? WorkspaceTransitionConfig(effectID: config.climaxTransitionEffectID, name: "高潮转场", durationSeconds: 0.35))
             : nil
 
@@ -7807,7 +7807,7 @@ public final class DarkroomViewModel {
         openProject(created)
 
         let climaxTransition: WorkspaceTransitionConfig? = (beatSyncConfig?.autoClimaxTransition == true)
-            ? (WorkspaceTransitionCatalogEntry.entry(
+            ? (WorkspaceTransitionCatalog.entry(
                 for: beatSyncConfig?.climaxTransitionEffectID ?? "light_bloom",
                 cloudEntries: cloudTransitionEntries
             )?.makeTransitionConfig()

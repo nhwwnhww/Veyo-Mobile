@@ -361,6 +361,7 @@ public final class DarkroomViewModel {
     private var reachabilityPollingTask: Task<Void, Never>?
     private var toastDismissTask: Task<Void, Never>?
     @ObservationIgnored let lanSync = MobileLANSyncManager()
+    public let aiGovernance = PersonalAIGovernanceManager()
     @ObservationIgnored private var isApplyingRemoteSync: Bool = false
 
     public init() {
@@ -886,6 +887,10 @@ public final class DarkroomViewModel {
             persistDebounceTask = nil
         }
 
+        if activeAssetType == .photo {
+            captureCurrentPhotoStyleSampleIfEligible(clipID: selectedClipID)
+        }
+        aiGovernance.setDevelopMonitoringActive(false)
         stopPlaybackLoop()
         reachabilityPollingTask?.cancel()
         reachabilityPollingTask = nil
@@ -1206,8 +1211,12 @@ public final class DarkroomViewModel {
                 videoSamplingPreviewImage = nil
                 renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
             }
-            if let id = selectedClipID, activeAssetType == .video {
-                gradesByClipID[id] = grade
+            if let id = selectedClipID {
+                if activeAssetType == .video {
+                    gradesByClipID[id] = grade
+                } else if activeAssetType == .photo {
+                    captureCurrentPhotoStyleSampleIfEligible(clipID: id)
+                }
             }
             neighborPreloadTask?.cancel()
             neighborPreloadTask = nil
@@ -1222,6 +1231,7 @@ public final class DarkroomViewModel {
             flushPendingPersist()
         }
         activeTab = tab
+        aiGovernance.setDevelopMonitoringActive(tab == .develop)
         syncOrientationLock()
         if tab == .workspace || (tab == .export && activeProjectWorkflowMode == .video) {
             prepareWorkspaceOnEnter()
@@ -1853,6 +1863,7 @@ public final class DarkroomViewModel {
         if let currentID = selectedClipID {
             if activeAssetType == .photo {
                 photoGradesByClipID[currentID] = photoGrade
+                captureCurrentPhotoStyleSampleIfEligible(clipID: currentID)
             } else {
                 gradesByClipID[currentID] = grade
                 if activeClipAvailability == .available {
@@ -4815,6 +4826,9 @@ public final class DarkroomViewModel {
             return
         }
         smartEnhanceDidCommit = true
+        if let clipID = smartEnhanceClipID ?? selectedClipID {
+            aiGovernance.noteAIRecommendationApplied(clipID: clipID, grade: photoGrade)
+        }
         cachedAutoEnhanceRecipe = recommendation.synthesizedRecipe
         activePresetBaseRecipe = recommendation.synthesizedRecipe
         schedulePersistActiveProject()
@@ -6072,6 +6086,12 @@ public final class DarkroomViewModel {
         let outURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("\(safeBase)_Veyo.\(configSnapshot.photoFormat.fileExtension)")
         let snapshotGrade = photoGrade
+        let exportClipID = selectedClipID
+        let exportFilename = selectedMediaItem?.filename ?? "\(safeBase).\(activePhotoFileExtension)"
+        let exportCaptureDate = selectedMediaItem?.captureDate
+        let exportBeforeHist = activePhotoHistogram
+        let exportAfterHist = activePhotoRGBHistogram.luma
+        let exportAnalysis = smartEnhanceOriginalAnalysis
         let sourceURL = activeSourceURL
         let sourceData = activePhotoSourceData
         let fileExt = activePhotoFileExtension
@@ -6108,6 +6128,17 @@ public final class DarkroomViewModel {
                 exportedPhotoDimensions = "\(result.pixelWidth) × \(result.pixelHeight)"
                 exportedPhotoSizeBytes = result.fileSizeBytes
                 photoExportUsedPreviewFallback = result.usedPreviewFallback
+                if let exportClipID {
+                    aiGovernance.capturePhotoSampleIfPermitted(
+                        clipID: exportClipID,
+                        filename: exportFilename,
+                        captureDate: exportCaptureDate,
+                        beforeHistogram64: exportBeforeHist,
+                        afterHistogram64: exportAfterHist,
+                        analysisProfile: exportAnalysis,
+                        finalGrade: snapshotGrade
+                    )
+                }
             } catch is CancellationError {
                 exportErrorMessage = "导出已取消。"
             } catch {
@@ -6115,6 +6146,20 @@ public final class DarkroomViewModel {
             }
             isExporting = false
         }
+    }
+
+    private func captureCurrentPhotoStyleSampleIfEligible(clipID: UUID?) {
+        guard let clipID, activeAssetType == .photo else { return }
+        let filename = selectedMediaItem?.filename ?? "photo.\(activePhotoFileExtension)"
+        aiGovernance.capturePhotoSampleIfPermitted(
+            clipID: clipID,
+            filename: filename,
+            captureDate: selectedMediaItem?.captureDate,
+            beforeHistogram64: activePhotoHistogram,
+            afterHistogram64: activePhotoRGBHistogram.luma,
+            analysisProfile: smartEnhanceOriginalAnalysis,
+            finalGrade: photoGrade
+        )
     }
 
     public func saveExportedPhotoToPhotos() {

@@ -96,8 +96,9 @@ xcodegen generate
 ## 更新日志 (Changelog)
 
 ### v1.4.0
-*Landscape Studio (Develop / Workspace / Export), On-Device Accelerate Beat-Sync, Music-First Smart Templates, Video Grading Overhaul, Canon Field Monitor & GPU Liquify*
+*Landscape Studio (Develop / Workspace / Export), On-Device Accelerate Beat-Sync, Music-First Smart Templates, Video Grading Overhaul, Canon Field Monitor, GPU Liquify & P1 Local AI Governance*
 
+- **P1 端侧 AI 隐私授权、算力保护与个人风格样本库（AI Governance Foundation）**：新增 `local_policy.json` 严格默认拒绝授权体系（所有本地训练、云端权重同步、匿名基础模型贡献与云盘模型中心均默认关闭，首次开启强制弹窗确认，且链接配置仅存于本机并排除系统云备份，仅支持用户主动通过 AirDrop 分享）；内置 `ComputeBudgetGuard` 实时监测低电量省电模式、机身温度、内存压力与 `CADisplayLink` 帧率，轻度卡顿弹出提醒、严重持续卡顿自动熔断关闭 AI 分析；新增 `PersonalStyleSampleStore`（`style_samples.jsonl`）在显式授权后仅采集修图前后 16 阶直方图、RAW 宽容度、场景/时段/情绪、调色与美颜瘦身比例特征，自动区分手动修图、AI 推荐直接采纳与二次微调残差，并在首页顶栏新增「AI 隐私与算力保护」管理面板。
 - **端侧 `Accelerate/vDSP` 按需音乐卡点与音乐驱动智慧模板**：采用 `AVAssetReader` + `Accelerate/vDSP` 512 点 FFT 频谱通量、自相关 BPM 与 RMS 高潮点检测，严格按需分析（仅在开启卡点时识别）；支持按节拍（每 `1/2/4/8` 拍）、高潮点（每 `1/2/3` 个高潮）、前松后紧与仅打点模式、一键智能进曲点、高潮切点自动叠加转场（闪白光晕/缩放模糊/叠化/黑场）、素材偏短自动微调慢放（最低 0.65x）及时间线手剪尾端磁吸节拍（`±0.10s` + 触感反馈）；**Smart Templates** 升级为「先选音乐 → 按需识别节拍自动算出分镜数量 → 按顺序选素材一键卡点成片」。
 - **全流程横屏专业工作台（Landscape Studio）与播放性能重构**：覆盖 **Develop / Workspace / Export** 三大工作区，配备左上角四点式悬浮毛玻璃 HUD、可单指拖拽调节比例并持久化记忆的分割线（支持磁吸与双击复原）、Workspace 底部集成播控栏与可拖拽分栏导出页；音频波形与节拍标记升级为单次绘制 GPU `Canvas`，叠加连续硬解回放、预热缓存与 640px 快速转场预览，彻底消除时间线播放卡顿。
 - **视频暗房全面重构（LUT/滤镜分离 + GPU 氛围特效 + `T1` 字幕轨）**：5-Tab 独立解耦 `LUT` 与 `滤镜`（12 款创意电影滤镜 + 实时视频帧缩略图 + 自定义视频预设保存/管理）；新增 GPU 氛围特效（黑柔高光 Bloom、胶片颗粒、暗角/防暗角）、可拖拽缩放实时直方图、照片/视频批量复制粘贴调色，以及独立 `T1` 文字/字幕轨（画布实时预览 + CoreText 硬件烧录），并与 macOS Veyo 完成 `bloom`/`grain`/`vignette` 全链路双向同步。

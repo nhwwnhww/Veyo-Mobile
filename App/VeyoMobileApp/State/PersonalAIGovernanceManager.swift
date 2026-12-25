@@ -1,0 +1,500 @@
+import CoreGraphics
+import Foundation
+import Observation
+import QuartzCore
+import UIKit
+import VeyoMobileCore
+import VeyoPhotoEngine
+
+/// `@MainActor` coordinator for P1 AI Privacy Policy (`local_policy.json`),
+/// real-time Compute / Battery / Thermal / Lag Protection (`ComputeBudgetGuard`),
+/// and local-only Personal Style Sample Collection (`style_samples.jsonl`).
+@MainActor
+@Observable
+public final class PersonalAIGovernanceManager {
+    public private(set) var policy: LocalPrivacyPolicy
+    public private(set) var budgetSnapshot: ComputeBudgetSnapshot
+    public private(set) var datasetStats: PersonalStyleDatasetStats
+    public var activeLagWarningBanner: String?
+    public var statusToast: String?
+
+    @ObservationIgnored private let policyStore: LocalPrivacyPolicyStore
+    @ObservationIgnored private let sampleStore: PersonalStyleSampleStore
+    @ObservationIgnored nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+    @ObservationIgnored private var isUnderMemoryPressure: Bool = false
+    @ObservationIgnored private var isInteractiveBusy: Bool = false
+    @ObservationIgnored private var measuredFPS: Double?
+    @ObservationIgnored private var sustainedLagSeconds: Double = 0
+    @ObservationIgnored nonisolated(unsafe) private var fpsDisplayLink: CADisplayLink?
+    @ObservationIgnored nonisolated(unsafe) private var fpsDisplayLinkTarget: FPSDisplayLinkTarget?
+    @ObservationIgnored private var lastDisplayLinkTimestamp: CFTimeInterval = 0
+    @ObservationIgnored private var smoothedFrameDuration: Double = 1.0 / 60.0
+    @ObservationIgnored private var memoryPressureResetTask: Task<Void, Never>?
+
+    /// Tracks the AI-recommended baseline grade per clip so we can distinguish
+    /// "accepted without edits" (positive) vs. "secondary tweak" (residual delta).
+    @ObservationIgnored private var aiRecommendedGradeByClipID: [UUID: PersonalStyleGradeVector] = [:]
+    /// Deduplication signature so repeated saves of the exact same edit don't spam JSONL.
+    @ObservationIgnored private var lastLoggedSignatureByClipID: [UUID: String] = [:]
+
+    public init(
+        policyStore: LocalPrivacyPolicyStore = LocalPrivacyPolicyStore(),
+        sampleStore: PersonalStyleSampleStore = PersonalStyleSampleStore()
+    ) {
+        self.policyStore = policyStore
+        self.sampleStore = sampleStore
+        let loadedPolicy = policyStore.load()
+        self.policy = loadedPolicy
+        self.datasetStats = sampleStore.computeStats()
+        self.budgetSnapshot = ComputeBudgetEvaluator.evaluate(
+            telemetry: Self.readLiveTelemetry(
+                isUnderMemoryPressure: false,
+                isInteractiveBusy: false,
+                measuredFPS: nil,
+                sustainedLagSeconds: 0
+            ),
+            settings: loadedPolicy.computeProtection
+        )
+
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        installSystemObservers()
+        refreshBudgetSnapshot()
+    }
+
+    deinit {
+        for token in observers {
+            NotificationCenter.default.removeObserver(token)
+        }
+        fpsDisplayLink?.invalidate()
+    }
+
+    // MARK: - Policy & Consent Mutations
+
+    public var policyFileURL: URL { policyStore.fileURL }
+
+    public func isGranted(_ scope: PrivacyConsentScope) -> Bool {
+        policy.isGranted(scope)
+    }
+
+    public func setConsent(_ granted: Bool, for scope: PrivacyConsentScope) {
+        policy.setConsent(granted, for: scope)
+        persistPolicy()
+        if !granted && scope == .localStyleTraining {
+            stopFPSProbe()
+            activeLagWarningBanner = nil
+        }
+        refreshBudgetSnapshot()
+    }
+
+    public func updateComputeProtection(_ mutate: (inout AIComputeProtectionSettings) -> Void) {
+        mutate(&policy.computeProtection)
+        persistPolicy()
+        refreshBudgetSnapshot()
+    }
+
+    public func updateCloudEndpoints(_ endpoints: LocalCloudEndpointConfig) {
+        policy.cloudEndpoints = endpoints
+        persistPolicy()
+    }
+
+    public func prepareAirDropPolicyURL() -> URL? {
+        try? policyStore.prepareTemporaryAirDropExportURL()
+    }
+
+    public func resetPolicyToDefaults() {
+        if let fresh = try? policyStore.resetPolicy() {
+            policy = fresh
+            stopFPSProbe()
+            activeLagWarningBanner = nil
+            refreshBudgetSnapshot()
+        }
+    }
+
+    public func clearAllLocalSamples() {
+        try? sampleStore.clearAll()
+        lastLoggedSignatureByClipID.removeAll()
+        aiRecommendedGradeByClipID.removeAll()
+        datasetStats = sampleStore.computeStats()
+    }
+
+    public func refreshDatasetStats() {
+        datasetStats = sampleStore.computeStats()
+    }
+
+    private func persistPolicy() {
+        _ = try? policyStore.save(policy)
+    }
+
+    // MARK: - Compute Budget & FPS Lag Probe
+
+    public func setInteractiveBusy(_ busy: Bool) {
+        guard isInteractiveBusy != busy else { return }
+        isInteractiveBusy = busy
+        refreshBudgetSnapshot()
+    }
+
+    /// Starts or stops the lightweight `CADisplayLink` lag probe.
+    /// Only runs when local AI training is enabled AND the user is actively editing.
+    public func setDevelopMonitoringActive(_ active: Bool) {
+        if active && policy.isGranted(.localStyleTraining) && policy.computeProtection.autoDisableOnSevereLag {
+            startFPSProbe()
+        } else {
+            stopFPSProbe()
+        }
+    }
+
+    public func dismissLagWarningBanner() {
+        activeLagWarningBanner = nil
+    }
+
+    public func refreshBudgetSnapshot() {
+        let telemetry = Self.readLiveTelemetry(
+            isUnderMemoryPressure: isUnderMemoryPressure,
+            isInteractiveBusy: isInteractiveBusy,
+            measuredFPS: measuredFPS,
+            sustainedLagSeconds: sustainedLagSeconds
+        )
+        let snapshot = ComputeBudgetEvaluator.evaluate(
+            telemetry: telemetry,
+            settings: policy.computeProtection
+        )
+        budgetSnapshot = snapshot
+
+        if snapshot.status.shouldAutoDisableAI && policy.isGranted(.localStyleTraining) {
+            policy.setConsent(false, for: .localStyleTraining)
+            policy.lastAutoDisabledForLagAt = Date()
+            persistPolicy()
+            stopFPSProbe()
+            activeLagWarningBanner = snapshot.status.detailMessage
+            statusToast = "检测到严重卡顿，已自动关闭本地 AI 分析"
+        } else if snapshot.status.shouldPromptUserToDisableAI && policy.isGranted(.localStyleTraining) {
+            activeLagWarningBanner = snapshot.status.detailMessage
+        } else if snapshot.status == .ready {
+            activeLagWarningBanner = nil
+        }
+    }
+
+    private func startFPSProbe() {
+        guard fpsDisplayLink == nil else { return }
+        lastDisplayLinkTimestamp = 0
+        smoothedFrameDuration = 1.0 / 60.0
+        sustainedLagSeconds = 0
+        let target = FPSDisplayLinkTarget { [weak self] link in
+            MainActor.assumeIsolated {
+                self?.handleFPSDisplayLink(link)
+            }
+        }
+        let link = CADisplayLink(target: target, selector: #selector(FPSDisplayLinkTarget.tick(_:)))
+        link.add(to: .main, forMode: .common)
+        fpsDisplayLinkTarget = target
+        fpsDisplayLink = link
+    }
+
+    private func stopFPSProbe() {
+        fpsDisplayLink?.invalidate()
+        fpsDisplayLink = nil
+        fpsDisplayLinkTarget = nil
+        lastDisplayLinkTimestamp = 0
+        measuredFPS = nil
+        sustainedLagSeconds = 0
+    }
+
+    private func handleFPSDisplayLink(_ link: CADisplayLink) {
+        let now = link.timestamp
+        defer { lastDisplayLinkTimestamp = now }
+        guard lastDisplayLinkTimestamp > 0 else { return }
+        let dt = now - lastDisplayLinkTimestamp
+        guard dt > 0.001, dt < 1.0 else { return }
+
+        smoothedFrameDuration = smoothedFrameDuration * 0.85 + dt * 0.15
+        let fps = min(120.0, max(1.0, 1.0 / smoothedFrameDuration))
+        measuredFPS = fps
+
+        if fps <= ComputeBudgetEvaluator.warningFPSThreshold {
+            sustainedLagSeconds += dt
+            if sustainedLagSeconds >= ComputeBudgetEvaluator.warningLagDurationSeconds {
+                refreshBudgetSnapshot()
+            }
+        } else {
+            if sustainedLagSeconds > 0 {
+                sustainedLagSeconds = max(0, sustainedLagSeconds - dt * 2.0)
+            }
+        }
+    }
+
+    private func installSystemObservers() {
+        let center = NotificationCenter.default
+
+        observers.append(center.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshBudgetSnapshot()
+            }
+        })
+
+        observers.append(center.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshBudgetSnapshot()
+            }
+        })
+
+        observers.append(center.addObserver(
+            forName: UIDevice.batteryStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshBudgetSnapshot()
+            }
+        })
+
+        observers.append(center.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isUnderMemoryPressure = true
+                self.refreshBudgetSnapshot()
+                self.memoryPressureResetTask?.cancel()
+                self.memoryPressureResetTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(45))
+                    guard let self, !Task.isCancelled else { return }
+                    self.isUnderMemoryPressure = false
+                    self.refreshBudgetSnapshot()
+                }
+            }
+        })
+    }
+
+    private static func readLiveTelemetry(
+        isUnderMemoryPressure: Bool,
+        isInteractiveBusy: Bool,
+        measuredFPS: Double?,
+        sustainedLagSeconds: Double
+    ) -> ComputeTelemetryInput {
+        let processInfo = ProcessInfo.processInfo
+        let ramGB = Double(processInfo.physicalMemory) / (1024.0 * 1024.0 * 1024.0)
+        let batteryState = UIDevice.current.batteryState
+        let isCharging = (batteryState == .charging || batteryState == .full)
+        return ComputeTelemetryInput(
+            isLowPowerModeEnabled: processInfo.isLowPowerModeEnabled,
+            thermalLevel: ComputeThermalLevel(processInfoState: processInfo.thermalState),
+            isUnderMemoryPressure: isUnderMemoryPressure,
+            isInteractiveBusy: isInteractiveBusy,
+            isChargingOrPluggedIn: isCharging,
+            measuredFPS: measuredFPS,
+            sustainedLagSeconds: sustainedLagSeconds,
+            physicalMemoryGB: ramGB
+        )
+    }
+
+    // MARK: - Local Personal Style Sample Capture
+
+    /// Records the AI-recommended baseline immediately after the user commits Smart Auto-Enhance.
+    public func noteAIRecommendationApplied(clipID: UUID, grade: PhotoGradeSettings) {
+        guard policy.isGranted(.localStyleTraining) else { return }
+        aiRecommendedGradeByClipID[clipID] = PersonalStyleGradeVector(from: grade)
+    }
+
+    /// Captures a local-only editing sample (histograms + RAW headroom + scene/time + sliders + beauty/body deltas)
+    /// when a photo is exported or left after editing. Strictly obeys `LocalPrivacyPolicy` and `ComputeBudgetGuard`.
+    public func capturePhotoSampleIfPermitted(
+        clipID: UUID,
+        filename: String,
+        captureDate: Date?,
+        beforeHistogram64: [Float],
+        afterHistogram64: [Float],
+        analysisProfile: PhotoAnalysisProfile?,
+        finalGrade: PhotoGradeSettings
+    ) {
+        guard policy.canPerform(.localStyleTraining) else { return }
+        refreshBudgetSnapshot()
+        guard budgetSnapshot.isAllowedForRealtimeAnalysis else { return }
+        guard finalGrade.isEdited else { return }
+
+        let finalVector = PersonalStyleGradeVector(from: finalGrade)
+        let beautyDelta = PhotoBeautyBodyDelta(from: finalGrade)
+
+        let aiInitial = aiRecommendedGradeByClipID[clipID]
+        let feedbackKind: PersonalStyleFeedbackKind
+        if let aiInitial {
+            let delta = finalVector.normalizedDistance(to: aiInitial)
+            feedbackKind = delta <= 0.015 ? .aiAcceptedWithoutChanges : .aiSecondaryTweak
+        } else {
+            feedbackKind = .manualEdit
+        }
+
+        let signature = "\(clipID.uuidString)|\(feedbackKind.rawValue)|\(finalVector.exposure)|\(finalVector.contrast)|\(finalVector.highlights)|\(finalVector.shadows)|\(finalVector.temperature)|\(finalVector.saturation)|\(beautyDelta.meanSlimFace)|\(beautyDelta.meanSlimWaist)"
+        guard lastLoggedSignatureByClipID[clipID] != signature else { return }
+        lastLoggedSignatureByClipID[clipID] = signature
+
+        let ext = (filename as NSString).pathExtension.lowercased()
+        let isRAW = ["dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw", "iiq", "3fr", "fff"].contains(ext)
+
+        let beforeBins16 = Self.downsampleHistogramTo16(beforeHistogram64)
+        let afterBins16 = afterHistogram64.isEmpty ? nil : Self.downsampleHistogramTo16(afterHistogram64)
+
+        let rawHeadroomEV: Double
+        if let analysis = analysisProfile {
+            if isRAW {
+                let overPotential = analysis.clipHigh > 0.02 ? 2.5 : 1.5
+                let underPotential = analysis.darkRatio > 0.40 ? 3.0 : 2.0
+                rawHeadroomEV = max(overPotential, underPotential)
+            } else {
+                rawHeadroomEV = 0.5
+            }
+        } else {
+            rawHeadroomEV = isRAW ? 2.5 : 0.5
+        }
+
+        let beforeTone = PhotoToneStyleSummary(
+            lumaHistogram16: beforeBins16,
+            p05: analysisProfile?.p05 ?? 0.05,
+            p25: analysisProfile?.p25 ?? 0.25,
+            p50: analysisProfile?.p50 ?? 0.50,
+            p75: analysisProfile?.p75 ?? 0.75,
+            p95: analysisProfile?.p95 ?? 0.95,
+            darkRatio: analysisProfile?.darkRatio ?? 0.20,
+            brightRatio: analysisProfile?.brightRatio ?? 0.20,
+            clipHigh: analysisProfile?.clipHigh ?? 0.0,
+            clipLow: analysisProfile?.clipLow ?? 0.0,
+            meanSaturation: analysisProfile?.meanSat ?? 0.25,
+            warmthIndex: analysisProfile?.warmthIndex ?? 0.0,
+            hueBandWeights8: analysisProfile?.bandWeights ?? Array(repeating: 0, count: 8),
+            tonalKeyTag: analysisProfile?.detectedKey.rawValue ?? "balanced",
+            isRAWSource: isRAW,
+            estimatedRAWHeadroomEV: rawHeadroomEV
+        )
+
+        let afterTone: PhotoToneStyleSummary? = afterBins16.map { bins in
+            PhotoToneStyleSummary(
+                lumaHistogram16: bins,
+                p05: beforeTone.p05,
+                p25: beforeTone.p25,
+                p50: beforeTone.p50,
+                p75: beforeTone.p75,
+                p95: beforeTone.p95,
+                darkRatio: bins.prefix(4).reduce(0, +),
+                brightRatio: bins.suffix(4).reduce(0, +),
+                clipHigh: bins.last ?? 0,
+                clipLow: bins.first ?? 0,
+                meanSaturation: beforeTone.meanSaturation,
+                warmthIndex: beforeTone.warmthIndex,
+                hueBandWeights8: beforeTone.hueBandWeights8,
+                tonalKeyTag: finalVector.exposure < -0.25 || finalVector.blacks < -15 ? "lowKey" : (finalVector.exposure > 0.25 ? "highKey" : "balanced"),
+                isRAWSource: isRAW,
+                estimatedRAWHeadroomEV: rawHeadroomEV
+            )
+        }
+
+        var tags: [String] = []
+        let faceCount = analysisProfile?.portraitContext.faceCount ?? finalGrade.liquify.faceAdjustments.count
+        if (analysisProfile?.hasPortrait == true) || faceCount > 0 {
+            tags.append(faceCount >= 2 ? "group" : "portrait")
+            if finalVector.exposure >= 0.12 && finalVector.shadows >= 10 && finalVector.texture <= -4 {
+                tags.append("sweetPortrait")
+            }
+        }
+        if analysisProfile?.hasSky == true || finalGrade.masks.contains(where: { $0.kind == .sky }) {
+            tags.append("sky")
+            if !tags.contains("portrait") {
+                tags.append("landscape")
+            }
+        }
+        if tags.isEmpty {
+            tags.append("general")
+        }
+
+        let captureHour = captureDate.map { Calendar.current.component(.hour, from: $0) }
+        let retainsShadows = finalVector.shadows <= 5.0 && finalVector.blacks <= 0.0
+        let moodHint: String
+        if finalVector.isMonochrome {
+            moodHint = "monochrome"
+        } else if finalVector.exposure < -0.20 || finalVector.blacks <= -18 {
+            moodHint = "moody"
+        } else if finalVector.bloom >= 10 || (finalVector.exposure > 0.15 && finalVector.contrast <= -5) {
+            moodHint = "airy"
+        } else if finalVector.temperature >= 10 {
+            moodHint = "warm"
+        } else {
+            moodHint = "neutral"
+        }
+
+        let context = PhotoContentContext(
+            sceneTags: tags,
+            faceCount: faceCount,
+            captureHour: captureHour,
+            captureTimeBucket: PhotoContentContext.timeBucket(forHour: captureHour),
+            moodHint: moodHint,
+            retainsShadows: retainsShadows
+        )
+
+        let sample = PersonalStyleSample(
+            assetKey: clipID.uuidString,
+            beforeTone: beforeTone,
+            afterTone: afterTone,
+            contentContext: context,
+            appliedPresetID: finalGrade.activePresetID,
+            finalGrade: finalVector,
+            aiInitialGrade: aiInitial,
+            beautyBodyPreference: beautyDelta,
+            feedbackKind: feedbackKind
+        )
+
+        let policySnapshot = policy
+        let store = sampleStore
+        Task.detached(priority: .utility) { [weak self] in
+            do {
+                try store.append(sample, policy: policySnapshot)
+                let updatedStats = store.computeStats()
+                await MainActor.run { [weak self] in
+                    self?.datasetStats = updatedStats
+                }
+            } catch {
+                // Intentionally silent on consent denial or disk error; never blocks user editing.
+            }
+        }
+    }
+
+    private static func downsampleHistogramTo16(_ bins: [Float]) -> [Double] {
+        guard !bins.isEmpty else { return Array(repeating: 0, count: 16) }
+        let targetCount = 16
+        var out = [Double](repeating: 0, count: targetCount)
+        let bucketSize = Double(bins.count) / Double(targetCount)
+        for i in 0..<targetCount {
+            let start = Int((Double(i) * bucketSize).rounded(.down))
+            let end = max(start + 1, min(bins.count, Int((Double(i + 1) * bucketSize).rounded(.down))))
+            var sum = 0.0
+            for idx in start..<end {
+                sum += Double(max(0, bins[idx]))
+            }
+            out[i] = sum
+        }
+        let total = out.reduce(0, +)
+        if total > 1e-6 {
+            return out.map { $0 / total }
+        }
+        return out
+    }
+}
+
+private final class FPSDisplayLinkTarget: NSObject {
+    private let onTick: (CADisplayLink) -> Void
+
+    init(onTick: @escaping (CADisplayLink) -> Void) {
+        self.onTick = onTick
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        onTick(link)
+    }
+}

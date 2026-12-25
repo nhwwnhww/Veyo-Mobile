@@ -115,6 +115,7 @@ struct ProjectsHomeView: View {
     @State private var activeSafariBookmark: InspirationBookmark?
     @State private var isShowingCamera = false
     @State private var isShowingCanonMonitor = false
+    @State private var isShowingAIGovernanceSheet = false
     @ObservedObject private var lanSync: MobileLANSyncManager
     @Namespace private var filterPillNamespace
     @Namespace private var inspirationSubTabNamespace
@@ -184,6 +185,9 @@ struct ProjectsHomeView: View {
         }
         .sheet(isPresented: $isShowingLANSyncSheet) {
             LANSyncSheetView(lanSync: lanSync, projects: viewModel.projects)
+        }
+        .sheet(isPresented: $isShowingAIGovernanceSheet) {
+            AIPrivacyGovernanceSheetView(governance: viewModel.aiGovernance)
         }
         .fullScreenCover(item: $activeSafariBookmark) { bookmark in
             InAppSafariView(url: bookmark.url)
@@ -578,6 +582,25 @@ struct ProjectsHomeView: View {
                 )
             }
             .buttonStyle(.plain)
+
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                isShowingAIGovernanceSheet = true
+            } label: {
+                Image(systemName: viewModel.aiGovernance.isGranted(.localStyleTraining) ? "shield.checkered" : "shield.lefthalf.filled")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(viewModel.aiGovernance.activeLagWarningBanner != nil ? Color.orange : VeyoTheme.textPrimary)
+                    .frame(width: 30, height: 30)
+                    .background(VeyoTheme.surface, in: Circle())
+                    .overlay(
+                        Circle().stroke(
+                            viewModel.aiGovernance.activeLagWarningBanner != nil ? Color.orange.opacity(0.6) : VeyoTheme.border,
+                            lineWidth: 1
+                        )
+                    )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("AI 隐私与算力保护设置")
 
             Button {
                 isShowingCreateSheet = true

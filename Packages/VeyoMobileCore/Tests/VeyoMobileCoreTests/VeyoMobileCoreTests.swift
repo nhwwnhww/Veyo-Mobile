@@ -464,4 +464,181 @@ final class VeyoMobileCoreTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: targetURL), firstPart + secondPart)
         XCTAssertFalse(FileManager.default.fileExists(atPath: partURL.path))
     }
+
+    // MARK: - P1 AI Privacy Policy, Compute Guard & Personal Style Sample Store
+
+    func testLocalPrivacyPolicyDefaultsDenyAndPersistsExcludedFromBackup() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("veyo_policy_test_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = LocalPrivacyPolicyStore(directoryURL: dir)
+        let initial = store.load()
+        for scope in PrivacyConsentScope.allCases {
+            XCTAssertFalse(initial.isGranted(scope), "All scopes must default to false")
+            XCTAssertFalse(initial.canPerform(scope))
+        }
+        XCTAssertFalse(initial.canUpload(scope: .cloudWeightSync))
+
+        var updated = initial
+        updated.setConsent(true, for: .localStyleTraining)
+        updated.setConsent(true, for: .cloudWeightSync)
+        updated.cloudEndpoints = LocalCloudEndpointConfig(
+            cloudDriveRootURL: "veyo-drive/root",
+            modelCatalogURL: "veyo-drive/models",
+            cameraAdapterCatalogURL: "veyo-drive/adapters",
+            weightSyncEndpointURL: "veyo-drive/weights",
+            notes: "local-only"
+        )
+        _ = try store.save(updated)
+
+        let reloaded = store.load()
+        XCTAssertTrue(reloaded.isGranted(.localStyleTraining))
+        XCTAssertTrue(reloaded.isGranted(.cloudWeightSync))
+        XCTAssertFalse(reloaded.isGranted(.anonymousBaseModelContribution))
+        XCTAssertEqual(reloaded.cloudEndpoints.cloudDriveRootURL, "veyo-drive/root")
+        XCTAssertEqual(reloaded.cloudEndpoints.modelCatalogURL, "veyo-drive/models")
+        XCTAssertTrue(reloaded.cloudEndpoints.hasAnyConfiguredLink)
+
+        let resourceValues = try store.fileURL.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(resourceValues.isExcludedFromBackup, true)
+
+        let airdropURL = try store.prepareTemporaryAirDropExportURL()
+        defer { try? FileManager.default.removeItem(at: airdropURL) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: airdropURL.path))
+    }
+
+    func testComputeBudgetEvaluatorProtectsBatteryThermalAndLag() {
+        let settings = AIComputeProtectionSettings()
+
+        let lowPower = ComputeBudgetEvaluator.evaluate(
+            telemetry: ComputeTelemetryInput(isLowPowerModeEnabled: true, physicalMemoryGB: 8.0),
+            settings: settings
+        )
+        XCTAssertEqual(lowPower.status, .pausedLowPowerMode)
+        XCTAssertFalse(lowPower.isAllowedForBackgroundTraining)
+        XCTAssertFalse(lowPower.isAllowedForRealtimeAnalysis)
+
+        let thermal = ComputeBudgetEvaluator.evaluate(
+            telemetry: ComputeTelemetryInput(thermalLevel: .serious, physicalMemoryGB: 8.0),
+            settings: settings
+        )
+        XCTAssertEqual(thermal.status, .pausedThermal(.serious))
+        XCTAssertFalse(thermal.isAllowedForBackgroundTraining)
+
+        let mildLag = ComputeBudgetEvaluator.evaluate(
+            telemetry: ComputeTelemetryInput(measuredFPS: 30.0, sustainedLagSeconds: 3.0, physicalMemoryGB: 8.0),
+            settings: settings
+        )
+        XCTAssertEqual(mildLag.status, .lagWarningSuggested(fps: 30.0))
+        XCTAssertTrue(mildLag.status.shouldPromptUserToDisableAI)
+        XCTAssertFalse(mildLag.status.shouldAutoDisableAI)
+
+        let severeLag = ComputeBudgetEvaluator.evaluate(
+            telemetry: ComputeTelemetryInput(measuredFPS: 18.0, sustainedLagSeconds: 4.0, physicalMemoryGB: 8.0),
+            settings: settings
+        )
+        XCTAssertEqual(severeLag.status, .autoDisabledSevereLag(fps: 18.0))
+        XCTAssertTrue(severeLag.status.shouldAutoDisableAI)
+
+        let lowRAMUnplugged = ComputeBudgetEvaluator.evaluate(
+            telemetry: ComputeTelemetryInput(isChargingOrPluggedIn: false, physicalMemoryGB: 4.0),
+            settings: settings
+        )
+        XCTAssertEqual(lowRAMUnplugged.status, .deferredUntilIdle)
+        XCTAssertFalse(lowRAMUnplugged.isAllowedForBackgroundTraining)
+
+        let healthy = ComputeBudgetEvaluator.evaluate(
+            telemetry: ComputeTelemetryInput(isChargingOrPluggedIn: true, physicalMemoryGB: 8.0),
+            settings: settings
+        )
+        XCTAssertEqual(healthy.status, .ready)
+        XCTAssertTrue(healthy.isAllowedForBackgroundTraining)
+        XCTAssertTrue(healthy.isAllowedForRealtimeAnalysis)
+    }
+
+    func testPersonalStyleSampleStoreRequiresConsentAndAggregatesStats() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("veyo_samples_test_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = PersonalStyleSampleStore(directoryURL: dir)
+        var policy = LocalPrivacyPolicy()
+
+        let tone = PhotoToneStyleSummary(
+            lumaHistogram16: Array(repeating: 1.0 / 16.0, count: 16),
+            p05: 0.05, p25: 0.25, p50: 0.5, p75: 0.75, p95: 0.95,
+            darkRatio: 0.2, brightRatio: 0.2, clipHigh: 0.0, clipLow: 0.0,
+            meanSaturation: 0.3, warmthIndex: 0.1,
+            hueBandWeights8: Array(repeating: 0.125, count: 8),
+            tonalKeyTag: "balanced",
+            isRAWSource: true,
+            estimatedRAWHeadroomEV: 2.5
+        )
+        let context = PhotoContentContext(
+            sceneTags: ["portrait", "sweetPortrait"],
+            faceCount: 1,
+            captureHour: 17,
+            captureTimeBucket: "goldenHour",
+            moodHint: "airy",
+            retainsShadows: false
+        )
+        var grade = PhotoGradeSettings()
+        grade.exposure = 0.25
+        grade.shadows = 18
+        let vector = PersonalStyleGradeVector(from: grade)
+        let beauty = PhotoBeautyBodyDelta(
+            meanSlimFace: 0.28,
+            meanJawline: 0.20,
+            meanEyeEnlarge: 0.15,
+            meanSlimNose: 0.10,
+            meanSmallFace: 0.05,
+            meanSlimWaist: 0.18,
+            meanSlimLegs: 0.12,
+            meanElongateLegs: 0.10,
+            meanSmallHead: 0.0,
+            manualLiquifyStrokeCount: 0,
+            skinSmoothingProxy: 0.35
+        )
+
+        let sampleAccepted = PersonalStyleSample(
+            assetKey: "clip-1",
+            beforeTone: tone,
+            afterTone: tone,
+            contentContext: context,
+            finalGrade: vector,
+            aiInitialGrade: vector,
+            beautyBodyPreference: beauty,
+            feedbackKind: .aiAcceptedWithoutChanges
+        )
+
+        XCTAssertThrowsError(try store.append(sampleAccepted, policy: policy)) { error in
+            XCTAssertEqual(error as? PersonalStyleStoreError, .consentNotGranted)
+        }
+
+        policy.setConsent(true, for: .localStyleTraining)
+        try store.append(sampleAccepted, policy: policy)
+
+        let sampleTweak = PersonalStyleSample(
+            assetKey: "clip-2",
+            beforeTone: tone,
+            afterTone: tone,
+            contentContext: context,
+            finalGrade: vector,
+            aiInitialGrade: vector,
+            beautyBodyPreference: PhotoBeautyBodyDelta(),
+            feedbackKind: .aiSecondaryTweak
+        )
+        try store.append(sampleTweak, policy: policy)
+
+        let stats = store.computeStats()
+        XCTAssertEqual(stats.totalSamples, 2)
+        XCTAssertEqual(stats.aiAcceptedCount, 1)
+        XCTAssertEqual(stats.aiSecondaryTweakCount, 1)
+        XCTAssertEqual(stats.beautyBodySampleCount, 1)
+        XCTAssertEqual(stats.rawSampleCount, 2)
+
+        try store.clearAll()
+        XCTAssertEqual(store.computeStats().totalSamples, 0)
+    }
 }

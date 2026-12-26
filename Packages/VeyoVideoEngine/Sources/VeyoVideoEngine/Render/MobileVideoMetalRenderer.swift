@@ -470,7 +470,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
     }
 
     public func removeVideoMaskTexture(maskID: UUID) {
-        maskTextureLock.withLockUnchecked { state in
+        _ = maskTextureLock.withLockUnchecked { state in
             state.textures.removeValue(forKey: maskID)
         }
         requestRedraw()

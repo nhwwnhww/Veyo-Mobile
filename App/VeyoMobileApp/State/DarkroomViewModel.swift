@@ -3948,6 +3948,12 @@ public final class DarkroomViewModel {
         isTrackingVideoMask = true
         videoMaskTrackingProgress = 0.02
 
+        let progressHandler: @Sendable (VideoMaskTrackingProgress) -> Void = { [weak self] progress in
+            Task { @MainActor in
+                self?.videoMaskTrackingProgress = progress.fraction
+            }
+        }
+
         videoMaskTrackingTask = Task { [weak self] in
             let keyframes = await VideoMaskTracker.trackLightweightKeyframes(
                 assetURL: assetURL,
@@ -3956,11 +3962,7 @@ public final class DarkroomViewModel {
                 trimStart: trimBounds.start,
                 trimEnd: trimBounds.end,
                 maxKeyframes: maxKeyframes,
-                onProgress: { progress in
-                    Task { @MainActor [weak self] in
-                        self?.videoMaskTrackingProgress = progress.fraction
-                    }
-                }
+                onProgress: progressHandler
             )
 
             await MainActor.run {

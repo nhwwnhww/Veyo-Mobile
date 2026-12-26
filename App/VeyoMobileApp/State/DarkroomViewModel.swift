@@ -3761,9 +3761,10 @@ public final class DarkroomViewModel {
         isGeneratingVideoMask = true
 
         Task {
-            let result = await Task.detached(priority: .userInitiated) {
-                VideoMaskTracker.generateAnchorMask(
-                    from: frameBox.image,
+            let result: VideoMaskGenerationResult? = await Task.detached(priority: .userInitiated) {
+                guard let sourceImage = frameBox.image else { return nil }
+                return VideoMaskTracker.generateAnchorMask(
+                    from: sourceImage,
                     kind: kind,
                     seedBox: seedBox,
                     brushPoints: brushPoints
@@ -3772,16 +3773,19 @@ public final class DarkroomViewModel {
 
             await MainActor.run {
                 self.isGeneratingVideoMask = false
-                let maskID = UUID()
-                var hasRaster = false
-                if let maskCG = result.maskImage {
-                    self.renderer?.updateVideoMaskTexture(maskID: maskID, cgImage: maskCG)
-                    hasRaster = true
+                guard let result else {
+                    self.showToast("当前视频帧尚未就绪，请稍后再试")
+                    return
                 }
+                let maskID = UUID()
+                self.renderer?.updateVideoMaskTexture(maskID: maskID, cgImage: result.maskImage)
                 let initialKeyframe = VideoMaskTransformKeyframe(
                     timeSeconds: anchorTime,
-                    bounds: result.anchorBounds,
-                    confidence: 1.0
+                    centerX: result.bounds.centerX,
+                    centerY: result.bounds.centerY,
+                    width: result.bounds.width,
+                    height: result.bounds.height,
+                    confidence: result.confidence
                 )
                 let layer = VideoMaskLayer(
                     id: maskID,
@@ -3790,12 +3794,12 @@ public final class DarkroomViewModel {
                     isEnabled: true,
                     isInverted: false,
                     anchorTimeSeconds: anchorTime,
-                    anchorBounds: result.anchorBounds,
+                    anchorBounds: result.bounds,
                     keyframes: [initialKeyframe],
                     brushPoints: brushPoints,
                     trackingMode: .lightweightKeyframes,
                     adjustments: .default,
-                    hasRasterizedAnchorMask: hasRaster
+                    hasRasterizedAnchorMask: true
                 )
                 self.grade.masks.append(layer)
                 self.selectedVideoMaskID = maskID

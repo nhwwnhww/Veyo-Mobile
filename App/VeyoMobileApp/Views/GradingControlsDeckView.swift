@@ -1462,7 +1462,7 @@ struct GradingControlsDeckView: View {
                                     .padding(.vertical, 6)
                                     .foregroundStyle(isSelected ? .black : (layer.isEnabled ? VeyoTheme.textPrimary : VeyoTheme.textMuted))
                                     .background(
-                                        isSelected ? VeyoTheme.accent : VeyoTheme.surfaceElevated,
+                                        isSelected ? VeyoTheme.accent : VeyoTheme.controlSurface,
                                         in: Capsule()
                                     )
                                     .opacity(layer.isEnabled ? 1.0 : 0.55)
@@ -1518,7 +1518,7 @@ struct GradingControlsDeckView: View {
                                         .foregroundStyle(VeyoTheme.textSecondary)
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 5)
-                                        .background(VeyoTheme.surfaceElevated, in: Capsule())
+                                        .background(VeyoTheme.controlSurface, in: Capsule())
                                 }
                                 .buttonStyle(.plain)
 
@@ -1530,7 +1530,7 @@ struct GradingControlsDeckView: View {
                                         .foregroundStyle(VeyoTheme.textMuted)
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 5)
-                                        .background(VeyoTheme.surfaceElevated.opacity(0.6), in: Capsule())
+                                        .background(VeyoTheme.controlSurface.opacity(0.6), in: Capsule())
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -1563,7 +1563,7 @@ struct GradingControlsDeckView: View {
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(mask.adjustments.hasColorAdjustment ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
                                     .padding(6)
-                                    .background(VeyoTheme.surfaceElevated, in: Circle())
+                                    .background(VeyoTheme.controlSurface, in: Circle())
                             }
                             .buttonStyle(.plain)
                             .disabled(!mask.adjustments.hasColorAdjustment)
@@ -1575,7 +1575,7 @@ struct GradingControlsDeckView: View {
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.red.opacity(0.85))
                                     .padding(6)
-                                    .background(VeyoTheme.surfaceElevated, in: Circle())
+                                    .background(VeyoTheme.controlSurface, in: Circle())
                             }
                             .buttonStyle(.plain)
                         }
@@ -1603,74 +1603,74 @@ struct GradingControlsDeckView: View {
                         videoEffectSliderRow(
                             title: "对比度",
                             icon: "circle.lefthalf.striped.horizontal",
-                            valueText: String(format: "%+.0f", mask.adjustments.contrast * 100),
-                            isModified: abs(mask.adjustments.contrast) > 0.001,
+                            valueText: String(format: "%+.0f", mask.adjustments.contrast),
+                            isModified: abs(mask.adjustments.contrast) > 0.1,
                             value: Binding(
                                 get: { mask.adjustments.contrast },
                                 set: { v in onUpdateSelectedVideoMaskAdjustments { $0.contrast = v } }
                             ),
-                            range: -1.0...1.0,
-                            step: 0.02
+                            range: -100...100,
+                            step: 2
                         )
                         videoEffectSliderRow(
                             title: "高光",
                             icon: "sun.min",
-                            valueText: String(format: "%+.0f", mask.adjustments.highlights * 100),
-                            isModified: abs(mask.adjustments.highlights) > 0.001,
+                            valueText: String(format: "%+.0f", mask.adjustments.highlights),
+                            isModified: abs(mask.adjustments.highlights) > 0.1,
                             value: Binding(
                                 get: { mask.adjustments.highlights },
                                 set: { v in onUpdateSelectedVideoMaskAdjustments { $0.highlights = v } }
                             ),
-                            range: -1.0...1.0,
-                            step: 0.02
+                            range: -100...100,
+                            step: 2
                         )
                         videoEffectSliderRow(
                             title: "阴影",
                             icon: "moon.fill",
-                            valueText: String(format: "%+.0f", mask.adjustments.shadows * 100),
-                            isModified: abs(mask.adjustments.shadows) > 0.001,
+                            valueText: String(format: "%+.0f", mask.adjustments.shadows),
+                            isModified: abs(mask.adjustments.shadows) > 0.1,
                             value: Binding(
                                 get: { mask.adjustments.shadows },
                                 set: { v in onUpdateSelectedVideoMaskAdjustments { $0.shadows = v } }
                             ),
-                            range: -1.0...1.0,
-                            step: 0.02
+                            range: -100...100,
+                            step: 2
                         )
                         videoEffectSliderRow(
                             title: "色温",
                             icon: "thermometer.medium",
-                            valueText: String(format: "%+.0f", mask.adjustments.temperature * 100),
-                            isModified: abs(mask.adjustments.temperature) > 0.001,
+                            valueText: String(format: "%+.0f", mask.adjustments.temperature),
+                            isModified: abs(mask.adjustments.temperature) > 0.1,
                             value: Binding(
                                 get: { mask.adjustments.temperature },
                                 set: { v in onUpdateSelectedVideoMaskAdjustments { $0.temperature = v } }
                             ),
-                            range: -1.0...1.0,
-                            step: 0.02
+                            range: -100...100,
+                            step: 2
                         )
                         videoEffectSliderRow(
                             title: "色调",
                             icon: "drop.halffull",
-                            valueText: String(format: "%+.0f", mask.adjustments.tint * 100),
-                            isModified: abs(mask.adjustments.tint) > 0.001,
+                            valueText: String(format: "%+.0f", mask.adjustments.tint),
+                            isModified: abs(mask.adjustments.tint) > 0.1,
                             value: Binding(
                                 get: { mask.adjustments.tint },
                                 set: { v in onUpdateSelectedVideoMaskAdjustments { $0.tint = v } }
                             ),
-                            range: -1.0...1.0,
-                            step: 0.02
+                            range: -100...100,
+                            step: 2
                         )
                         videoEffectSliderRow(
                             title: "饱和度",
                             icon: "paintpalette",
-                            valueText: String(format: "%+.0f", mask.adjustments.saturation * 100),
-                            isModified: abs(mask.adjustments.saturation) > 0.001,
+                            valueText: String(format: "%+.0f", mask.adjustments.saturation),
+                            isModified: abs(mask.adjustments.saturation) > 0.1,
                             value: Binding(
                                 get: { mask.adjustments.saturation },
                                 set: { v in onUpdateSelectedVideoMaskAdjustments { $0.saturation = v } }
                             ),
-                            range: -1.0...1.0,
-                            step: 0.02
+                            range: -100...100,
+                            step: 2
                         )
                         videoEffectSliderRow(
                             title: "边缘羽化",
@@ -1739,7 +1739,7 @@ struct GradingControlsDeckView: View {
             .padding(.vertical, 7)
             .foregroundStyle(isActive ? .black : VeyoTheme.textPrimary)
             .background(
-                isActive ? VeyoTheme.accent : VeyoTheme.surfaceElevated,
+                isActive ? VeyoTheme.accent : VeyoTheme.controlSurface,
                 in: Capsule()
             )
             .overlay(
@@ -1768,7 +1768,7 @@ struct GradingControlsDeckView: View {
             .padding(.vertical, 5)
             .foregroundStyle(isActive ? VeyoTheme.accent : VeyoTheme.textSecondary)
             .background(
-                isActive ? VeyoTheme.accent.opacity(0.14) : VeyoTheme.surfaceElevated,
+                isActive ? VeyoTheme.accent.opacity(0.14) : VeyoTheme.controlSurface,
                 in: Capsule()
             )
         }

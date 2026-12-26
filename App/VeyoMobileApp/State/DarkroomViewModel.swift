@@ -3948,7 +3948,7 @@ public final class DarkroomViewModel {
         isTrackingVideoMask = true
         videoMaskTrackingProgress = 0.02
 
-        videoMaskTrackingTask = Task {
+        videoMaskTrackingTask = Task { [weak self] in
             let keyframes = await VideoMaskTracker.trackLightweightKeyframes(
                 assetURL: assetURL,
                 anchorTimeSeconds: anchorTime,
@@ -3956,15 +3956,15 @@ public final class DarkroomViewModel {
                 trimStart: trimBounds.start,
                 trimEnd: trimBounds.end,
                 maxKeyframes: maxKeyframes,
-                onProgress: { [weak self] progress in
-                    Task { @MainActor in
+                onProgress: { progress in
+                    Task { @MainActor [weak self] in
                         self?.videoMaskTrackingProgress = progress.fraction
                     }
                 }
             )
 
             await MainActor.run {
-                guard !Task.isCancelled else { return }
+                guard let self, !Task.isCancelled else { return }
                 self.isTrackingVideoMask = false
                 self.videoMaskTrackingProgress = 0
                 self.videoMaskTrackingTask = nil

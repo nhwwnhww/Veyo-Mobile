@@ -303,7 +303,10 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
     private let dummyChromaTexture: MTLTexture
     private let dummyPrevFrameTexture: MTLTexture
     private let dummyMaskTexture: MTLTexture
-    private let maskTextureLock = OSAllocatedUnfairLock<[UUID: MTLTexture]>(initialState: [:])
+    private struct MaskTextureCacheState: @unchecked Sendable {
+        var textures: [UUID: MTLTexture] = [:]
+    }
+    private let maskTextureLock = OSAllocatedUnfairLock(initialState: MaskTextureCacheState())
     private let lutCache: MetalLUTTextureCache
     private let liveToneCurveCache: ToneCurveTextureCache
     private let exportToneCurveCache: ToneCurveTextureCache
@@ -460,28 +463,28 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
                 )
             }
         }
-        maskTextureLock.withLockUnchecked { dict in
-            dict[maskID] = texture
+        maskTextureLock.withLockUnchecked { state in
+            state.textures[maskID] = texture
         }
         requestRedraw()
     }
 
     public func removeVideoMaskTexture(maskID: UUID) {
-        maskTextureLock.withLockUnchecked { dict in
-            dict.removeValue(forKey: maskID)
+        maskTextureLock.withLockUnchecked { state in
+            state.textures.removeValue(forKey: maskID)
         }
         requestRedraw()
     }
 
     public func clearAllVideoMaskTextures() {
-        maskTextureLock.withLockUnchecked { dict in
-            dict.removeAll()
+        maskTextureLock.withLockUnchecked { state in
+            state.textures.removeAll()
         }
         requestRedraw()
     }
 
     public func hasVideoMaskTexture(maskID: UUID) -> Bool {
-        maskTextureLock.withLockUnchecked { $0[maskID] != nil }
+        maskTextureLock.withLockUnchecked { $0.textures[maskID] != nil }
     }
 
     /// Captures the currently paused/active video frame as a graded sRGB `CGImage` for Point Color eyedropper sampling.
@@ -1516,7 +1519,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
             let anchorBounds = activeMask.anchorBounds
             let invScaleX = Float(anchorBounds.width / max(curBounds.width, 0.02))
             let invScaleY = Float(anchorBounds.height / max(curBounds.height, 0.02))
-            let uploadedTex = maskTextureLock.withLockUnchecked { $0[activeMask.id] }
+            let uploadedTex = maskTextureLock.withLockUnchecked { $0.textures[activeMask.id] }
             if let uploadedTex {
                 resolvedMaskTexture = uploadedTex
             }

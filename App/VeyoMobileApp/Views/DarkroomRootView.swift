@@ -220,7 +220,7 @@ struct DarkroomRootView: View {
                         availableTabs: viewModel.availableWorkspaceTabs,
                         itemCount: viewModel.mediaItems.count,
                         canExport: viewModel.canExport,
-                        showSmartFilter: viewModel.activeTab == .mediaBin
+                        showSmartFilter: (viewModel.activeTab == .mediaBin || viewModel.activeTab == .screening)
                             && (viewModel.activeProjectWorkflowMode == .photo || viewModel.mediaItems.contains { $0.assetType == .photo }),
                         onBackToProjects: {
                             viewModel.closeActiveProject()
@@ -246,6 +246,21 @@ struct DarkroomRootView: View {
                 }
 
                 switch viewModel.activeTab {
+                case .screening:
+                    ScreeningWorkspaceView(
+                        viewModel: viewModel,
+                        onOpenSmartFilter: { isShowingSmartFilter = true },
+                        onImportFiles: {
+                            isPickingCompanionProxy = false
+                            isRelinkingFolder = false
+                            isImportingCubeLUT = false
+                            isShowingFileImporter = true
+                        },
+                        onImportPhotos: {
+                            isShowingPhotosPicker = true
+                        }
+                    )
+                    .transition(.opacity)
                 case .mediaBin:
                     MediaBinView(
                         viewModel: viewModel,

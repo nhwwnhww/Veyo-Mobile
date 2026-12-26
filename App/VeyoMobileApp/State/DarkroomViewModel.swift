@@ -3,6 +3,7 @@ import CoreImage
 import CoreImage.CIFilterBuiltins
 import CoreMedia
 import Foundation
+import ImageIO
 import Observation
 import Photos
 import PhotosUI
@@ -201,6 +202,9 @@ public final class DarkroomViewModel {
     public var isComputingAutoEnhance: Bool = false
     public var isSmartEnhanceSheetPresented: Bool = false
     public var isPersonalStyleSheetPresented: Bool = false
+    public var videoHighlightsByClipID: [UUID: [VideoHighlightSegment]] = [:]
+    public var isSlimmingVideoHighlights: Bool = false
+    public var videoSlimmingProgressText: String?
     public var isAnalyzingSmartEnhance: Bool = false
     public var smartEnhanceSession: AutoEnhanceSessionResult?
     public var smartEnhanceSelectedStyleID: String?
@@ -591,7 +595,7 @@ public final class DarkroomViewModel {
     public var availableWorkspaceTabs: [WorkspaceTab] {
         switch activeProjectWorkflowMode {
         case .photo:
-            return [.mediaBin, .develop, .export]
+            return [.screening, .mediaBin, .develop, .export]
         case .video:
             return WorkspaceTab.allCases
         }
@@ -1503,6 +1507,196 @@ public final class DarkroomViewModel {
             showToast("已删除 \(deletedCount) 个原始文件并移出相册")
         } else {
             showToast("成功删除 \(deletedCount) 项，\(failedCount) 项无法删除")
+        }
+    }
+
+    // MARK: - Phase 3 Screening & Video Highlight ±15s Lossless Slimming
+
+    public func videoHighlights(for clipID: UUID) -> [VideoHighlightSegment] {
+        (videoHighlightsByClipID[clipID] ?? []).sorted { $0.startSeconds < $1.startSeconds }
+    }
+
+    public func addVideoHighlight(clipID: UUID, start: Double, end: Double, label: String? = nil) {
+        let s = max(0, min(start, end))
+        let e = max(s, max(start, end))
+        guard (e - s) >= VideoHighlightPlanner.minimumHighlightDuration else {
+            showToast("高光片段时长需大于 0.3 秒")
+            return
+        }
+        var list = videoHighlightsByClipID[clipID] ?? []
+        list.append(VideoHighlightSegment(startSeconds: s, endSeconds: e, label: label))
+        list.sort { $0.startSeconds < $1.startSeconds }
+        videoHighlightsByClipID[clipID] = list
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        showToast("已标记第 \(list.count) 段高光")
+    }
+
+    public func removeVideoHighlight(clipID: UUID, highlightID: UUID) {
+        var list = videoHighlightsByClipID[clipID] ?? []
+        list.removeAll { $0.id == highlightID }
+        videoHighlightsByClipID[clipID] = list.isEmpty ? nil : list
+    }
+
+    public func clearVideoHighlights(clipID: UUID) {
+        videoHighlightsByClipID.removeValue(forKey: clipID)
+    }
+
+    public func resolvePlayableVideoURL(for item: MediaBinItem) async -> URL? {
+        if let localID = item.photoLocalIdentifier {
+            let assets = PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: nil)
+            guard let phAsset = assets.firstObject else { return nil }
+            return await withCheckedContinuation { continuation in
+                let options = PHVideoRequestOptions()
+                options.version = .current
+                options.deliveryMode = .highQualityFormat
+                options.isNetworkAccessAllowed = true
+                PHImageManager.default().requestAVAsset(forVideo: phAsset, options: options) { avAsset, _, _ in
+                    if let urlAsset = avAsset as? AVURLAsset {
+                        continuation.resume(returning: urlAsset.url)
+                    } else {
+                        continuation.resume(returning: nil)
+                    }
+                }
+            }
+        }
+        if FileManager.default.fileExists(atPath: item.url.path) {
+            return item.url
+        }
+        return nil
+    }
+
+    public func loadScreeningPhotoImage(for item: MediaBinItem, maxDimension: CGFloat = 1600) async -> UIImage? {
+        if let localID = item.photoLocalIdentifier {
+            return await fetchPhotoPreviewImage(localIdentifier: localID, maxPixelSize: maxDimension) ?? thumbnails[item.id]
+        }
+        let url = item.url
+        let maxPx = Int(maxDimension)
+        let box = await Task.detached(priority: .userInitiated) { () -> SendableUIImageBox in
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+                return SendableUIImageBox(image: nil)
+            }
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPx
+            ]
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else {
+                return SendableUIImageBox(image: nil)
+            }
+            return SendableUIImageBox(image: UIImage(cgImage: cg))
+        }.value
+        return box.image ?? thumbnails[item.id]
+    }
+
+    /// Losslessly extracts marked highlights with `±handleSeconds` (default 15s) safety buffers,
+    /// verifies every output file, replaces the original item in the project with highlight-trimmed entries,
+    /// and only then deletes the bloated original source video.
+    public func extractHighlightsAndSlimOriginalVideo(
+        clipID: UUID,
+        handleSeconds: Double = VideoHighlightPlanner.defaultHandleSeconds
+    ) async {
+        guard !isSlimmingVideoHighlights,
+              let projectID = activeProject?.id,
+              let originalItem = mediaItems.first(where: { $0.id == clipID && $0.assetType == .video }) else { return }
+        let highlights = videoHighlights(for: clipID)
+        guard !highlights.isEmpty else {
+            showToast("请先标记至少一段高光片段")
+            return
+        }
+
+        isSlimmingVideoHighlights = true
+        videoSlimmingProgressText = "正在准备无损高光拆切…"
+        defer {
+            isSlimmingVideoHighlights = false
+            videoSlimmingProgressText = nil
+        }
+
+        guard let playableURL = await resolvePlayableVideoURL(for: originalItem) else {
+            showToast("无法读取原视频文件，已取消瘦身")
+            return
+        }
+
+        let scoped = playableURL.startAccessingSecurityScopedResource()
+        defer { if scoped { playableURL.stopAccessingSecurityScopedResource() } }
+
+        let asset = AVURLAsset(url: playableURL)
+        let duration = (try? await asset.load(.duration).seconds) ?? originalItem.metadata?.durationSeconds ?? 0
+        let mergedRanges = VideoHighlightPlanner.planSlimmedSegments(
+            highlights: highlights,
+            assetDuration: duration,
+            handleSeconds: handleSeconds
+        )
+        guard !mergedRanges.isEmpty else {
+            showToast("高光区间无效，已取消瘦身")
+            return
+        }
+
+        do {
+            let extractedFiles = try await VideoHighlightSlimmer.extractSlimmedFiles(
+                sourceURL: playableURL,
+                projectID: projectID,
+                baseFilename: originalItem.filename,
+                mergedRanges: mergedRanges
+            ) { current, total in
+                Task { @MainActor [weak self] in
+                    self?.videoSlimmingProgressText = "正在无损保留高光 (\(current)/\(total))…"
+                }
+            }
+
+            // Insert one project entry per marked highlight, pre-trimmed to exact In/Out while ±15s handles stay in the file.
+            var addedIDs: [UUID] = []
+            let baseGrade = gradesByClipID[clipID] ?? .default
+            let insertIndex = mediaItems.firstIndex(where: { $0.id == clipID }) ?? mediaItems.count
+            var nextInsert = insertIndex
+            var highlightOrdinal = 1
+            let stem = (originalItem.filename as NSString).deletingPathExtension
+
+            for fileResult in extractedFiles {
+                for mapping in fileResult.mergedRange.mappings {
+                    let newID = UUID()
+                    let displayName = "\(stem)_高光\(highlightOrdinal).\(fileResult.outputURL.pathExtension)"
+                    highlightOrdinal += 1
+                    let newItem = MediaBinItem(
+                        id: newID,
+                        url: fileResult.outputURL,
+                        filename: displayName,
+                        containerKind: .standardVideo,
+                        assetType: .video,
+                        captureDate: originalItem.captureDate,
+                        importedDate: Date(),
+                        rating: max(originalItem.rating, 3),
+                        metadata: nil,
+                        fileSizeBytes: fileResult.fileSizeBytes,
+                        isTemporaryCopy: false,
+                        scopeRootID: nil,
+                        availability: .available,
+                        relativePath: nil,
+                        bookmarkData: nil,
+                        folderBookmarkKey: nil,
+                        photoLocalIdentifier: nil,
+                        photoFormatBadge: nil
+                    )
+                    mediaItems.insert(newItem, at: min(nextInsert, mediaItems.count))
+                    nextInsert += 1
+                    var clippedGrade = baseGrade
+                    clippedGrade.trimRange = mapping.localTrimRange
+                    gradesByClipID[newID] = clippedGrade
+                    addedIDs.append(newID)
+                }
+            }
+
+            videoHighlightsByClipID.removeValue(forKey: clipID)
+            persistActiveProject()
+            enqueueMetadataAndThumbnails(for: addedIDs)
+
+            // All slimmed files are written, verified, and indexed — now safely remove original bloated source.
+            await removeItemsFromProject(ids: [clipID], deleteOriginalFiles: true)
+            let savingsPct = Int((VideoHighlightPlanner.estimatedSpaceSavingsRatio(mergedRanges: mergedRanges, assetDuration: duration) * 100).rounded())
+            showToast("已无损保留 \(addedIDs.count) 段高光（前后各留 \(Int(handleSeconds))s 缓冲，约省 \(savingsPct)% 空间）")
+        } catch {
+            showToast(error.localizedDescription)
         }
     }
 

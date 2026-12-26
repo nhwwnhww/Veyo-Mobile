@@ -96,8 +96,9 @@ xcodegen generate
 ## 更新日志 (Changelog)
 
 ### v1.4.0
-*Landscape Studio (Develop / Workspace / Export), On-Device Accelerate Beat-Sync, Music-First Smart Templates, Video Grading Overhaul, Canon Field Monitor, GPU Liquify & P1–P2 On-Device Personal AI*
+*Landscape Studio (Develop / Workspace / Export), On-Device Accelerate Beat-Sync, Music-First Smart Templates, Video Grading Overhaul, Canon Field Monitor, GPU Liquify, P1–P2 On-Device Personal AI & P3 Screening Workspace*
 
+- **P3 Screening 快速选片工作区与视频高光 ±15s 无损瘦身（Screening → Media Bin → Develop → Export）**：项目工作流新增首个 `Screening` 快速选片页（照片与视频独立定制）；**照片选片**支持全屏单张左右滑动与网格视图一键切换、右侧中部悬浮单手竖排按钮（5★ 精选 / 星标 / 一键拉起 AI 智能筛选 / 直达调色 / 删除）以及两级删除（仅移出项目 / 连同系统相册或外接盘源文件删除）；**视频选片**支持内置播放与多段 Highlight（`In`/`Out`/快捷 `±5s`）标记、时间轴可视化显示 `±15s` 安全缓冲区间与预计省空间比例，以及三级清理（仅移出项目 / **保留高光无损瘦身**——基于 `VideoHighlightPlanner` 自动合并重叠区间并通过 `AVAssetExportPresetPassthrough` 零重编码拆切、校验通过后用带 `±15s` 缓冲的高光片段替换原条目再安全删除原长视频 / 删除整个源文件）。
 - **P2 端侧个性化 AI 风格与美颜/瘦身多风格自学习模型（Personal Style Studio）**：新增 `PersonalStyleModel` / `PersonalStyleTrainer` / `PersonalStyleModelStore` 与 `PersonalStyleStudioSheetView`（已在照片暗房顶栏与 AI 隐私面板双入口挂载）；支持从本地 `style_samples.jsonl` 实时增量训练（`aiSecondaryTweak` 1.6× 权重强化二次微调、`aiAcceptedWithoutChanges` 1.3× 正向巩固）、训练前多风格分叉检测（风格/情绪/影调差异显著时弹出「新建独立风格预设」或「合并至已有模型」）、按当前照片直方图/场景/时段/RAW 宽容度自动匹配推荐与一键套用（含个人美颜瘦身偏好比例），以及 `.veyomodel.json` 个人权重 / 匿名 Base Model 种子导出导入与显式授权云盘同步。
 - **P1 端侧 AI 隐私授权、算力保护与个人风格样本库（AI Governance Foundation）**：新增 `local_policy.json` 严格默认拒绝授权体系（所有本地训练、云端权重同步、匿名基础模型贡献与云盘模型中心均默认关闭，首次开启强制弹窗确认，且链接配置仅存于本机并排除系统云备份，仅支持用户主动通过 AirDrop 分享）；内置 `ComputeBudgetGuard` 实时监测低电量省电模式、机身温度、内存压力与 `CADisplayLink` 帧率，轻度卡顿弹出提醒、严重持续卡顿自动熔断关闭 AI 分析；新增 `PersonalStyleSampleStore`（`style_samples.jsonl`）在显式授权后仅采集修图前后 16 阶直方图、RAW 宽容度、场景/时段/情绪、调色与美颜瘦身比例特征，自动区分手动修图、AI 推荐直接采纳与二次微调残差，并在首页顶栏新增「AI 隐私与算力保护」管理面板。
 - **端侧 `Accelerate/vDSP` 按需音乐卡点与音乐驱动智慧模板**：采用 `AVAssetReader` + `Accelerate/vDSP` 512 点 FFT 频谱通量、自相关 BPM 与 RMS 高潮点检测，严格按需分析（仅在开启卡点时识别）；支持按节拍（每 `1/2/4/8` 拍）、高潮点（每 `1/2/3` 个高潮）、前松后紧与仅打点模式、一键智能进曲点、高潮切点自动叠加转场（闪白光晕/缩放模糊/叠化/黑场）、素材偏短自动微调慢放（最低 0.65x）及时间线手剪尾端磁吸节拍（`±0.10s` + 触感反馈）；**Smart Templates** 升级为「先选音乐 → 按需识别节拍自动算出分镜数量 → 按顺序选素材一键卡点成片」。

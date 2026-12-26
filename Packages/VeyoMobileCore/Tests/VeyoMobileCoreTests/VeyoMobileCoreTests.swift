@@ -761,4 +761,63 @@ final class VeyoMobileCoreTests: XCTestCase {
         XCTAssertEqual(importedBase.origin, .baseModelBootstrap)
         XCTAssertEqual(modelStore.loadAll().count, 2)
     }
+
+    // MARK: - P3 Screening Video Highlight ±15s Lossless Slimming Planner
+
+    func testVideoHighlightPlannerClampsHandlesMergesOverlapsAndComputesSavings() {
+        // 1. Single highlight near start clamps lower bound to 0 and keeps +15s tail handle
+        let single = [VideoHighlightSegment(startSeconds: 5.0, endSeconds: 12.0, label: "Opening")]
+        let singlePlan = VideoHighlightPlanner.planSlimmedSegments(
+            highlights: single,
+            assetDuration: 120.0,
+            handleSeconds: 15.0
+        )
+        XCTAssertEqual(singlePlan.count, 1)
+        XCTAssertEqual(singlePlan[0].paddedStart, 0.0, accuracy: 0.001)
+        XCTAssertEqual(singlePlan[0].paddedEnd, 27.0, accuracy: 0.001)
+        XCTAssertEqual(singlePlan[0].mappings.count, 1)
+        XCTAssertEqual(singlePlan[0].mappings[0].localTrimRange.startSeconds, 5.0, accuracy: 0.001)
+        XCTAssertEqual(singlePlan[0].mappings[0].localTrimRange.endSeconds ?? -1, 12.0, accuracy: 0.001)
+
+        // 2. Two nearby highlights (gap = 20s <= 30s) merge into 1 physical file with 2 exact local trim ranges
+        let nearby = [
+            VideoHighlightSegment(startSeconds: 40.0, endSeconds: 50.0, label: "A"),
+            VideoHighlightSegment(startSeconds: 70.0, endSeconds: 80.0, label: "B")
+        ]
+        let mergedPlan = VideoHighlightPlanner.planSlimmedSegments(
+            highlights: nearby,
+            assetDuration: 300.0,
+            handleSeconds: 15.0
+        )
+        XCTAssertEqual(mergedPlan.count, 1)
+        XCTAssertEqual(mergedPlan[0].paddedStart, 25.0, accuracy: 0.001)
+        XCTAssertEqual(mergedPlan[0].paddedEnd, 95.0, accuracy: 0.001)
+        XCTAssertEqual(mergedPlan[0].mappings.count, 2)
+        // Highlight A: 40..50 inside file starting at 25 -> local 15..25
+        XCTAssertEqual(mergedPlan[0].mappings[0].localTrimRange.startSeconds, 15.0, accuracy: 0.001)
+        XCTAssertEqual(mergedPlan[0].mappings[0].localTrimRange.endSeconds ?? -1, 25.0, accuracy: 0.001)
+        // Highlight B: 70..80 inside file starting at 25 -> local 45..55
+        XCTAssertEqual(mergedPlan[0].mappings[1].localTrimRange.startSeconds, 45.0, accuracy: 0.001)
+        XCTAssertEqual(mergedPlan[0].mappings[1].localTrimRange.endSeconds ?? -1, 55.0, accuracy: 0.001)
+
+        // 3. Two distant highlights (> 30s apart) split into 2 files + accurate space savings ratio
+        let distant = [
+            VideoHighlightSegment(startSeconds: 30.0, endSeconds: 40.0, label: "Clip1"),
+            VideoHighlightSegment(startSeconds: 200.0, endSeconds: 210.0, label: "Clip2")
+        ]
+        let splitPlan = VideoHighlightPlanner.planSlimmedSegments(
+            highlights: distant,
+            assetDuration: 400.0,
+            handleSeconds: 15.0
+        )
+        XCTAssertEqual(splitPlan.count, 2)
+        // Each file is 40s (15 + 10 + 15) -> total 80s / 400s -> 80% saved
+        XCTAssertEqual(splitPlan[0].paddedDurationSeconds, 40.0, accuracy: 0.001)
+        XCTAssertEqual(splitPlan[1].paddedDurationSeconds, 40.0, accuracy: 0.001)
+        let savings = VideoHighlightPlanner.estimatedSpaceSavingsRatio(
+            mergedRanges: splitPlan,
+            assetDuration: 400.0
+        )
+        XCTAssertEqual(savings, 0.80, accuracy: 0.001)
+    }
 }

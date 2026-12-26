@@ -511,6 +511,7 @@ struct DevelopLandscapeMediaStepper: View {
 private extension WorkspaceTab {
     var landscapeSymbol: String {
         switch self {
+        case .screening: return "rectangle.stack.badge.checkmark"
         case .mediaBin: return "square.grid.2x2"
         case .develop: return "slider.horizontal.3"
         case .workspace: return "film.stack"
@@ -520,6 +521,7 @@ private extension WorkspaceTab {
 
     var landscapeShortTitle: String {
         switch self {
+        case .screening: return "选片"
         case .mediaBin: return "素材"
         case .develop: return "调色"
         case .workspace: return "剪辑"

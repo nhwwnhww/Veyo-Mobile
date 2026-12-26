@@ -1516,19 +1516,46 @@ public final class DarkroomViewModel {
         (videoHighlightsByClipID[clipID] ?? []).sorted { $0.startSeconds < $1.startSeconds }
     }
 
-    public func addVideoHighlight(clipID: UUID, start: Double, end: Double, label: String? = nil) {
+    @discardableResult
+    public func addVideoHighlight(clipID: UUID, start: Double, end: Double, label: String? = nil) -> UUID? {
         let s = max(0, min(start, end))
         let e = max(s, max(start, end))
         guard (e - s) >= VideoHighlightPlanner.minimumHighlightDuration else {
             showToast("高光片段时长需大于 0.3 秒")
-            return
+            return nil
         }
+        let segment = VideoHighlightSegment(startSeconds: s, endSeconds: e, label: label)
         var list = videoHighlightsByClipID[clipID] ?? []
-        list.append(VideoHighlightSegment(startSeconds: s, endSeconds: e, label: label))
+        list.append(segment)
         list.sort { $0.startSeconds < $1.startSeconds }
         videoHighlightsByClipID[clipID] = list
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         showToast("已标记第 \(list.count) 段高光")
+        return segment.id
+    }
+
+    public func updateVideoHighlight(
+        clipID: UUID,
+        highlightID: UUID,
+        start: Double,
+        end: Double,
+        maxDuration: Double
+    ) {
+        var list = videoHighlightsByClipID[clipID] ?? []
+        guard let idx = list.firstIndex(where: { $0.id == highlightID }) else { return }
+        let safeMax = max(VideoHighlightPlanner.minimumHighlightDuration, maxDuration.isFinite ? maxDuration : VideoHighlightPlanner.minimumHighlightDuration)
+        let minDur = min(VideoHighlightPlanner.minimumHighlightDuration, safeMax)
+        let clampedStart = min(max(0, start), max(0, safeMax - minDur))
+        let clampedEnd = min(max(clampedStart + minDur, end), safeMax)
+        let existing = list[idx]
+        list[idx] = VideoHighlightSegment(
+            id: existing.id,
+            startSeconds: clampedStart,
+            endSeconds: clampedEnd,
+            label: existing.label
+        )
+        list.sort { $0.startSeconds < $1.startSeconds }
+        videoHighlightsByClipID[clipID] = list
     }
 
     public func removeVideoHighlight(clipID: UUID, highlightID: UUID) {

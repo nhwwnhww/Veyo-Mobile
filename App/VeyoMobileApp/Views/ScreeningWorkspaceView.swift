@@ -521,7 +521,7 @@ private struct ScreeningPhotoSlideView: View {
     }
 }
 
-// MARK: - 2. Video Screening Deck (Highlight In/Out Marking + ±15s Lossless Slimming + 3-Tier Delete)
+// MARK: - 2. Video Screening Deck (Zoomable Filmstrip Highlight Timeline + Editable Handles + ±15s Lossless Slimming)
 
 private struct VideoScreeningDeckView: View {
     @Bindable var viewModel: DarkroomViewModel
@@ -533,8 +533,42 @@ private struct VideoScreeningDeckView: View {
     @State private var currentTime: Double = 0
     @State private var duration: Double = 1
     @State private var pendingInSeconds: Double?
+    @State private var selectedHighlightID: UUID?
     @State private var timeObserverToken: Any?
     @State private var isShowingCleanupDialog: Bool = false
+
+    // Zoomable filmstrip timeline state (matches Video Develop / Workspace timeline)
+    @State private var pixelsPerSecond: CGFloat = 24
+    @State private var pinchBasePPS: CGFloat = 24
+    @State private var viewportWidth: CGFloat = 320
+    @State private var scrollPosition = ScrollPosition(x: 0)
+    @State private var isUserScrollingTimeline: Bool = false
+    @State private var isProgrammaticScroll: Bool = false
+    @State private var filmstripImages: [UIImage] = []
+    @State private var filmstripTask: Task<Void, Never>?
+
+    // Highlight edge-trim drag anchors
+    @State private var isTrimmingHighlight: Bool = false
+    @State private var trimAnchorStart: Double?
+    @State private var trimAnchorEnd: Double?
+
+    private let rulerHeight: CGFloat = 16
+    private let trackHeight: CGFloat = 48
+    private let maxPPS: CGFloat = 180
+
+    private var minPPS: CGFloat {
+        let fit = (max(160, viewportWidth) * 0.85) / max(1, CGFloat(duration))
+        return min(8.0, max(0.25, fit))
+    }
+
+    private var fitPPS: CGFloat {
+        let fit = (max(160, viewportWidth) * 0.85) / max(1, CGFloat(duration))
+        return min(maxPPS, max(minPPS, fit))
+    }
+
+    private var zoomMultiplier: Double {
+        Double(pixelsPerSecond / max(0.1, fitPPS))
+    }
 
     private var currentItem: MediaBinItem? {
         guard !items.isEmpty else { return nil }
@@ -547,6 +581,14 @@ private struct VideoScreeningDeckView: View {
         return viewModel.videoHighlights(for: item.id)
     }
 
+    private var selectedHighlightEntry: (index: Int, segment: VideoHighlightSegment)? {
+        guard let selectedHighlightID else { return nil }
+        for (idx, seg) in currentHighlights.enumerated() where seg.id == selectedHighlightID {
+            return (idx, seg)
+        }
+        return nil
+    }
+
     private var plannedMergedRanges: [VideoHighlightMergedRange] {
         VideoHighlightPlanner.planSlimmedSegments(
             highlights: currentHighlights,
@@ -556,7 +598,7 @@ private struct VideoScreeningDeckView: View {
     }
 
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
             if let item = currentItem {
                 // Top clip stepper bar
                 HStack(spacing: 8) {
@@ -620,7 +662,7 @@ private struct VideoScreeningDeckView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.horizontal, 10)
 
-                // Highlight Timeline Bar & Marking Controls
+                // Zoomable Filmstrip Highlight Timeline & Editing Controls
                 highlightMarkingDock(for: item)
                     .padding(.horizontal, 12)
                     .padding(.bottom, 6)
@@ -631,6 +673,11 @@ private struct VideoScreeningDeckView: View {
         }
         .onDisappear {
             teardownPlayer()
+        }
+        .onChange(of: currentTime) { _, newTime in
+            if !isUserScrollingTimeline && !isTrimmingHighlight {
+                syncScrollToTime(newTime)
+            }
         }
         .confirmationDialog(
             "视频清理与高光瘦身",
@@ -744,102 +791,78 @@ private struct VideoScreeningDeckView: View {
         .frame(width: 44)
     }
 
+    // MARK: - Zoomable Filmstrip Highlight Timeline Dock
+
     private func highlightMarkingDock(for item: MediaBinItem) -> some View {
         let savingsPct = Int((VideoHighlightPlanner.estimatedSpaceSavingsRatio(mergedRanges: plannedMergedRanges, assetDuration: duration) * 100).rounded())
 
         return VStack(alignment: .leading, spacing: 8) {
-            // Visual timeline showing ±15s handle buffers (translucent) + exact highlights (solid accent)
-            GeometryReader { geo in
-                let width = max(1, geo.size.width)
-                let safeDur = max(0.1, duration)
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(VeyoTheme.controlSurface)
-                        .frame(height: 10)
-
-                    // ±15s buffered windows
-                    ForEach(plannedMergedRanges) { merged in
-                        let x = (merged.paddedStart / safeDur) * width
-                        let w = max(4, (merged.paddedDurationSeconds / safeDur) * width)
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(VeyoTheme.accent.opacity(0.28))
-                            .frame(width: w, height: 10)
-                            .offset(x: x)
-                    }
-
-                    // Exact marked highlights
-                    ForEach(currentHighlights) { seg in
-                        let x = (seg.startSeconds / safeDur) * width
-                        let w = max(4, (seg.durationSeconds / safeDur) * width)
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(VeyoTheme.accent)
-                            .frame(width: w, height: 10)
-                            .offset(x: x)
-                    }
-
-                    // Pending In marker
-                    if let inSec = pendingInSeconds {
-                        let x = (inSec / safeDur) * width
-                        Rectangle()
-                            .fill(Color.yellow)
-                            .frame(width: 2.5, height: 16)
-                            .offset(x: x)
-                    }
-
-                    // Playhead
-                    let playX = min(width - 2, max(0, (currentTime / safeDur) * width))
-                    Rectangle()
-                        .fill(Color.white)
-                        .frame(width: 2.5, height: 18)
-                        .offset(x: playX)
-                }
-                .frame(height: 20)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            let frac = min(1, max(0, value.location.x / width))
-                            seek(to: frac * safeDur)
-                        }
-                )
-            }
-            .frame(height: 22)
-
-            HStack(spacing: 8) {
-                Text(formatTime(currentTime))
+            // Top Timecode + Step + Zoom + Quick ±5s Row
+            HStack(spacing: 6) {
+                Text("\(formatTimePrecise(currentTime)) / \(formatTime(duration))")
                     .font(.caption2.monospacedDigit().weight(.semibold))
                     .foregroundStyle(VeyoTheme.textPrimary)
 
-                Button("-5s") { seek(to: max(0, currentTime - 5)) }
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 8)
+                Button("-5s") { seekAndScroll(to: max(0, currentTime - 5)) }
+                    .font(.system(size: 10, weight: .semibold))
+                    .padding(.horizontal, 6)
                     .padding(.vertical, 4)
                     .background(VeyoTheme.controlSurface, in: Capsule())
 
-                Button("+5s") { seek(to: min(duration, currentTime + 5)) }
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 8)
+                Button("+5s") { seekAndScroll(to: min(duration, currentTime + 5)) }
+                    .font(.system(size: 10, weight: .semibold))
+                    .padding(.horizontal, 6)
                     .padding(.vertical, 4)
                     .background(VeyoTheme.controlSurface, in: Capsule())
 
-                Spacer()
+                Spacer(minLength: 2)
 
-                if let inSec = pendingInSeconds {
-                    Text("入点 \(formatTime(inSec))")
-                        .font(.caption2.monospacedDigit().weight(.bold))
-                        .foregroundStyle(.yellow)
+                // Timeline Zoom Controls (- / x.x× / + / 适配)
+                HStack(spacing: 3) {
+                    Button {
+                        applyZoom(pixelsPerSecond / 1.5)
+                    } label: {
+                        Image(systemName: "minus.magnifyingglass")
+                            .font(.system(size: 10, weight: .semibold))
+                            .frame(width: 22, height: 22)
+                            .background(VeyoTheme.controlSurface, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        applyZoom(fitPPS)
+                    } label: {
+                        Text(String(format: "%.1f×", max(0.1, zoomMultiplier)))
+                            .font(.system(size: 9, weight: .bold).monospacedDigit())
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 3)
+                            .background(VeyoTheme.controlSurface, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        applyZoom(pixelsPerSecond * 1.5)
+                    } label: {
+                        Image(systemName: "plus.magnifyingglass")
+                            .font(.system(size: 10, weight: .semibold))
+                            .frame(width: 22, height: 22)
+                            .background(VeyoTheme.controlSurface, in: Circle())
+                    }
+                    .buttonStyle(.plain)
                 }
 
                 Button {
-                    // Quick ±5s highlight around current playhead
                     let s = max(0, currentTime - 5)
                     let e = min(duration, currentTime + 5)
-                    viewModel.addVideoHighlight(clipID: item.id, start: s, end: e)
+                    if let newID = viewModel.addVideoHighlight(clipID: item.id, start: s, end: e) {
+                        selectedHighlightID = newID
+                    }
                 } label: {
-                    Label("快标 ±5s", systemImage: "bolt.fill")
-                        .font(.caption2.weight(.bold))
+                    Label("±5s", systemImage: "bolt.fill")
+                        .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(VeyoTheme.onAccent)
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 8)
                         .padding(.vertical, 5)
                         .background(VeyoTheme.accent, in: Capsule())
                 }
@@ -847,7 +870,30 @@ private struct VideoScreeningDeckView: View {
             }
             .foregroundStyle(VeyoTheme.textPrimary)
 
-            // Marked highlight chips + space-savings summary
+            // Video Develop-Style Zoomable Filmstrip Timeline with Draggable Highlight Handles
+            zoomableHighlightTimeline(for: item)
+                .frame(height: rulerHeight + trackHeight + 8)
+
+            // Selected Highlight Precision Edit Bar (Expand / Shorten / Jump / Play)
+            if let selected = selectedHighlightEntry {
+                selectedHighlightPrecisionBar(for: item, index: selected.index, segment: selected.segment)
+            }
+
+            // Pending In Indicator
+            if let inSec = pendingInSeconds {
+                HStack(spacing: 6) {
+                    Circle().fill(Color.yellow).frame(width: 6, height: 6)
+                    Text("已设入点 \(formatTimePrecise(inSec)) · 滑到结束位置点右侧「记高光」完成标记")
+                        .font(.caption2.monospacedDigit().weight(.medium))
+                        .foregroundStyle(.yellow)
+                    Spacer()
+                    Button("清除") { pendingInSeconds = nil }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                }
+            }
+
+            // Marked Highlight Chips + Lossless Slimming Trigger
             if !currentHighlights.isEmpty {
                 HStack {
                     Text("已标 \(currentHighlights.count) 段高光 · 留 ±15s 缓冲约省 \(savingsPct)% 空间")
@@ -869,41 +915,460 @@ private struct VideoScreeningDeckView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(Array(currentHighlights.enumerated()), id: \.element.id) { idx, seg in
+                            let isSelected = (seg.id == selectedHighlightID)
                             HStack(spacing: 5) {
                                 Button {
-                                    seek(to: seg.startSeconds)
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    selectedHighlightID = seg.id
+                                    seekAndScroll(to: seg.startSeconds)
                                 } label: {
                                     Text("高光\(idx + 1) \(formatTime(seg.startSeconds))–\(formatTime(seg.endSeconds))")
-                                        .font(.caption2.monospacedDigit().weight(.medium))
-                                        .foregroundStyle(VeyoTheme.textPrimary)
+                                        .font(.caption2.monospacedDigit().weight(isSelected ? .bold : .medium))
+                                        .foregroundStyle(isSelected ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
                                 }
                                 .buttonStyle(.plain)
 
                                 Button {
+                                    if selectedHighlightID == seg.id {
+                                        selectedHighlightID = nil
+                                    }
                                     viewModel.removeVideoHighlight(clipID: item.id, highlightID: seg.id)
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .font(.caption2)
-                                        .foregroundStyle(VeyoTheme.textMuted)
+                                        .foregroundStyle(isSelected ? VeyoTheme.onAccent.opacity(0.85) : VeyoTheme.textMuted)
                                 }
                                 .buttonStyle(.plain)
                             }
                             .padding(.horizontal, 9)
                             .padding(.vertical, 5)
-                            .background(VeyoTheme.controlSurface, in: Capsule())
-                            .overlay(Capsule().stroke(VeyoTheme.accent.opacity(0.45), lineWidth: 1))
+                            .background(isSelected ? VeyoTheme.accent : VeyoTheme.controlSurface, in: Capsule())
+                            .overlay(Capsule().stroke(VeyoTheme.accent.opacity(isSelected ? 1 : 0.45), lineWidth: 1))
                         }
                     }
                 }
             } else {
-                Text("点右侧「高光入点」→ 播到结尾点「记高光」，或直接点「快标 ±5s」标记精彩片段；删视频时可选择仅保留高光并前后自动留 15s 缓冲。")
+                Text("双指捏合可放大时间轴；点击任意高光块可拖拽左右手柄自由扩张或缩短时间。")
                     .font(.caption2)
                     .foregroundStyle(VeyoTheme.textMuted)
             }
         }
-        .padding(12)
+        .padding(10)
         .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(VeyoTheme.border, lineWidth: 1))
+    }
+
+    private func zoomableHighlightTimeline(for item: MediaBinItem) -> some View {
+        GeometryReader { geo in
+            let width = max(1, geo.size.width)
+            let halfWidth = width / 2
+            let trackWidth = max(48, CGFloat(duration) * pixelsPerSecond)
+
+            ZStack {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        // Adaptive Time Ruler
+                        highlightTimeRuler(trackWidth: trackWidth)
+                            .frame(width: trackWidth, height: rulerHeight)
+
+                        // Filmstrip + ±15s Safety Buffers + Editable Highlight Overlays
+                        ZStack(alignment: .leading) {
+                            // 1. Video Frame Filmstrip Background
+                            filmstripTrack(trackWidth: trackWidth)
+                                .frame(width: trackWidth, height: trackHeight)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .stroke(VeyoTheme.border, lineWidth: 1)
+                                )
+                                .onTapGesture {
+                                    selectedHighlightID = nil
+                                }
+
+                            // 2. ±15s Safety-Buffer Windows (translucent)
+                            ForEach(plannedMergedRanges) { merged in
+                                let x = CGFloat(merged.paddedStart) * pixelsPerSecond
+                                let w = max(6, CGFloat(merged.paddedDurationSeconds) * pixelsPerSecond)
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(VeyoTheme.accent.opacity(0.18))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .strokeBorder(
+                                                VeyoTheme.accent.opacity(0.55),
+                                                style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+                                            )
+                                    )
+                                    .frame(width: w, height: trackHeight)
+                                    .offset(x: x)
+                                    .allowsHitTesting(false)
+                            }
+
+                            // 3. Interactive Highlight Segments + Draggable In/Out Handles
+                            ForEach(Array(currentHighlights.enumerated()), id: \.element.id) { idx, seg in
+                                highlightOverlayBlock(for: item, index: idx, segment: seg)
+                            }
+
+                            // 4. Pending In Marker
+                            if let inSec = pendingInSeconds {
+                                let x = CGFloat(inSec) * pixelsPerSecond
+                                Rectangle()
+                                    .fill(Color.yellow)
+                                    .frame(width: 2.5, height: trackHeight + 4)
+                                    .offset(x: x)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .frame(width: trackWidth, height: trackHeight)
+                        .coordinateSpace(name: "highlightTimeline")
+                    }
+                    .padding(.horizontal, halfWidth)
+                }
+                .scrollPosition($scrollPosition)
+                .onScrollPhaseChange { _, newPhase in
+                    switch newPhase {
+                    case .interacting, .decelerating:
+                        if !isUserScrollingTimeline {
+                            isUserScrollingTimeline = true
+                            if isPlaying {
+                                player?.pause()
+                                isPlaying = false
+                            }
+                        }
+                    case .idle:
+                        if isUserScrollingTimeline {
+                            isUserScrollingTimeline = false
+                            seek(to: currentTime, accurate: true)
+                        }
+                    default:
+                        break
+                    }
+                }
+                .onScrollGeometryChange(for: CGFloat.self) { scrollGeo in
+                    scrollGeo.contentOffset.x + scrollGeo.contentInsets.leading
+                } action: { _, newOffset in
+                    guard !isProgrammaticScroll,
+                          isUserScrollingTimeline,
+                          !isTrimmingHighlight,
+                          pixelsPerSecond > 0 else { return }
+                    let target = min(max(0, Double(newOffset / pixelsPerSecond)), duration)
+                    if abs(target - currentTime) > 0.004 {
+                        currentTime = target
+                        seek(to: target, accurate: false)
+                    }
+                }
+                .simultaneousGesture(
+                    MagnificationGesture()
+                        .onChanged { scale in
+                            let clamped = min(maxPPS, max(minPPS, pinchBasePPS * scale))
+                            pixelsPerSecond = clamped
+                            syncScrollToTime(currentTime)
+                        }
+                        .onEnded { _ in
+                            pinchBasePPS = pixelsPerSecond
+                        }
+                )
+
+                // Fixed-Center White Playhead
+                VStack(spacing: 0) {
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 7, height: 7)
+                    Capsule()
+                        .fill(Color.white)
+                        .frame(width: 2.5, height: trackHeight + 8)
+                }
+                .shadow(color: .black.opacity(0.65), radius: 3)
+                .allowsHitTesting(false)
+            }
+            .onAppear {
+                viewportWidth = width
+            }
+            .onChange(of: width) { _, newW in
+                viewportWidth = newW
+            }
+        }
+    }
+
+    private func highlightTimeRuler(trackWidth: CGFloat) -> some View {
+        let candidates: [Double] = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600]
+        let step = candidates.first(where: { CGFloat($0) * pixelsPerSecond >= 52 }) ?? 600
+        let count = Int(floor(duration / step))
+        let tickValues: [Double] = (0...max(0, count)).map { Double($0) * step }
+
+        return ZStack(alignment: .leading) {
+            ForEach(tickValues, id: \.self) { sec in
+                let x = CGFloat(sec) * pixelsPerSecond
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(step < 1 ? formatTimePrecise(sec) : formatTime(sec))
+                        .font(.system(size: 8.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(VeyoTheme.textMuted)
+                        .fixedSize()
+                    Rectangle()
+                        .fill(VeyoTheme.border)
+                        .frame(width: 1, height: 4)
+                }
+                .offset(x: x)
+            }
+        }
+        .frame(width: trackWidth, height: rulerHeight, alignment: .leading)
+        .allowsHitTesting(false)
+    }
+
+    private func filmstripTrack(trackWidth: CGFloat) -> some View {
+        Group {
+            if filmstripImages.isEmpty {
+                Rectangle()
+                    .fill(VeyoTheme.controlSurface)
+            } else {
+                let tileWidth = max(1, trackWidth / CGFloat(filmstripImages.count))
+                HStack(spacing: 0) {
+                    ForEach(Array(filmstripImages.enumerated()), id: \.offset) { _, img in
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: tileWidth, height: trackHeight)
+                            .clipped()
+                    }
+                }
+            }
+        }
+    }
+
+    private func highlightOverlayBlock(
+        for item: MediaBinItem,
+        index: Int,
+        segment: VideoHighlightSegment
+    ) -> some View {
+        let isSelected = (segment.id == selectedHighlightID)
+        let x = CGFloat(segment.startSeconds) * pixelsPerSecond
+        let w = max(24, CGFloat(segment.durationSeconds) * pixelsPerSecond)
+        let handleWidth: CGFloat = 13
+
+        return ZStack(alignment: .leading) {
+            // Highlight fill + border
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(VeyoTheme.accent.opacity(isSelected ? 0.36 : 0.28))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(isSelected ? VeyoTheme.accent : VeyoTheme.accent.opacity(0.75), lineWidth: isSelected ? 2.5 : 1.5)
+                )
+                .overlay {
+                    if w >= 38 {
+                        Text(isSelected ? "#\(index + 1) · \(String(format: "%.1fs", segment.durationSeconds))" : "#\(index + 1)")
+                            .font(.system(size: 9.5, weight: .bold).monospacedDigit())
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.black.opacity(0.62), in: Capsule())
+                            .allowsHitTesting(false)
+                    }
+                }
+                .frame(width: w, height: trackHeight)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    selectedHighlightID = segment.id
+                }
+
+            // Draggable Left (In) & Right (Out) Trim Handles when selected
+            if isSelected {
+                // Left Handle (Expand / Shorten Start)
+                highlightTrimHandle(width: handleWidth, height: trackHeight)
+                    .offset(x: -handleWidth * 0.35)
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 1, coordinateSpace: .named("highlightTimeline"))
+                            .onChanged { value in
+                                if trimAnchorStart == nil {
+                                    trimAnchorStart = segment.startSeconds
+                                    trimAnchorEnd = segment.endSeconds
+                                    isTrimmingHighlight = true
+                                    if isPlaying {
+                                        player?.pause()
+                                        isPlaying = false
+                                    }
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                }
+                                let anchorStart = trimAnchorStart ?? segment.startSeconds
+                                let anchorEnd = trimAnchorEnd ?? segment.endSeconds
+                                let deltaSec = Double(value.translation.width / max(0.1, pixelsPerSecond))
+                                let newStart = min(
+                                    max(0, anchorStart + deltaSec),
+                                    max(0, anchorEnd - VideoHighlightPlanner.minimumHighlightDuration)
+                                )
+                                viewModel.updateVideoHighlight(
+                                    clipID: item.id,
+                                    highlightID: segment.id,
+                                    start: newStart,
+                                    end: anchorEnd,
+                                    maxDuration: duration
+                                )
+                                seek(to: newStart, accurate: false)
+                            }
+                            .onEnded { _ in
+                                let finalStart = viewModel.videoHighlights(for: item.id)
+                                    .first(where: { $0.id == segment.id })?.startSeconds ?? currentTime
+                                trimAnchorStart = nil
+                                trimAnchorEnd = nil
+                                isTrimmingHighlight = false
+                                seek(to: finalStart, accurate: true)
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            }
+                    )
+
+                // Right Handle (Expand / Shorten End)
+                highlightTrimHandle(width: handleWidth, height: trackHeight)
+                    .offset(x: w - handleWidth * 0.65)
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 1, coordinateSpace: .named("highlightTimeline"))
+                            .onChanged { value in
+                                if trimAnchorEnd == nil {
+                                    trimAnchorStart = segment.startSeconds
+                                    trimAnchorEnd = segment.endSeconds
+                                    isTrimmingHighlight = true
+                                    if isPlaying {
+                                        player?.pause()
+                                        isPlaying = false
+                                    }
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                }
+                                let anchorStart = trimAnchorStart ?? segment.startSeconds
+                                let anchorEnd = trimAnchorEnd ?? segment.endSeconds
+                                let deltaSec = Double(value.translation.width / max(0.1, pixelsPerSecond))
+                                let newEnd = max(
+                                    min(duration, anchorEnd + deltaSec),
+                                    min(duration, anchorStart + VideoHighlightPlanner.minimumHighlightDuration)
+                                )
+                                viewModel.updateVideoHighlight(
+                                    clipID: item.id,
+                                    highlightID: segment.id,
+                                    start: anchorStart,
+                                    end: newEnd,
+                                    maxDuration: duration
+                                )
+                                seek(to: newEnd, accurate: false)
+                            }
+                            .onEnded { _ in
+                                let finalEnd = viewModel.videoHighlights(for: item.id)
+                                    .first(where: { $0.id == segment.id })?.endSeconds ?? currentTime
+                                trimAnchorStart = nil
+                                trimAnchorEnd = nil
+                                isTrimmingHighlight = false
+                                seek(to: finalEnd, accurate: true)
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            }
+                    )
+            }
+        }
+        .offset(x: x)
+        .zIndex(isSelected ? 10 : 5)
+    }
+
+    private func highlightTrimHandle(width: CGFloat, height: CGFloat) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(VeyoTheme.accent)
+                .frame(width: width, height: height)
+            Capsule()
+                .fill(VeyoTheme.onAccent)
+                .frame(width: 2.5, height: max(14, height * 0.44))
+        }
+        .contentShape(Rectangle().inset(by: -10))
+    }
+
+    private func selectedHighlightPrecisionBar(
+        for item: MediaBinItem,
+        index: Int,
+        segment: VideoHighlightSegment
+    ) -> some View {
+        HStack(spacing: 6) {
+            Text("高光#\(index + 1) \(formatTimePrecise(segment.startSeconds))–\(formatTimePrecise(segment.endSeconds))")
+                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                .foregroundStyle(VeyoTheme.accent)
+                .lineLimit(1)
+
+            Spacer(minLength: 2)
+
+            Button("入点至此") {
+                let target = min(currentTime, segment.endSeconds - VideoHighlightPlanner.minimumHighlightDuration)
+                guard target >= 0 else { return }
+                viewModel.updateVideoHighlight(
+                    clipID: item.id,
+                    highlightID: segment.id,
+                    start: target,
+                    end: segment.endSeconds,
+                    maxDuration: duration
+                )
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(VeyoTheme.textPrimary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(VeyoTheme.controlSurface, in: Capsule())
+            .disabled(currentTime >= segment.endSeconds - VideoHighlightPlanner.minimumHighlightDuration)
+            .opacity(currentTime >= segment.endSeconds - VideoHighlightPlanner.minimumHighlightDuration ? 0.35 : 1)
+
+            Button("出点至此") {
+                let target = max(currentTime, segment.startSeconds + VideoHighlightPlanner.minimumHighlightDuration)
+                guard target <= duration else { return }
+                viewModel.updateVideoHighlight(
+                    clipID: item.id,
+                    highlightID: segment.id,
+                    start: segment.startSeconds,
+                    end: target,
+                    maxDuration: duration
+                )
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(VeyoTheme.textPrimary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(VeyoTheme.controlSurface, in: Capsule())
+            .disabled(currentTime <= segment.startSeconds + VideoHighlightPlanner.minimumHighlightDuration)
+            .opacity(currentTime <= segment.startSeconds + VideoHighlightPlanner.minimumHighlightDuration ? 0.35 : 1)
+
+            Button {
+                seekAndScroll(to: segment.startSeconds)
+                player?.play()
+                isPlaying = true
+            } label: {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(VeyoTheme.onAccent)
+                    .frame(width: 24, height: 22)
+                    .background(VeyoTheme.accent, in: Circle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(VeyoTheme.controlSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(VeyoTheme.accent.opacity(0.35), lineWidth: 0.8))
+    }
+
+    // MARK: - Highlight Marking & Zoom Helpers
+
+    private func applyZoom(_ nextPPS: CGFloat) {
+        let clamped = min(maxPPS, max(minPPS, nextPPS))
+        pixelsPerSecond = clamped
+        pinchBasePPS = clamped
+        syncScrollToTime(currentTime)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func syncScrollToTime(_ seconds: Double) {
+        let targetX = max(0, CGFloat(min(max(0, seconds), duration)) * pixelsPerSecond)
+        isProgrammaticScroll = true
+        scrollPosition.scrollTo(x: targetX)
+        DispatchQueue.main.async {
+            self.isProgrammaticScroll = false
+        }
+    }
+
+    private func seekAndScroll(to seconds: Double) {
+        seek(to: seconds, accurate: true)
+        syncScrollToTime(seconds)
     }
 
     private func commitHighlightOut(for item: MediaBinItem) {
@@ -911,7 +1376,9 @@ private struct VideoScreeningDeckView: View {
             let start = min(inSec, currentTime)
             let end = max(inSec, currentTime)
             if (end - start) >= VideoHighlightPlanner.minimumHighlightDuration {
-                viewModel.addVideoHighlight(clipID: item.id, start: start, end: end)
+                if let newID = viewModel.addVideoHighlight(clipID: item.id, start: start, end: end) {
+                    selectedHighlightID = newID
+                }
                 pendingInSeconds = nil
                 return
             }
@@ -919,7 +1386,9 @@ private struct VideoScreeningDeckView: View {
         // Fallback when Out tapped without prior In: mark [current - 5s, current + 5s]
         let s = max(0, currentTime - 5)
         let e = min(duration, currentTime + 5)
-        viewModel.addVideoHighlight(clipID: item.id, start: s, end: e)
+        if let newID = viewModel.addVideoHighlight(clipID: item.id, start: s, end: e) {
+            selectedHighlightID = newID
+        }
         pendingInSeconds = nil
     }
 
@@ -928,6 +1397,7 @@ private struct VideoScreeningDeckView: View {
         guard next != currentIndex else { return }
         teardownPlayer()
         pendingInSeconds = nil
+        selectedHighlightID = nil
         currentIndex = next
     }
 
@@ -937,25 +1407,96 @@ private struct VideoScreeningDeckView: View {
         guard let url = await viewModel.resolvePlayableVideoURL(for: item) else { return }
         let asset = AVURLAsset(url: url)
         let loadedDuration = (try? await asset.load(.duration).seconds) ?? item.metadata?.durationSeconds ?? 1.0
-        duration = max(0.5, loadedDuration.isFinite ? loadedDuration : 1.0)
+        let safeDuration = max(0.5, loadedDuration.isFinite ? loadedDuration : 1.0)
+        duration = safeDuration
         currentTime = 0
         pendingInSeconds = nil
+        selectedHighlightID = currentHighlights.first?.id
+
+        let initialPPS = fitPPS
+        pixelsPerSecond = initialPPS
+        pinchBasePPS = initialPPS
+        syncScrollToTime(0)
 
         let avPlayer = AVPlayer(playerItem: AVPlayerItem(asset: asset))
-        let interval = CMTime(seconds: 0.1, preferredTimescale: 600)
+        let interval = CMTime(seconds: 0.05, preferredTimescale: 600)
         let token = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
             MainActor.assumeIsolated {
                 let sec = time.seconds
-                if sec.isFinite {
+                if sec.isFinite && !self.isUserScrollingTimeline && !self.isTrimmingHighlight {
                     self.currentTime = sec
                 }
             }
         }
         self.timeObserverToken = token
         self.player = avPlayer
+
+        startFilmstripGeneration(url: url, clipID: item.id, totalDuration: safeDuration)
+    }
+
+    private func startFilmstripGeneration(url: URL, clipID: UUID, totalDuration: Double) {
+        filmstripTask?.cancel()
+        filmstripImages = []
+        let slotCount = min(24, max(10, Int((totalDuration / 3.0).rounded(.up))))
+
+        filmstripTask = Task(priority: .utility) {
+            let chunks: [Range<Int>] = [
+                0..<min(4, slotCount),
+                min(4, slotCount)..<min(12, slotCount),
+                min(12, slotCount)..<slotCount
+            ].filter { !$0.isEmpty }
+
+            var accumulated: [UIImage] = []
+            accumulated.reserveCapacity(slotCount)
+
+            for range in chunks {
+                if Task.isCancelled { return }
+                let batch = await Self.extractFilmstripBatch(
+                    url: url,
+                    totalDuration: totalDuration,
+                    slotCount: slotCount,
+                    range: range
+                )
+                if Task.isCancelled { return }
+                accumulated.append(contentsOf: batch)
+                guard currentItem?.id == clipID else { return }
+                filmstripImages = accumulated
+            }
+        }
+    }
+
+    private nonisolated static func extractFilmstripBatch(
+        url: URL,
+        totalDuration: Double,
+        slotCount: Int,
+        range: Range<Int>
+    ) async -> [UIImage] {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 140, height: 96)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.35, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.35, preferredTimescale: 600)
+
+        var batch: [UIImage] = []
+        batch.reserveCapacity(range.count)
+        for i in range {
+            if Task.isCancelled { break }
+            let sampleSec = totalDuration * (Double(i) + 0.5) / Double(slotCount)
+            let cmTime = CMTime(seconds: min(max(0, sampleSec), max(0, totalDuration - 0.02)), preferredTimescale: 600)
+            if let result = try? await generator.image(at: cmTime) {
+                batch.append(UIImage(cgImage: result.image))
+            }
+        }
+        return batch
     }
 
     private func teardownPlayer() {
+        filmstripTask?.cancel()
+        filmstripTask = nil
         if let token = timeObserverToken, let p = player {
             p.removeTimeObserver(token)
         }
@@ -963,6 +1504,10 @@ private struct VideoScreeningDeckView: View {
         player?.pause()
         player = nil
         isPlaying = false
+        isUserScrollingTimeline = false
+        isTrimmingHighlight = false
+        trimAnchorStart = nil
+        trimAnchorEnd = nil
     }
 
     private func togglePlayPause() {
@@ -976,10 +1521,11 @@ private struct VideoScreeningDeckView: View {
         }
     }
 
-    private func seek(to seconds: Double) {
+    private func seek(to seconds: Double, accurate: Bool = true) {
         let clamped = min(max(0, seconds), duration)
         currentTime = clamped
-        player?.seek(to: CMTime(seconds: clamped, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        let tol = accurate ? CMTime.zero : CMTime(seconds: 0.06, preferredTimescale: 600)
+        player?.seek(to: CMTime(seconds: clamped, preferredTimescale: 600), toleranceBefore: tol, toleranceAfter: tol)
     }
 
     private func formatTime(_ seconds: Double) -> String {
@@ -987,5 +1533,12 @@ private struct VideoScreeningDeckView: View {
         let mins = total / 60
         let secs = total % 60
         return String(format: "%02d:%02d", mins, secs)
+    }
+
+    private func formatTimePrecise(_ seconds: Double) -> String {
+        let safe = max(0, seconds.isFinite ? seconds : 0)
+        let mins = Int(safe) / 60
+        let rem = safe - Double(mins * 60)
+        return String(format: "%02d:%04.1f", mins, rem)
     }
 }

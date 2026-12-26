@@ -22,9 +22,28 @@ public final class PersonalAIGovernanceManager {
     public var activeLagWarningBanner: String?
     public var statusToast: String?
 
+    // MARK: - P5 Cloud Tiered Model Hub & Camera Adapter Packs
+    public private(set) var modelCatalog: [CloudAIModelDescriptor] = CloudModelHubDefaults.starterModels
+    public private(set) var installedModels: [InstalledAIModelRecord] = []
+    public private(set) var latestBenchmarkByModelID: [String: AIModelBenchmarkResult] = [:]
+    public private(set) var modelCatalogSourceLabel: String = "内置离线初始清单"
+    public private(set) var isRefreshingModelCatalog: Bool = false
+    public private(set) var installingModelID: String? = nil
+    public private(set) var benchmarkingModelID: String? = nil
+    public var modelHubNotice: String? = nil
+
+    public private(set) var cameraAdapterCatalog: [CameraAdapterPackDescriptor] = CloudModelHubDefaults.starterCameraAdapters
+    public private(set) var installedCameraAdapters: [InstalledCameraAdapterRecord] = []
+    public private(set) var cameraAdapterSourceLabel: String = "内置离线初始清单"
+    public private(set) var isRefreshingAdapterCatalog: Bool = false
+    public private(set) var installingAdapterID: String? = nil
+    public var cameraAdapterNotice: String? = nil
+
     @ObservationIgnored private let policyStore: LocalPrivacyPolicyStore
     @ObservationIgnored private let sampleStore: PersonalStyleSampleStore
     @ObservationIgnored private let modelStore: PersonalStyleModelStore
+    @ObservationIgnored private let cloudModelStore: CloudModelHubStore
+    @ObservationIgnored private let cameraAdapterStore: CameraAdapterPackStore
     @ObservationIgnored nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
     @ObservationIgnored private var isUnderMemoryPressure: Bool = false
     @ObservationIgnored private var isInteractiveBusy: Bool = false
@@ -45,15 +64,29 @@ public final class PersonalAIGovernanceManager {
     public init(
         policyStore: LocalPrivacyPolicyStore = LocalPrivacyPolicyStore(),
         sampleStore: PersonalStyleSampleStore = PersonalStyleSampleStore(),
-        modelStore: PersonalStyleModelStore = PersonalStyleModelStore()
+        modelStore: PersonalStyleModelStore = PersonalStyleModelStore(),
+        cloudModelStore: CloudModelHubStore = CloudModelHubStore(),
+        cameraAdapterStore: CameraAdapterPackStore = CameraAdapterPackStore()
     ) {
         self.policyStore = policyStore
         self.sampleStore = sampleStore
         self.modelStore = modelStore
+        self.cloudModelStore = cloudModelStore
+        self.cameraAdapterStore = cameraAdapterStore
         let loadedPolicy = policyStore.load()
         self.policy = loadedPolicy
         self.datasetStats = sampleStore.computeStats()
         self.personalModels = modelStore.loadAll()
+        let loadedHubModels = cloudModelStore.loadInstalled()
+        self.installedModels = loadedHubModels
+        var initialBenchmarks: [String: AIModelBenchmarkResult] = [:]
+        for rec in loadedHubModels {
+            if let b = rec.lastBenchmark {
+                initialBenchmarks[rec.id] = b
+            }
+        }
+        self.latestBenchmarkByModelID = initialBenchmarks
+        self.installedCameraAdapters = cameraAdapterStore.loadInstalled()
         self.budgetSnapshot = ComputeBudgetEvaluator.evaluate(
             telemetry: Self.readLiveTelemetry(
                 isUnderMemoryPressure: false,
@@ -697,6 +730,326 @@ public final class PersonalAIGovernanceManager {
             retainsShadows: false
         )
         return (tone, context)
+    }
+
+    // MARK: - P5 Cloud Tiered Model Hub & Camera Adapter Packs
+
+    public var devicePhysicalMemoryGB: Double {
+        Double(ProcessInfo.processInfo.physicalMemory) / (1024.0 * 1024.0 * 1024.0)
+    }
+
+    public var deviceAvailableStorageGB: Double {
+        let homeURL = URL(fileURLWithPath: NSHomeDirectory())
+        if let values = try? homeURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
+            if let important = values.volumeAvailableCapacityForImportantUsage, important > 0 {
+                return Double(important) / (1024.0 * 1024.0 * 1024.0)
+            }
+            if let cap = values.volumeAvailableCapacity, cap > 0 {
+                return Double(cap) / (1024.0 * 1024.0 * 1024.0)
+            }
+        }
+        return 16.0
+    }
+
+    public var totalInstalledModelsBytes: Int64 {
+        installedModels.reduce(0) { $0 + $1.diskBytes }
+    }
+
+    public var totalInstalledAdaptersBytes: Int64 {
+        installedCameraAdapters.reduce(0) { $0 + $1.diskBytes }
+    }
+
+    /// Highest-tier installed Video Precision Tracking model (fulfills P4 `.cloudPrecisionReserved` slot).
+    public var installedPrecisionTrackingModel: InstalledAIModelRecord? {
+        let matching = installedModels.filter { $0.descriptor.category == .videoPrecisionTracking }
+        let rank: (AIModelSizeTier) -> Int = { tier in
+            switch tier {
+            case .large: return 3
+            case .medium: return 2
+            case .small: return 1
+            }
+        }
+        return matching.max { rank($0.descriptor.tier) < rank($1.descriptor.tier) }
+    }
+
+    public func isModelInstalled(_ id: String) -> Bool {
+        installedModels.contains { $0.id == id }
+    }
+
+    public func installedModelRecord(_ id: String) -> InstalledAIModelRecord? {
+        installedModels.first { $0.id == id }
+    }
+
+    public func isCameraAdapterInstalled(_ id: String) -> Bool {
+        installedCameraAdapters.contains { $0.id == id }
+    }
+
+    public func compatibility(for model: CloudAIModelDescriptor) -> DeviceCompatibilityAssessment {
+        CloudModelDeviceEvaluator.evaluate(
+            model: model,
+            physicalMemoryGB: devicePhysicalMemoryGB,
+            availableStorageGB: deviceAvailableStorageGB,
+            thermalLevel: budgetSnapshot.telemetry.thermalLevel,
+            isLowPowerMode: budgetSnapshot.telemetry.isLowPowerModeEnabled
+        )
+    }
+
+    private func resolveCloudCatalogURL(explicitRaw: String, defaultFilename: String) -> URL? {
+        let trimmed = explicitRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty,
+           let url = URL(string: trimmed),
+           let scheme = url.scheme?.lowercased(),
+           scheme == "https" || scheme == "http" {
+            return url
+        }
+        let rootTrimmed = policy.cloudEndpoints.cloudDriveRootURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rootTrimmed.isEmpty,
+           var rootURL = URL(string: rootTrimmed),
+           let scheme = rootURL.scheme?.lowercased(),
+           scheme == "https" || scheme == "http" {
+            rootURL.appendPathComponent(defaultFilename)
+            return rootURL
+        }
+        return nil
+    }
+
+    public func refreshCloudModelCatalog() async {
+        guard policy.canPerform(.cloudDriveModelHub) else {
+            modelHubNotice = "请先在「隐私与算力」页开启「云盘模型库与相机补丁包」授权后再拉取云端清单。"
+            return
+        }
+        guard let url = resolveCloudCatalogURL(explicitRaw: policy.cloudEndpoints.modelCatalogURL, defaultFilename: "model_catalog.json") else {
+            modelHubNotice = "未在 local_policy.json 中配置有效的模型分级清单 URL，当前展示内置离线初始清单。"
+            return
+        }
+        isRefreshingModelCatalog = true
+        defer { isRefreshingModelCatalog = false }
+        do {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 15
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                modelHubNotice = "云端清单返回 HTTP \(http.statusCode)，已保留当前清单。"
+                return
+            }
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let manifest = try decoder.decode(CloudModelCatalogManifest.self, from: data)
+            var merged = manifest.models
+            let remoteIDs = Set(merged.map(\.id))
+            for starter in CloudModelHubDefaults.starterModels where !remoteIDs.contains(starter.id) {
+                merged.append(starter)
+            }
+            modelCatalog = merged
+            modelCatalogSourceLabel = manifest.catalogTitle.isEmpty ? "个人云盘清单" : manifest.catalogTitle
+            modelHubNotice = "已从个人云盘同步 \(manifest.models.count) 个分级模型条目。"
+            statusToast = "云端模型清单已更新"
+        } catch {
+            modelHubNotice = "拉取云端清单失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func installModel(_ descriptor: CloudAIModelDescriptor) async {
+        guard installingModelID == nil else { return }
+        if descriptor.isPaidTierReserved {
+            modelHubNotice = "「\(descriptor.name)」为未来摄影大师付费服务预留接口，当前仅展示规格预览。"
+            return
+        }
+        let assess = compatibility(for: descriptor)
+        if !assess.fitsInFreeStorage {
+            modelHubNotice = assess.summary
+            return
+        }
+
+        var remoteData: Data? = nil
+        var sourceLabel = "内置初始规格包"
+        if let rawURL = descriptor.downloadURL?.trimmingCharacters(in: .whitespacesAndNewlines), !rawURL.isEmpty {
+            guard policy.canPerform(.cloudDriveModelHub) else {
+                modelHubNotice = "下载远程模型需先开启「云盘模型库与相机补丁包」授权。"
+                return
+            }
+            guard let targetURL = URL(string: rawURL),
+                  let scheme = targetURL.scheme?.lowercased(),
+                  scheme == "https" || scheme == "http" else {
+                modelHubNotice = "模型下载地址无效，请检查清单配置。"
+                return
+            }
+            installingModelID = descriptor.id
+            defer { installingModelID = nil }
+            do {
+                var request = URLRequest(url: targetURL)
+                request.timeoutInterval = 30
+                let (data, response) = try await URLSession.shared.data(for: request)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    modelHubNotice = "模型下载失败（HTTP \(http.statusCode)）。"
+                    return
+                }
+                remoteData = data
+                sourceLabel = "个人云盘下载"
+            } catch {
+                modelHubNotice = "模型下载失败：\(error.localizedDescription)"
+                return
+            }
+        } else {
+            installingModelID = descriptor.id
+        }
+        defer { installingModelID = nil }
+
+        do {
+            installedModels = try cloudModelStore.install(
+                descriptor: descriptor,
+                payloadData: remoteData,
+                sourceLabel: sourceLabel
+            )
+            modelHubNotice = "已安装「\(descriptor.name)」（\(descriptor.tier.shortLabel) · 约 \(Int(descriptor.sizeMB)) MB）。"
+            statusToast = "已安装 \(descriptor.name)"
+        } catch {
+            modelHubNotice = "安装失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func uninstallModel(id: String) {
+        let name = installedModels.first(where: { $0.id == id })?.descriptor.name ?? "模型"
+        do {
+            installedModels = try cloudModelStore.uninstall(id: id)
+            modelHubNotice = "已卸载「\(name)」并释放本地存储空间。"
+            statusToast = "已卸载 \(name)"
+        } catch {
+            modelHubNotice = "卸载失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func benchmarkModel(_ descriptor: CloudAIModelDescriptor) async {
+        guard benchmarkingModelID == nil else { return }
+        benchmarkingModelID = descriptor.id
+        let ramGB = devicePhysicalMemoryGB
+        let result = await Task.detached(priority: .userInitiated) {
+            CloudModelDeviceEvaluator.runOnDeviceBenchmark(for: descriptor, physicalMemoryGB: ramGB)
+        }.value
+        benchmarkingModelID = nil
+        latestBenchmarkByModelID[descriptor.id] = result
+        if isModelInstalled(descriptor.id), let updated = try? cloudModelStore.updateBenchmark(result) {
+            installedModels = updated
+        }
+        modelHubNotice = "【\(descriptor.name)】\(result.summary)"
+    }
+
+    public func refreshCameraAdapterCatalog() async {
+        guard policy.canPerform(.cloudDriveModelHub) else {
+            cameraAdapterNotice = "请先在「隐私与算力」页开启「云盘模型库与相机补丁包」授权后再拉取云端补丁清单。"
+            return
+        }
+        guard let url = resolveCloudCatalogURL(explicitRaw: policy.cloudEndpoints.cameraAdapterCatalogURL, defaultFilename: "camera_adapters.json") else {
+            cameraAdapterNotice = "未在 local_policy.json 中配置有效的相机补丁包清单 URL，当前展示内置离线清单。"
+            return
+        }
+        isRefreshingAdapterCatalog = true
+        defer { isRefreshingAdapterCatalog = false }
+        do {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 15
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                cameraAdapterNotice = "云端补丁清单返回 HTTP \(http.statusCode)，已保留当前清单。"
+                return
+            }
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let manifest = try decoder.decode(CameraAdapterCatalogManifest.self, from: data)
+            var merged = CloudModelHubDefaults.starterCameraAdapters.filter { $0.isBuiltInReady }
+            let builtInIDs = Set(merged.map(\.id))
+            for item in manifest.adapters where !builtInIDs.contains(item.id) {
+                merged.append(item)
+            }
+            let remoteIDs = Set(merged.map(\.id))
+            for starter in CloudModelHubDefaults.starterCameraAdapters where !starter.isBuiltInReady && !remoteIDs.contains(starter.id) {
+                merged.append(starter)
+            }
+            cameraAdapterCatalog = merged
+            cameraAdapterSourceLabel = manifest.catalogTitle.isEmpty ? "个人云盘清单" : manifest.catalogTitle
+            cameraAdapterNotice = "已同步 \(manifest.adapters.count) 个相机格式补丁包条目。"
+            statusToast = "相机补丁包清单已更新"
+        } catch {
+            cameraAdapterNotice = "拉取相机补丁包清单失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func installCameraAdapter(_ descriptor: CameraAdapterPackDescriptor) async {
+        guard !descriptor.isBuiltInReady, installingAdapterID == nil else { return }
+        var remoteData: Data? = nil
+        var sourceLabel = "内置补丁配置包"
+        if let rawURL = descriptor.downloadURL?.trimmingCharacters(in: .whitespacesAndNewlines), !rawURL.isEmpty {
+            guard policy.canPerform(.cloudDriveModelHub) else {
+                cameraAdapterNotice = "下载远程相机补丁包需先开启「云盘模型库与相机补丁包」授权。"
+                return
+            }
+            guard let targetURL = URL(string: rawURL),
+                  let scheme = targetURL.scheme?.lowercased(),
+                  scheme == "https" || scheme == "http" else {
+                cameraAdapterNotice = "相机补丁包下载地址无效。"
+                return
+            }
+            installingAdapterID = descriptor.id
+            defer { installingAdapterID = nil }
+            do {
+                var request = URLRequest(url: targetURL)
+                request.timeoutInterval = 20
+                let (data, response) = try await URLSession.shared.data(for: request)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    cameraAdapterNotice = "下载补丁包失败（HTTP \(http.statusCode)）。"
+                    return
+                }
+                remoteData = data
+                sourceLabel = "个人云盘下载"
+            } catch {
+                cameraAdapterNotice = "下载补丁包失败：\(error.localizedDescription)"
+                return
+            }
+        } else {
+            installingAdapterID = descriptor.id
+        }
+        defer { installingAdapterID = nil }
+
+        do {
+            installedCameraAdapters = try cameraAdapterStore.install(
+                descriptor: descriptor,
+                payloadData: remoteData,
+                sourceLabel: sourceLabel
+            )
+            cameraAdapterNotice = "已安装「\(descriptor.name)」（支持 \(descriptor.supportedExtensions.joined(separator: " / "))）。"
+            statusToast = "已安装 \(descriptor.vendor.displayName) 补丁包"
+        } catch {
+            cameraAdapterNotice = "安装补丁包失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func uninstallCameraAdapter(id: String) {
+        let name = installedCameraAdapters.first(where: { $0.id == id })?.descriptor.name ?? "补丁包"
+        do {
+            installedCameraAdapters = try cameraAdapterStore.uninstall(id: id)
+            cameraAdapterNotice = "已卸载「\(name)」并释放本地空间。"
+            statusToast = "已卸载 \(name)"
+        } catch {
+            cameraAdapterNotice = "卸载补丁包失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func importCameraAdapterPack(from url: URL) {
+        do {
+            let imported = try cameraAdapterStore.importAdapterPack(from: url)
+            installedCameraAdapters = cameraAdapterStore.loadInstalled()
+            if !cameraAdapterCatalog.contains(where: { $0.id == imported.id }) {
+                cameraAdapterCatalog.append(imported)
+            }
+            cameraAdapterNotice = "已导入「\(imported.name)」（\(imported.supportedExtensions.joined(separator: " / "))）。"
+            statusToast = "已导入相机补丁包"
+        } catch {
+            cameraAdapterNotice = "导入失败：请确认文件为合法的 .veyoadapter.json 格式（\(error.localizedDescription)）。"
+        }
+    }
+
+    public func prepareCameraAdapterExportURL(id: String) -> URL? {
+        try? cameraAdapterStore.prepareExportURL(for: id)
     }
 }
 

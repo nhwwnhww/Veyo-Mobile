@@ -3870,7 +3870,16 @@ public final class DarkroomViewModel {
         guard let id = selectedVideoMask?.id,
               let idx = grade.masks.firstIndex(where: { $0.id == id }) else { return }
         if mode == .cloudPrecisionReserved {
-            showToast("精细逐帧跟踪将接入云端模型库（P5 预留），当前保持轻量实时追踪")
+            if let installed = aiGovernance.installedPrecisionTrackingModel {
+                grade.masks[idx].trackingMode = .cloudPrecisionReserved
+                if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                renderer?.updateGrade(grade)
+                schedulePersistActiveProject()
+                showToast("已切换至精细追踪：\(installed.descriptor.name)（\(installed.descriptor.tier.shortLabel)）")
+            } else {
+                showToast("请先在首页「AI 与模型中心 → 云端模型库」按需下载视频精准追踪模型")
+            }
             return
         }
         grade.masks[idx].trackingMode = mode

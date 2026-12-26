@@ -1,15 +1,30 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import VeyoMobileCore
 
-/// Settings & Consent Governance sheet for Veyo's P1 On-Device AI Foundation:
-/// - Explicit opt-in consent toggles (first-time prompt required, zero silent uploads)
-/// - Live Compute / Battery / Thermal / Lag protection status & toggles
-/// - Local-only `local_policy.json` cloud drive links & AirDrop-only sharing
-/// - Local Personal Style Sample statistics & one-tap purge
+private enum AIGovernanceHubTab: String, CaseIterable, Identifiable {
+    case privacyAndCompute
+    case cloudModelHub
+    case cameraAdapters
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .privacyAndCompute: return "隐私与算力"
+        case .cloudModelHub: return "云端模型库"
+        case .cameraAdapters: return "相机补丁包"
+        }
+    }
+}
+
+/// Unified AI Privacy, Compute Guard, Cloud Tiered Model Hub (P5), and Camera Adapter Packs (P5) sheet.
 struct AIPrivacyGovernanceSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var governance: PersonalAIGovernanceManager
 
+    @State private var activeTab: AIGovernanceHubTab = .privacyAndCompute
+    @State private var selectedTierFilter: AIModelSizeTier? = nil
     @State private var pendingConsentScope: PrivacyConsentScope?
     @State private var cloudDriveRootURL: String = ""
     @State private var modelCatalogURL: String = ""
@@ -19,23 +34,48 @@ struct AIPrivacyGovernanceSheetView: View {
     @State private var isConfirmingClearSamples: Bool = false
     @State private var isConfirmingResetPolicy: Bool = false
     @State private var isShowingPersonalStyleStudio: Bool = false
+    @State private var isImportingAdapterFile: Bool = false
     @State private var airDropPolicyURL: URL?
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    computeGuardCard
-                    consentSectionCard
-                    localDatasetCard
-                    localPolicyEndpointsCard
+            VStack(spacing: 0) {
+                Picker("功能分区", selection: $activeTab) {
+                    ForEach(AIGovernanceHubTab.allCases) { tab in
+                        Text(tab.title).tag(tab)
+                    }
                 }
+                .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
-                .padding(.top, 10)
-                .padding(.bottom, 28)
+                .padding(.top, 8)
+                .padding(.bottom, 10)
+                .background(VeyoTheme.canvas)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        switch activeTab {
+                        case .privacyAndCompute:
+                            computeGuardCard
+                            consentSectionCard
+                            localDatasetCard
+                            localPolicyEndpointsCard
+                        case .cloudModelHub:
+                            cloudModelHubOverviewCard
+                            cloudModelTierFilterRow
+                            cloudModelCardsList
+                        case .cameraAdapters:
+                            cameraAdapterOverviewCard
+                            builtInFormatsSectionCard
+                            onDemandCameraAdaptersSection
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                    .padding(.bottom, 28)
+                }
             }
             .background(VeyoTheme.canvas.ignoresSafeArea())
-            .navigationTitle("AI 隐私与算力保护")
+            .navigationTitle("AI 与模型中心")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -80,6 +120,15 @@ struct AIPrivacyGovernanceSheetView: View {
             .sheet(isPresented: $isShowingPersonalStyleStudio) {
                 PersonalStyleStudioSheetView(governance: governance)
             }
+            .fileImporter(
+                isPresented: $isImportingAdapterFile,
+                allowedContentTypes: [.json],
+                allowsMultipleSelection: false
+            ) { result in
+                if case .success(let urls) = result, let url = urls.first {
+                    governance.importCameraAdapterPack(from: url)
+                }
+            }
             .alert("重置本地策略文件？", isPresented: $isConfirmingResetPolicy) {
                 Button("取消", role: .cancel) {}
                 Button("全部重置", role: .destructive) {
@@ -93,7 +142,7 @@ struct AIPrivacyGovernanceSheetView: View {
         }
     }
 
-    // MARK: - 1. Compute & Battery Guard Card
+    // MARK: - Tab 1: Privacy & Compute Guard
 
     private var computeGuardCard: some View {
         let snap = governance.budgetSnapshot
@@ -193,8 +242,6 @@ struct AIPrivacyGovernanceSheetView: View {
         .background(VeyoTheme.controlSurface, in: Capsule())
     }
 
-    // MARK: - 2. Explicit Opt-In Consents Card
-
     private var consentSectionCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label("隐私与显式授权（默认全部关闭）", systemImage: "hand.raised.fill")
@@ -211,7 +258,6 @@ struct AIPrivacyGovernanceSheetView: View {
                         get: { governance.isGranted(scope) },
                         set: { newValue in
                             if newValue {
-                                // Always require explicit confirmation before enabling
                                 pendingConsentScope = scope
                             } else {
                                 governance.setConsent(false, for: scope)
@@ -253,8 +299,6 @@ struct AIPrivacyGovernanceSheetView: View {
                 .stroke(VeyoTheme.border, lineWidth: 1)
         )
     }
-
-    // MARK: - 3. Local Personal Style Sample Collector Card
 
     private var localDatasetCard: some View {
         let stats = governance.datasetStats
@@ -330,8 +374,6 @@ struct AIPrivacyGovernanceSheetView: View {
         .padding(.vertical, 7)
         .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
-
-    // MARK: - 4. Local-Only Policy & Cloud Links (`local_policy.json`)
 
     private var localPolicyEndpointsCard: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -430,6 +472,522 @@ struct AIPrivacyGovernanceSheetView: View {
                 )
         }
     }
+
+    // MARK: - Tab 2: Cloud Tiered Model Hub (Small / Medium / Large)
+
+    private var cloudModelHubOverviewCard: some View {
+        let installedSize = ByteCountFormatter.string(fromByteCount: governance.totalInstalledModelsBytes, countStyle: .file)
+        let ramText = String(format: "%.1f GB", governance.devicePhysicalMemoryGB)
+        let freeText = String(format: "%.1f GB", governance.deviceAvailableStorageGB)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("云端分级模型库", systemImage: "icloud.and.arrow.down")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(VeyoTheme.textPrimary)
+                Spacer()
+                Text(governance.modelCatalogSourceLabel)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(VeyoTheme.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(VeyoTheme.accent.opacity(0.14), in: Capsule())
+            }
+
+            Text("根据手机内存与剩余空间按需下载小 / 中 / 大档位模型，支持随时卸载释放空间与一键本机实测跑分。")
+                .font(.caption)
+                .foregroundStyle(VeyoTheme.textSecondary)
+
+            HStack(spacing: 8) {
+                statPill(title: "本机内存", value: ramText)
+                statPill(title: "剩余空间", value: freeText)
+                statPill(title: "已装模型", value: "\(governance.installedModels.count) 个")
+                statPill(title: "已占空间", value: installedSize)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    if !governance.isGranted(.cloudDriveModelHub) {
+                        pendingConsentScope = .cloudDriveModelHub
+                    } else {
+                        Task { await governance.refreshCloudModelCatalog() }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if governance.isRefreshingModelCatalog {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.clockwise.icloud")
+                        }
+                        Text(governance.isGranted(.cloudDriveModelHub) ? "从个人云盘刷新清单" : "授权并连接云盘清单")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.onAccent)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(VeyoTheme.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(governance.isRefreshingModelCatalog)
+            }
+
+            if let notice = governance.modelHubNotice {
+                Text(notice)
+                    .font(.caption2)
+                    .foregroundStyle(VeyoTheme.textSecondary)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+        .padding(14)
+        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(VeyoTheme.border, lineWidth: 1)
+        )
+    }
+
+    private var cloudModelTierFilterRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                tierFilterPill(title: "全部档位", isSelected: selectedTierFilter == nil) {
+                    selectedTierFilter = nil
+                }
+                ForEach(AIModelSizeTier.allCases) { tier in
+                    tierFilterPill(title: tier.badgeTitle, isSelected: selectedTierFilter == tier) {
+                        selectedTierFilter = tier
+                    }
+                }
+            }
+        }
+    }
+
+    private func tierFilterPill(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            action()
+        } label: {
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(isSelected ? VeyoTheme.onActivePill : VeyoTheme.textSecondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    isSelected ? VeyoTheme.activePill : VeyoTheme.controlSurface,
+                    in: Capsule()
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var filteredCatalogModels: [CloudAIModelDescriptor] {
+        guard let selectedTierFilter else { return governance.modelCatalog }
+        return governance.modelCatalog.filter { $0.tier == selectedTierFilter }
+    }
+
+    private var cloudModelCardsList: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(filteredCatalogModels) { model in
+                cloudModelCard(model)
+            }
+        }
+    }
+
+    private func cloudModelCard(_ model: CloudAIModelDescriptor) -> some View {
+        let assess = governance.compatibility(for: model)
+        let installed = governance.installedModelRecord(model.id)
+        let benchmark = governance.latestBenchmarkByModelID[model.id] ?? installed?.lastBenchmark
+        let isInstalling = governance.installingModelID == model.id
+        let isBenchmarking = governance.benchmarkingModelID == model.id
+
+        let ratingColor: Color = {
+            switch assess.rating {
+            case .recommended: return .green
+            case .smooth: return VeyoTheme.accent
+            case .heavy: return .orange
+            case .notRecommended: return .red
+            }
+        }()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: model.category.systemImage)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(model.isPaidTierReserved ? VeyoTheme.ratingStar : VeyoTheme.accent)
+                    .frame(width: 24, height: 24)
+                    .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(model.name)
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                        if installed != nil {
+                            Text("已安装")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.green)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.green.opacity(0.14), in: Capsule())
+                        }
+                    }
+                    Text(model.subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                }
+
+                Spacer(minLength: 4)
+
+                Text(model.isPaidTierReserved ? "付费预留" : assess.rating.displayTitle)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(model.isPaidTierReserved ? VeyoTheme.ratingStar : ratingColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background((model.isPaidTierReserved ? VeyoTheme.ratingStar : ratingColor).opacity(0.15), in: Capsule())
+            }
+
+            HStack(spacing: 8) {
+                telemetryChip(icon: "internaldrive", label: String(format: "%.0f MB", model.sizeMB))
+                telemetryChip(icon: "memorychip", label: String(format: "≥%.0fGB · %@", model.minRAMGB, model.recommendedChip))
+            }
+
+            if !model.capabilities.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(model.capabilities, id: \.self) { cap in
+                            Text(cap)
+                                .font(.system(size: 10))
+                                .foregroundStyle(VeyoTheme.textMuted)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(VeyoTheme.canvas, in: Capsule())
+                        }
+                    }
+                }
+            }
+
+            Text(assess.summary)
+                .font(.caption2)
+                .foregroundStyle(VeyoTheme.textMuted)
+
+            if let benchmark {
+                HStack(spacing: 6) {
+                    Image(systemName: "gauge.with.dots.needle.67percent")
+                        .font(.caption2)
+                        .foregroundStyle(VeyoTheme.accent)
+                    Text(benchmark.summary)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            HStack(spacing: 8) {
+                if model.isPaidTierReserved {
+                    Text(model.priceTierHint ?? "未来摄影大师付费服务预留")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.ratingStar)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else if installed != nil {
+                    Button(role: .destructive) {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        governance.uninstallModel(id: model.id)
+                    } label: {
+                        Label("卸载释放空间", systemImage: "trash")
+                            .font(.caption2.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+                } else {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        Task { await governance.installModel(model) }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isInstalling {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "arrow.down.circle.fill")
+                            }
+                            Text(isInstalling ? "安装中..." : "按需下载安装")
+                        }
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(VeyoTheme.onAccent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(VeyoTheme.accent, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isInstalling || !assess.fitsInFreeStorage)
+                }
+
+                if !model.isPaidTierReserved {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        Task { await governance.benchmarkModel(model) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isBenchmarking {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "speedometer")
+                            }
+                            Text(isBenchmarking ? "测速中" : "跑分测速")
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .stroke(VeyoTheme.border, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBenchmarking)
+                }
+            }
+        }
+        .padding(14)
+        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(installed != nil ? Color.green.opacity(0.4) : VeyoTheme.border, lineWidth: 1)
+        )
+    }
+
+    // MARK: - Tab 3: Camera & Mobile Format Adapter Packs
+
+    private var cameraAdapterOverviewCard: some View {
+        let installedSize = ByteCountFormatter.string(fromByteCount: governance.totalInstalledAdaptersBytes, countStyle: .file)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("相机与手机格式适配中心", systemImage: "camera.filters")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(VeyoTheme.textPrimary)
+                Spacer()
+                Text("已装 \(governance.installedCameraAdapters.count) 包 · \(installedSize)")
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(VeyoTheme.accent)
+            }
+
+            Text("佳能全系、Apple iOS 与主流安卓手机（OPPO / vivo / 华为 / 小米）默认内置开箱即用；其余相机品牌补丁包按需下载，保持 App 安装包轻巧。")
+                .font(.caption)
+                .foregroundStyle(VeyoTheme.textSecondary)
+
+            HStack(spacing: 8) {
+                Button {
+                    if !governance.isGranted(.cloudDriveModelHub) {
+                        pendingConsentScope = .cloudDriveModelHub
+                    } else {
+                        Task { await governance.refreshCameraAdapterCatalog() }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if governance.isRefreshingAdapterCatalog {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.clockwise.icloud")
+                        }
+                        Text("云盘刷新补丁")
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.onAccent)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(VeyoTheme.accent, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(governance.isRefreshingAdapterCatalog)
+
+                Button {
+                    isImportingAdapterFile = true
+                } label: {
+                    Label("导入 .veyoadapter", systemImage: "square.and.arrow.down.on.square")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .stroke(VeyoTheme.border, lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+
+            if let notice = governance.cameraAdapterNotice {
+                Text(notice)
+                    .font(.caption2)
+                    .foregroundStyle(VeyoTheme.textSecondary)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+        .padding(14)
+        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(VeyoTheme.border, lineWidth: 1)
+        )
+    }
+
+    private var builtInFormatsSectionCard: some View {
+        let builtIns = governance.cameraAdapterCatalog.filter { $0.isBuiltInReady }
+        return VStack(alignment: .leading, spacing: 10) {
+            Label("已内置原生支持（免下载）", systemImage: "checkmark.seal.fill")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.green)
+
+            ForEach(builtIns) { pack in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Label(pack.name, systemImage: pack.vendor.systemImage)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                        Spacer()
+                        Text("已就绪")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.green)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.14), in: Capsule())
+                    }
+
+                    Text(pack.subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(VeyoTheme.textSecondary)
+
+                    Text("格式：\(pack.supportedExtensions.joined(separator: " · "))")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(VeyoTheme.textMuted)
+                }
+                .padding(10)
+                .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+        .padding(14)
+        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(VeyoTheme.border, lineWidth: 1)
+        )
+    }
+
+    private var onDemandCameraAdaptersSection: some View {
+        let onDemand = governance.cameraAdapterCatalog.filter { !$0.isBuiltInReady }
+        return VStack(alignment: .leading, spacing: 10) {
+            Label("按需下载相机补丁包（富士 / 尼康 / 索尼 / 飞思 / 哈苏）", systemImage: "shippingbox.fill")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(VeyoTheme.textPrimary)
+
+            ForEach(onDemand) { pack in
+                let isInstalled = governance.isCameraAdapterInstalled(pack.id)
+                let isInstalling = governance.installingAdapterID == pack.id
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(pack.name)
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(VeyoTheme.textPrimary)
+                                if isInstalled {
+                                    Text("已安装")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(.green)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.green.opacity(0.14), in: Capsule())
+                                }
+                            }
+                            Text(pack.subtitle)
+                                .font(.caption2)
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                        }
+                        Spacer()
+                        Text(String(format: "%.1f MB", pack.sizeMB))
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(VeyoTheme.textMuted)
+                    }
+
+                    Text("支持后缀：\(pack.supportedExtensions.joined(separator: " / "))")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(VeyoTheme.accent)
+
+                    Text("色彩管道：\(pack.colorPipelines.joined(separator: " · "))")
+                        .font(.caption2)
+                        .foregroundStyle(VeyoTheme.textMuted)
+
+                    HStack(spacing: 8) {
+                        if isInstalled {
+                            Button(role: .destructive) {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                governance.uninstallCameraAdapter(id: pack.id)
+                            } label: {
+                                Label("卸载释放空间", systemImage: "trash")
+                                    .font(.caption2.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 7)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.red)
+
+                            if let exportURL = governance.prepareCameraAdapterExportURL(id: pack.id) {
+                                ShareLink(item: exportURL) {
+                                    Label("分享", systemImage: "paperplane")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(VeyoTheme.textPrimary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 7)
+                                        .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        } else {
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                Task { await governance.installCameraAdapter(pack) }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if isInstalling {
+                                        ProgressView().controlSize(.mini)
+                                    } else {
+                                        Image(systemName: "arrow.down.circle.fill")
+                                    }
+                                    Text(isInstalling ? "安装中..." : "下载并启用补丁包")
+                                }
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(VeyoTheme.onAccent)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(VeyoTheme.accent, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isInstalling)
+                        }
+                    }
+                }
+                .padding(14)
+                .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(isInstalled ? Color.green.opacity(0.4) : VeyoTheme.border, lineWidth: 1)
+                )
+            }
+        }
+    }
+
+    // MARK: - Helpers
 
     private func syncDraftEndpointsFromPolicy() {
         let cfg = governance.policy.cloudEndpoints

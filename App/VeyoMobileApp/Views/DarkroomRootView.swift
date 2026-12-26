@@ -212,7 +212,7 @@ struct DarkroomRootView: View {
     private func projectWorkspace(project: VeyoProject) -> some View {
         GeometryReader { screenGeo in
             let isLandscape = screenGeo.size.width > screenGeo.size.height
-            let hideTopBar = isLandscape && (viewModel.activeTab == .develop || viewModel.activeTab == .workspace || viewModel.activeTab == .export)
+            let hideTopBar = isLandscape && (viewModel.activeTab == .screening || viewModel.activeTab == .develop || viewModel.activeTab == .workspace || viewModel.activeTab == .export)
 
             VStack(spacing: hideTopBar ? 0 : 8) {
                 if !hideTopBar {

@@ -42,32 +42,37 @@ struct ScreeningWorkspaceView: View {
     }
 
     var body: some View {
-        VStack(spacing: 8) {
-            if hasBothMediaTypes {
-                Picker("选片类型", selection: $mediaMode) {
-                    ForEach(ScreeningMediaMode.allCases) { mode in
-                        Text("\(mode.title) (\(mode == .photo ? photoItems.count : videoItems.count))")
-                            .tag(mode)
+        GeometryReader { proxy in
+            let isLandscape = proxy.size.width > proxy.size.height
+            VStack(spacing: isLandscape ? 0 : 8) {
+                if hasBothMediaTypes && !isLandscape {
+                    Picker("选片类型", selection: $mediaMode) {
+                        ForEach(ScreeningMediaMode.allCases) { mode in
+                            Text("\(mode.title) (\(mode == .photo ? photoItems.count : videoItems.count))")
+                                .tag(mode)
+                        }
                     }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 14)
                 }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 14)
-            }
 
-            if viewModel.mediaItems.isEmpty {
-                emptyScreeningPrompt
-            } else if effectiveMode == .photo {
-                PhotoScreeningDeckView(
-                    viewModel: viewModel,
-                    items: photoItems,
-                    onOpenSmartFilter: onOpenSmartFilter
-                )
-            } else {
-                VideoScreeningDeckView(
-                    viewModel: viewModel,
-                    items: videoItems
-                )
+                if viewModel.mediaItems.isEmpty {
+                    emptyScreeningPrompt
+                } else if effectiveMode == .photo {
+                    PhotoScreeningDeckView(
+                        viewModel: viewModel,
+                        items: photoItems,
+                        isLandscape: isLandscape,
+                        onOpenSmartFilter: onOpenSmartFilter
+                    )
+                } else {
+                    VideoScreeningDeckView(
+                        viewModel: viewModel,
+                        items: videoItems
+                    )
+                }
             }
+            .frame(width: proxy.size.width, height: proxy.size.height)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
@@ -153,12 +158,16 @@ struct ScreeningWorkspaceView: View {
 private struct PhotoScreeningDeckView: View {
     @Bindable var viewModel: DarkroomViewModel
     let items: [MediaBinItem]
+    let isLandscape: Bool
     let onOpenSmartFilter: () -> Void
 
     @State private var currentItemID: UUID?
     @State private var isGridMode: Bool = false
     @State private var onlyRatedFilter: Bool = false
     @State private var deletingTarget: MediaBinItem?
+    @State private var selectedBatchIDs: Set<UUID> = []
+    @State private var isGridMultiSelectActive: Bool = false
+    @State private var isShowingBatchDeleteDialog: Bool = false
 
     private var displayedItems: [MediaBinItem] {
         onlyRatedFilter ? items.filter { $0.rating > 0 } : items
@@ -176,52 +185,96 @@ private struct PhotoScreeningDeckView: View {
         return idx
     }
 
+    private var isFullBleedLandscapePhoto: Bool {
+        isLandscape && !isGridMode && !displayedItems.isEmpty
+    }
+
     var body: some View {
-        VStack(spacing: 8) {
-            // Compact Screening top strip
-            HStack(spacing: 8) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        isGridMode.toggle()
+        VStack(spacing: isFullBleedLandscapePhoto ? 0 : 8) {
+            if !isFullBleedLandscapePhoto {
+                // Compact Screening top strip (portrait or grid overview)
+                HStack(spacing: 8) {
+                    if isLandscape {
+                        Button {
+                            viewModel.switchTab(to: .mediaBin)
+                        } label: {
+                            Label("素材库", systemImage: "chevron.left")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(VeyoTheme.surface, in: Capsule())
+                                .overlay(Capsule().stroke(VeyoTheme.border, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
                     }
-                } label: {
-                    Label(isGridMode ? "单张滑切" : "网格总览", systemImage: isGridMode ? "rectangle.portrait" : "square.grid.3x3")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(VeyoTheme.textPrimary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(VeyoTheme.surface, in: Capsule())
-                        .overlay(Capsule().stroke(VeyoTheme.border, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
 
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        onlyRatedFilter.toggle()
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            isGridMode.toggle()
+                        }
+                    } label: {
+                        Label(isGridMode ? "单张滑切" : "网格总览", systemImage: isGridMode ? "rectangle.portrait" : "square.grid.3x3")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(VeyoTheme.surface, in: Capsule())
+                            .overlay(Capsule().stroke(VeyoTheme.border, lineWidth: 1))
                     }
-                } label: {
-                    Label(onlyRatedFilter ? "仅看已选" : "全部照片", systemImage: onlyRatedFilter ? "star.fill" : "photo.stack")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(onlyRatedFilter ? VeyoTheme.onAccent : VeyoTheme.textSecondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(onlyRatedFilter ? VeyoTheme.accent : VeyoTheme.surface, in: Capsule())
-                        .overlay(Capsule().stroke(onlyRatedFilter ? VeyoTheme.accent : VeyoTheme.border, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
+                    .buttonStyle(.plain)
 
-                Spacer()
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            onlyRatedFilter.toggle()
+                        }
+                    } label: {
+                        Label(onlyRatedFilter ? "仅看已选" : "全部照片", systemImage: onlyRatedFilter ? "star.fill" : "photo.stack")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(onlyRatedFilter ? VeyoTheme.onAccent : VeyoTheme.textSecondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(onlyRatedFilter ? VeyoTheme.accent : VeyoTheme.surface, in: Capsule())
+                            .overlay(Capsule().stroke(onlyRatedFilter ? VeyoTheme.accent : VeyoTheme.border, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
 
-                if !displayedItems.isEmpty {
-                    Text("\(currentIndex + 1) / \(displayedItems.count)")
-                        .font(.caption2.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(VeyoTheme.textSecondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(VeyoTheme.surface, in: Capsule())
+                    if isGridMode && !displayedItems.isEmpty {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                if isGridMultiSelectActive || !selectedBatchIDs.isEmpty {
+                                    isGridMultiSelectActive = false
+                                    selectedBatchIDs.removeAll()
+                                } else {
+                                    isGridMultiSelectActive = true
+                                }
+                            }
+                        } label: {
+                            let active = isGridMultiSelectActive || !selectedBatchIDs.isEmpty
+                            Label(active ? "取消多选" : "批量选择", systemImage: active ? "checkmark.circle.fill" : "checklist")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(active ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(active ? VeyoTheme.accent : VeyoTheme.surface, in: Capsule())
+                                .overlay(Capsule().stroke(active ? VeyoTheme.accent : VeyoTheme.border, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Spacer()
+
+                    if !displayedItems.isEmpty {
+                        Text("\(currentIndex + 1) / \(displayedItems.count)")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(VeyoTheme.surface, in: Capsule())
+                    }
                 }
+                .padding(.horizontal, 14)
             }
-            .padding(.horizontal, 14)
 
             if displayedItems.isEmpty {
                 VStack(spacing: 10) {
@@ -239,52 +292,83 @@ private struct PhotoScreeningDeckView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if isGridMode {
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 108), spacing: 6)], spacing: 6) {
-                        ForEach(displayedItems) { item in
-                            Button {
-                                currentItemID = item.id
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    isGridMode = false
-                                }
-                            } label: {
-                                ZStack(alignment: .bottomTrailing) {
-                                    if let thumb = viewModel.thumbnails[item.id] {
-                                        Image(uiImage: thumb)
-                                            .resizable()
-                                            .scaledToFill()
-                                            .frame(height: 112)
-                                            .clipped()
+                ZStack(alignment: .bottom) {
+                    ScrollView {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 108), spacing: 6)], spacing: 6) {
+                            ForEach(displayedItems) { item in
+                                let isBatchSelected = selectedBatchIDs.contains(item.id)
+                                Button {
+                                    if isGridMultiSelectActive || !selectedBatchIDs.isEmpty {
+                                        toggleBatchSelection(for: item.id)
                                     } else {
-                                        VeyoTheme.surface
-                                            .frame(height: 112)
-                                            .overlay(Image(systemName: "photo").foregroundStyle(VeyoTheme.textMuted))
-                                    }
-                                    if item.rating > 0 {
-                                        HStack(spacing: 2) {
-                                            Image(systemName: "star.fill")
-                                                .font(.system(size: 8))
-                                            Text("\(item.rating)")
-                                                .font(.system(size: 9, weight: .bold).monospacedDigit())
+                                        currentItemID = item.id
+                                        withAnimation(.easeInOut(duration: 0.18)) {
+                                            isGridMode = false
                                         }
-                                        .foregroundStyle(VeyoTheme.ratingStar)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 2)
-                                        .background(Color.black.opacity(0.68), in: Capsule())
-                                        .padding(5)
                                     }
+                                } label: {
+                                    ZStack(alignment: .bottomTrailing) {
+                                        if let thumb = viewModel.thumbnails[item.id] {
+                                            Image(uiImage: thumb)
+                                                .resizable()
+                                                .scaledToFill()
+                                                .frame(height: 112)
+                                                .clipped()
+                                        } else {
+                                            VeyoTheme.surface
+                                                .frame(height: 112)
+                                                .overlay(Image(systemName: "photo").foregroundStyle(VeyoTheme.textMuted))
+                                        }
+
+                                        if isGridMultiSelectActive || !selectedBatchIDs.isEmpty {
+                                            VStack {
+                                                HStack {
+                                                    Image(systemName: isBatchSelected ? "checkmark.circle.fill" : "circle")
+                                                        .font(.system(size: 18, weight: .semibold))
+                                                        .foregroundStyle(isBatchSelected ? VeyoTheme.accent : Color.white.opacity(0.85))
+                                                        .shadow(color: .black.opacity(0.6), radius: 3)
+                                                        .padding(6)
+                                                    Spacer()
+                                                }
+                                                Spacer()
+                                            }
+                                        }
+
+                                        if item.rating > 0 {
+                                            HStack(spacing: 2) {
+                                                Image(systemName: "star.fill")
+                                                    .font(.system(size: 8))
+                                                Text("\(item.rating)")
+                                                    .font(.system(size: 9, weight: .bold).monospacedDigit())
+                                            }
+                                            .foregroundStyle(VeyoTheme.ratingStar)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 2)
+                                            .background(Color.black.opacity(0.68), in: Capsule())
+                                            .padding(5)
+                                        }
+                                    }
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .stroke(
+                                                isBatchSelected ? VeyoTheme.accent : (currentItem?.id == item.id ? VeyoTheme.accent.opacity(0.7) : VeyoTheme.border),
+                                                lineWidth: isBatchSelected ? 2.5 : (currentItem?.id == item.id ? 2 : 0.75)
+                                            )
+                                    )
                                 }
-                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .stroke(currentItem?.id == item.id ? VeyoTheme.accent : VeyoTheme.border, lineWidth: currentItem?.id == item.id ? 2 : 0.75)
-                                )
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, selectedBatchIDs.isEmpty ? 16 : 76)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 16)
+
+                    if !selectedBatchIDs.isEmpty {
+                        batchActionBar
+                            .padding(.bottom, 12)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
             } else {
                 // Full-bleed single-photo horizontal swipe deck + right-middle floating thumb action bar
@@ -294,24 +378,100 @@ private struct PhotoScreeningDeckView: View {
                         set: { currentItemID = $0 }
                     )) {
                         ForEach(displayedItems) { item in
-                            ScreeningPhotoSlideView(viewModel: viewModel, item: item)
-                                .tag(item.id)
+                            ScreeningPhotoSlideView(
+                                viewModel: viewModel,
+                                item: item,
+                                isLandscape: isLandscape
+                            )
+                            .tag(item.id)
                         }
                     }
                     .tabViewStyle(.page(indexDisplayMode: .never))
                     .background(VeyoTheme.canvas)
 
+                    // Subtle accent outline when current photo is in batch selection
+                    if let active = currentItem, selectedBatchIDs.contains(active.id) {
+                        RoundedRectangle(cornerRadius: isFullBleedLandscapePhoto ? 0 : 16, style: .continuous)
+                            .stroke(VeyoTheme.accent.opacity(0.85), lineWidth: 2.5)
+                            .allowsHitTesting(false)
+                    }
+
+                    // Landscape floating top-left HUD (keeps wide photos edge-to-edge while preserving navigation)
+                    if isFullBleedLandscapePhoto {
+                        VStack {
+                            HStack(spacing: 8) {
+                                Button {
+                                    viewModel.switchTab(to: .mediaBin)
+                                } label: {
+                                    Image(systemName: "chevron.left")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(VeyoTheme.textPrimary)
+                                        .frame(width: 28, height: 28)
+                                        .background(.ultraThinMaterial, in: Circle())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        isGridMode = true
+                                    }
+                                } label: {
+                                    Label("网格", systemImage: "square.grid.3x3")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(VeyoTheme.textPrimary)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 6)
+                                        .background(.ultraThinMaterial, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        onlyRatedFilter.toggle()
+                                    }
+                                } label: {
+                                    Label(onlyRatedFilter ? "仅已选" : "全部", systemImage: onlyRatedFilter ? "star.fill" : "photo.stack")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(onlyRatedFilter ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 6)
+                                        .background(onlyRatedFilter ? AnyShapeStyle(VeyoTheme.accent) : AnyShapeStyle(.ultraThinMaterial), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+
+                                Text("\(currentIndex + 1) / \(displayedItems.count)")
+                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(VeyoTheme.textPrimary)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 6)
+                                    .background(.ultraThinMaterial, in: Capsule())
+
+                                Spacer()
+                            }
+                            .padding(.leading, 14)
+                            .padding(.top, 10)
+                            Spacer()
+                        }
+                    }
+
                     // Right-middle floating vertical action buttons (ergonomic one-handed thumb zone)
                     if let active = currentItem {
                         HStack {
                             Spacer()
-                            rightFloatingThumbBar(for: active)
-                                .padding(.trailing, 12)
+                            rightFloatingThumbBar(for: active, isCompactLandscape: isLandscape)
+                                .padding(.trailing, isLandscape ? 14 : 12)
                         }
                     }
 
-                    // Bottom filename + star status pill
-                    if let active = currentItem {
+                    // Bottom bar: Batch Action Bar when items are selected, otherwise filename + star pill
+                    if !selectedBatchIDs.isEmpty {
+                        VStack {
+                            Spacer()
+                            batchActionBar
+                                .padding(.bottom, isLandscape ? 10 : 12)
+                        }
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    } else if let active = currentItem {
                         VStack {
                             Spacer()
                             HStack(spacing: 8) {
@@ -342,19 +502,26 @@ private struct PhotoScreeningDeckView: View {
                             .padding(.vertical, 6)
                             .background(.ultraThinMaterial, in: Capsule())
                             .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.75))
-                            .padding(.bottom, 12)
+                            .padding(.bottom, isLandscape ? 10 : 12)
                         }
                         .allowsHitTesting(false)
                     }
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .padding(.horizontal, 8)
-                .padding(.bottom, 6)
+                .clipShape(RoundedRectangle(cornerRadius: isFullBleedLandscapePhoto ? 0 : 16, style: .continuous))
+                .padding(.horizontal, isFullBleedLandscapePhoto ? 0 : 8)
+                .padding(.bottom, isFullBleedLandscapePhoto ? 0 : 6)
             }
         }
         .onAppear {
             if currentItemID == nil {
                 currentItemID = displayedItems.first?.id
+            }
+        }
+        .onChange(of: items.map(\.id)) { _, newIDs in
+            let valid = Set(newIDs)
+            selectedBatchIDs = selectedBatchIDs.intersection(valid)
+            if selectedBatchIDs.isEmpty {
+                isGridMultiSelectActive = false
             }
         }
         .confirmationDialog(
@@ -368,7 +535,8 @@ private struct PhotoScreeningDeckView: View {
             Button("仅移出项目（保留源文件）") {
                 guard let target = deletingTarget else { return }
                 deletingTarget = nil
-                advanceSelectionBeforeRemoving(target.id)
+                selectedBatchIDs.remove(target.id)
+                advanceSelectionBeforeRemoving([target.id])
                 Task {
                     await viewModel.removeItemsFromProject(ids: [target.id], deleteOriginalFiles: false)
                 }
@@ -376,7 +544,8 @@ private struct PhotoScreeningDeckView: View {
             Button("连同源文件一并删除", role: .destructive) {
                 guard let target = deletingTarget else { return }
                 deletingTarget = nil
-                advanceSelectionBeforeRemoving(target.id)
+                selectedBatchIDs.remove(target.id)
+                advanceSelectionBeforeRemoving([target.id])
                 Task {
                     await viewModel.removeItemsFromProject(ids: [target.id], deleteOriginalFiles: true)
                 }
@@ -387,16 +556,182 @@ private struct PhotoScreeningDeckView: View {
         } message: {
             Text("选择「仅移出项目」不会改动你的相册或外接硬盘原图；选择「连同源文件删除」将彻底释放存储空间。")
         }
+        .confirmationDialog(
+            "批量删除已选的 \(selectedBatchIDs.count) 张照片",
+            isPresented: $isShowingBatchDeleteDialog,
+            titleVisibility: .visible
+        ) {
+            Button("仅移出项目（保留源文件）") {
+                let ids = selectedBatchIDs
+                selectedBatchIDs.removeAll()
+                isGridMultiSelectActive = false
+                advanceSelectionBeforeRemoving(ids)
+                Task {
+                    await viewModel.removeItemsFromProject(ids: ids, deleteOriginalFiles: false)
+                }
+            }
+            Button("连同源文件一并删除", role: .destructive) {
+                let ids = selectedBatchIDs
+                selectedBatchIDs.removeAll()
+                isGridMultiSelectActive = false
+                advanceSelectionBeforeRemoving(ids)
+                Task {
+                    await viewModel.removeItemsFromProject(ids: ids, deleteOriginalFiles: true)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将对已选择的 \(selectedBatchIDs.count) 张照片执行批量移除或彻底删除原文件。")
+        }
     }
 
-    private func rightFloatingThumbBar(for item: MediaBinItem) -> some View {
+    private func toggleBatchSelection(for id: UUID) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        withAnimation(.easeInOut(duration: 0.16)) {
+            if selectedBatchIDs.contains(id) {
+                selectedBatchIDs.remove(id)
+            } else {
+                selectedBatchIDs.insert(id)
+            }
+        }
+    }
+
+    private var batchActionBar: some View {
+        let count = selectedBatchIDs.count
+        let allSelected = !displayedItems.isEmpty && displayedItems.allSatisfy { selectedBatchIDs.contains($0.id) }
+        return HStack(spacing: 8) {
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    if allSelected {
+                        selectedBatchIDs.removeAll()
+                    } else {
+                        selectedBatchIDs = Set(displayedItems.map(\.id))
+                    }
+                }
+            } label: {
+                Text(allSelected ? "取消全选" : "已选 \(count)")
+                    .font(.caption2.weight(.bold).monospacedDigit())
+                    .foregroundStyle(VeyoTheme.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(VeyoTheme.accent.opacity(0.16), in: Capsule())
+            }
+            .buttonStyle(.plain)
+
+            // Batch Rating Menu (1–5★ / Clear)
+            Menu {
+                ForEach([5, 4, 3, 2, 1, 0], id: \.self) { stars in
+                    Button {
+                        let ids = selectedBatchIDs
+                        viewModel.setRating(stars, for: ids)
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            selectedBatchIDs.removeAll()
+                            isGridMultiSelectActive = false
+                        }
+                    } label: {
+                        Label(
+                            stars == 0 ? "清除评分" : "批量评为 \(stars) 星",
+                            systemImage: stars == 0 ? "star.slash" : "star.fill"
+                        )
+                    }
+                }
+            } label: {
+                Label("评分", systemImage: "star.fill")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.ratingStar)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(VeyoTheme.controlSurface, in: Capsule())
+            }
+            .buttonStyle(.plain)
+
+            // Batch Keep (marks 5★)
+            Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                let ids = selectedBatchIDs
+                viewModel.setRating(5, for: ids)
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    selectedBatchIDs.removeAll()
+                    isGridMultiSelectActive = false
+                }
+            } label: {
+                Label("保留", systemImage: "checkmark.circle.fill")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.onAccent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(VeyoTheme.accent, in: Capsule())
+            }
+            .buttonStyle(.plain)
+
+            // Batch Delete (2-tier confirmation)
+            Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                isShowingBatchDeleteDialog = true
+            } label: {
+                Label("删除", systemImage: "trash")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.red.opacity(0.88), in: Capsule())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    selectedBatchIDs.removeAll()
+                    isGridMultiSelectActive = false
+                }
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 16))
+                    .foregroundStyle(VeyoTheme.textSecondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.85))
+        .shadow(color: Color.black.opacity(0.38), radius: 12, y: 4)
+    }
+
+    private func rightFloatingThumbBar(for item: MediaBinItem, isCompactLandscape: Bool) -> some View {
         let isPicked = item.rating >= 4
-        return VStack(spacing: 12) {
+        let isBatchSelected = selectedBatchIDs.contains(item.id)
+        return VStack(spacing: isCompactLandscape ? 6 : 10) {
+            // 0. Batch Select Toggle (add/remove current photo for batch rating / keep / delete)
+            Button {
+                toggleBatchSelection(for: item.id)
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    floatingButtonVisual(
+                        icon: isBatchSelected ? "checkmark.square.fill" : "square",
+                        label: isBatchSelected ? "已选" : "选择",
+                        tint: isBatchSelected ? VeyoTheme.accent : VeyoTheme.textPrimary,
+                        compact: isCompactLandscape
+                    )
+                    if !selectedBatchIDs.isEmpty {
+                        Text("\(selectedBatchIDs.count)")
+                            .font(.system(size: 9, weight: .bold).monospacedDigit())
+                            .foregroundStyle(VeyoTheme.onAccent)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(VeyoTheme.accent, in: Capsule())
+                            .offset(x: 2, y: -2)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+
             // 1. Quick Pick / Keep (toggles 5★)
             floatingActionButton(
                 icon: isPicked ? "checkmark.circle.fill" : "checkmark.circle",
-                label: isPicked ? "已选" : "保留",
-                tint: isPicked ? VeyoTheme.accent : VeyoTheme.textPrimary
+                label: isPicked ? "已保留" : "保留",
+                tint: isPicked ? VeyoTheme.accent : VeyoTheme.textPrimary,
+                compact: isCompactLandscape
             ) {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 viewModel.setRating(isPicked ? 0 : 5, for: item.id)
@@ -415,7 +750,8 @@ private struct PhotoScreeningDeckView: View {
                 floatingButtonVisual(
                     icon: item.rating > 0 ? "star.fill" : "star",
                     label: item.rating > 0 ? "\(item.rating)★" : "星级",
-                    tint: item.rating > 0 ? VeyoTheme.ratingStar : VeyoTheme.textPrimary
+                    tint: item.rating > 0 ? VeyoTheme.ratingStar : VeyoTheme.textPrimary,
+                    compact: isCompactLandscape
                 )
             }
             .buttonStyle(.plain)
@@ -424,7 +760,8 @@ private struct PhotoScreeningDeckView: View {
             floatingActionButton(
                 icon: "sparkles",
                 label: "AI筛选",
-                tint: VeyoTheme.accent
+                tint: VeyoTheme.accent,
+                compact: isCompactLandscape
             ) {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 onOpenSmartFilter()
@@ -434,7 +771,8 @@ private struct PhotoScreeningDeckView: View {
             floatingActionButton(
                 icon: "slider.horizontal.3",
                 label: "调色",
-                tint: VeyoTheme.textPrimary
+                tint: VeyoTheme.textPrimary,
+                compact: isCompactLandscape
             ) {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 Task {
@@ -446,14 +784,15 @@ private struct PhotoScreeningDeckView: View {
             floatingActionButton(
                 icon: "trash",
                 label: "删除",
-                tint: .red
+                tint: .red,
+                compact: isCompactLandscape
             ) {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 deletingTarget = item
             }
         }
-        .padding(.vertical, 12)
-        .padding(.horizontal, 8)
+        .padding(.vertical, isCompactLandscape ? 8 : 11)
+        .padding(.horizontal, isCompactLandscape ? 6 : 8)
         .background(.ultraThinMaterial, in: Capsule())
         .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.8))
         .shadow(color: Color.black.opacity(0.35), radius: 12, y: 4)
@@ -463,60 +802,68 @@ private struct PhotoScreeningDeckView: View {
         icon: String,
         label: String,
         tint: Color,
+        compact: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            floatingButtonVisual(icon: icon, label: label, tint: tint)
+            floatingButtonVisual(icon: icon, label: label, tint: tint, compact: compact)
         }
         .buttonStyle(.plain)
     }
 
-    private func floatingButtonVisual(icon: String, label: String, tint: Color) -> some View {
-        VStack(spacing: 3) {
+    private func floatingButtonVisual(icon: String, label: String, tint: Color, compact: Bool = false) -> some View {
+        VStack(spacing: compact ? 1.5 : 3) {
             Image(systemName: icon)
-                .font(.system(size: 18, weight: .semibold))
+                .font(.system(size: compact ? 15 : 18, weight: .semibold))
                 .foregroundStyle(tint)
-                .frame(width: 36, height: 30)
+                .frame(width: compact ? 30 : 36, height: compact ? 22 : 28)
             Text(label)
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: compact ? 8.5 : 9, weight: .semibold))
                 .foregroundStyle(VeyoTheme.textPrimary.opacity(0.92))
         }
-        .frame(width: 44)
+        .frame(width: compact ? 38 : 44)
         .contentShape(Rectangle())
     }
 
-    private func advanceSelectionBeforeRemoving(_ removingID: UUID) {
-        guard let idx = displayedItems.firstIndex(where: { $0.id == removingID }) else { return }
-        if idx + 1 < displayedItems.count {
-            currentItemID = displayedItems[idx + 1].id
-        } else if idx - 1 >= 0 {
-            currentItemID = displayedItems[idx - 1].id
-        } else {
+    private func advanceSelectionBeforeRemoving(_ removingIDs: Set<UUID>) {
+        let remaining = displayedItems.filter { !removingIDs.contains($0.id) }
+        guard !remaining.isEmpty else {
             currentItemID = nil
+            return
         }
+        if let currentID = currentItemID, !removingIDs.contains(currentID) {
+            return
+        }
+        let targetIdx = min(currentIndex, remaining.count - 1)
+        currentItemID = remaining[max(0, targetIdx)].id
     }
 }
 
 private struct ScreeningPhotoSlideView: View {
     @Bindable var viewModel: DarkroomViewModel
     let item: MediaBinItem
+    let isLandscape: Bool
 
     @State private var loadedImage: UIImage?
 
     var body: some View {
-        ZStack {
-            VeyoTheme.canvas
-            if let image = loadedImage ?? viewModel.thumbnails[item.id] {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ProgressView().tint(VeyoTheme.accent)
+        GeometryReader { geo in
+            ZStack {
+                VeyoTheme.canvas
+                if let image = loadedImage ?? viewModel.thumbnails[item.id] {
+                    Image(uiImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                } else {
+                    ProgressView().tint(VeyoTheme.accent)
+                }
             }
+            .frame(width: geo.size.width, height: geo.size.height)
         }
-        .task(id: item.id) {
-            loadedImage = await viewModel.loadScreeningPhotoImage(for: item, maxDimension: 1800)
+        .task(id: "\(item.id.uuidString)-\(isLandscape)") {
+            let maxDim: CGFloat = isLandscape ? 2400 : 1800
+            loadedImage = await viewModel.loadScreeningPhotoImage(for: item, maxDimension: maxDim)
         }
     }
 }

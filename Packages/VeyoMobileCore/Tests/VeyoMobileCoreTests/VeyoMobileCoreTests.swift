@@ -641,4 +641,124 @@ final class VeyoMobileCoreTests: XCTestCase {
         try store.clearAll()
         XCTAssertEqual(store.computeStats().totalSamples, 0)
     }
+
+    // MARK: - P2 Personal Style Model Training, Multi-Style Branching & Weight Pack Sync
+
+    func testPersonalStyleTrainerBranchingRefinementAndWeightPackRoundtrip() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("veyo_p2_model_test_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func makeSample(
+            key: String,
+            exposure: Double,
+            shadows: Double,
+            blacks: Double,
+            temperature: Double,
+            sceneTags: [String],
+            mood: String,
+            tonalKey: String,
+            isRAW: Bool = true,
+            feedback: PersonalStyleFeedbackKind = .manualEdit,
+            slimFace: Double = 0
+        ) -> PersonalStyleSample {
+            let tone = PhotoToneStyleSummary(
+                lumaHistogram16: Array(repeating: 1.0 / 16.0, count: 16),
+                darkRatio: tonalKey == "lowKey" ? 0.55 : 0.15,
+                brightRatio: tonalKey == "highKey" ? 0.55 : 0.15,
+                clipHigh: isRAW ? 0.05 : 0.01,
+                tonalKeyTag: tonalKey,
+                isRAWSource: isRAW,
+                estimatedRAWHeadroomEV: isRAW ? 2.5 : 0.5
+            )
+            let context = PhotoContentContext(
+                sceneTags: sceneTags,
+                faceCount: sceneTags.contains("portrait") ? 1 : 0,
+                captureHour: 17,
+                captureTimeBucket: "goldenHour",
+                moodHint: mood,
+                retainsShadows: blacks <= -15
+            )
+            var grade = PhotoGradeSettings()
+            grade.exposure = exposure
+            grade.shadows = shadows
+            grade.blacks = blacks
+            grade.temperature = temperature
+            let beauty = PhotoBeautyBodyDelta(meanSlimFace: slimFace, meanSlimWaist: slimFace * 0.5)
+            return PersonalStyleSample(
+                assetKey: key,
+                beforeTone: tone,
+                afterTone: tone,
+                contentContext: context,
+                finalGrade: PersonalStyleGradeVector(from: grade),
+                beautyBodyPreference: beauty,
+                feedbackKind: feedback
+            )
+        }
+
+        // 1. Train initial moody dark street model
+        let moodySamples = [
+            makeSample(key: "m1", exposure: -0.5, shadows: -10, blacks: -35, temperature: -12, sceneTags: ["general"], mood: "moody", tonalKey: "lowKey"),
+            makeSample(key: "m2", exposure: -0.6, shadows: -12, blacks: -30, temperature: -15, sceneTags: ["general"], mood: "moody", tonalKey: "lowKey"),
+            makeSample(key: "m3", exposure: -0.45, shadows: -8, blacks: -28, temperature: -10, sceneTags: ["general"], mood: "moody", tonalKey: "lowKey")
+        ]
+        let firstPlan = PersonalStyleTrainer.analyzeTrainingPlan(samples: moodySamples, existingModels: [])
+        if case .createFirstModel = firstPlan.action {
+            // expected
+        } else {
+            XCTFail("Expected createFirstModel plan, got \(firstPlan.action)")
+        }
+
+        let moodyModel = PersonalStyleTrainer.trainNewModel(from: moodySamples, name: "暗调街拍")
+        XCTAssertEqual(moodyModel.sampleCount, 3)
+        XCTAssertLessThan(moodyModel.baseGrade.exposure, -0.3)
+
+        // 2. Diverged airy sweet-portrait batch should trigger multi-style branch prompt
+        let airyPortraitSamples = [
+            makeSample(key: "p1", exposure: 0.45, shadows: 35, blacks: 10, temperature: 16, sceneTags: ["portrait", "sweetPortrait"], mood: "airy", tonalKey: "highKey", slimFace: 0.32),
+            makeSample(key: "p2", exposure: 0.50, shadows: 40, blacks: 12, temperature: 18, sceneTags: ["portrait", "sweetPortrait"], mood: "airy", tonalKey: "highKey", slimFace: 0.36),
+            makeSample(key: "p3", exposure: 0.42, shadows: 32, blacks: 8, temperature: 15, sceneTags: ["portrait", "sweetPortrait"], mood: "airy", tonalKey: "highKey", feedback: .aiSecondaryTweak, slimFace: 0.34)
+        ]
+        let branchPlan = PersonalStyleTrainer.analyzeTrainingPlan(samples: airyPortraitSamples, existingModels: [moodyModel])
+        if case .promptBranchOrMerge(let closestID, _, _, _, _) = branchPlan.action {
+            XCTAssertEqual(closestID, moodyModel.id)
+        } else {
+            XCTFail("Expected promptBranchOrMerge for diverged airy portrait batch, got \(branchPlan.action)")
+        }
+
+        let portraitModel = PersonalStyleTrainer.trainNewModel(from: airyPortraitSamples, name: "清新糖水人像")
+        XCTAssertTrue(portraitModel.hasBeautyBodyProfile)
+        XCTAssertGreaterThan(portraitModel.beautyBodyProfile.meanSlimFace, 0.25)
+
+        // 3. Matching & context-aware inference + RAW highlight recovery
+        let rawPortraitTone = PhotoToneStyleSummary(
+            lumaHistogram16: Array(repeating: 1.0 / 16.0, count: 16),
+            clipHigh: 0.08,
+            tonalKeyTag: "highKey",
+            isRAWSource: true,
+            estimatedRAWHeadroomEV: 2.5
+        )
+        let portraitCtx = PhotoContentContext(sceneTags: ["portrait", "sweetPortrait"], faceCount: 1, captureHour: 17, captureTimeBucket: "goldenHour")
+        let matched = PersonalStyleTrainer.matchBestModel(for: rawPortraitTone, context: portraitCtx, among: [moodyModel, portraitModel])
+        XCTAssertEqual(matched?.model.id, portraitModel.id)
+
+        let prediction = PersonalStyleTrainer.predictGrade(using: portraitModel, for: rawPortraitTone, context: portraitCtx, intensity: 1.0)
+        XCTAssertLessThan(prediction.predictedGrade.highlights, -10.0)
+        XCTAssertNotNil(prediction.predictedBeautyBody)
+
+        // 4. Incremental secondary-tweak merge + store & Base Model weight pack roundtrip
+        let refined = PersonalStyleTrainer.mergeAndRefine(existing: portraitModel, with: airyPortraitSamples)
+        XCTAssertEqual(refined.version, 2)
+        XCTAssertEqual(refined.sampleCount, 6)
+
+        let modelStore = PersonalStyleModelStore(directoryURL: dir)
+        _ = try modelStore.upsert(refined)
+        XCTAssertEqual(modelStore.loadAll().count, 1)
+
+        let basePackURL = try modelStore.exportWeightPackURL(for: refined, asBaseModel: true)
+        defer { try? FileManager.default.removeItem(at: basePackURL) }
+        let importedBase = try modelStore.importWeightPack(from: basePackURL)
+        XCTAssertEqual(importedBase.origin, .baseModelBootstrap)
+        XCTAssertEqual(modelStore.loadAll().count, 2)
+    }
 }

@@ -15,11 +15,16 @@ public final class PersonalAIGovernanceManager {
     public private(set) var policy: LocalPrivacyPolicy
     public private(set) var budgetSnapshot: ComputeBudgetSnapshot
     public private(set) var datasetStats: PersonalStyleDatasetStats
+    public private(set) var personalModels: [PersonalStyleModel] = []
+    public private(set) var isTrainingPersonalModel: Bool = false
+    public var pendingTrainingPlan: PersonalStyleTrainingPlan?
+    public var lastTrainingNotice: String?
     public var activeLagWarningBanner: String?
     public var statusToast: String?
 
     @ObservationIgnored private let policyStore: LocalPrivacyPolicyStore
     @ObservationIgnored private let sampleStore: PersonalStyleSampleStore
+    @ObservationIgnored private let modelStore: PersonalStyleModelStore
     @ObservationIgnored nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
     @ObservationIgnored private var isUnderMemoryPressure: Bool = false
     @ObservationIgnored private var isInteractiveBusy: Bool = false
@@ -39,13 +44,16 @@ public final class PersonalAIGovernanceManager {
 
     public init(
         policyStore: LocalPrivacyPolicyStore = LocalPrivacyPolicyStore(),
-        sampleStore: PersonalStyleSampleStore = PersonalStyleSampleStore()
+        sampleStore: PersonalStyleSampleStore = PersonalStyleSampleStore(),
+        modelStore: PersonalStyleModelStore = PersonalStyleModelStore()
     ) {
         self.policyStore = policyStore
         self.sampleStore = sampleStore
+        self.modelStore = modelStore
         let loadedPolicy = policyStore.load()
         self.policy = loadedPolicy
         self.datasetStats = sampleStore.computeStats()
+        self.personalModels = modelStore.loadAll()
         self.budgetSnapshot = ComputeBudgetEvaluator.evaluate(
             telemetry: Self.readLiveTelemetry(
                 isUnderMemoryPressure: false,
@@ -484,6 +492,211 @@ public final class PersonalAIGovernanceManager {
             return out.map { $0 / total }
         }
         return out
+    }
+
+    // MARK: - P2 On-Device Personal Style Model Training, Branching & Sync
+
+    public func preparePersonalModelTraining() {
+        guard policy.canPerform(.localStyleTraining) else {
+            lastTrainingNotice = "请先在「AI 隐私与算力保护」中显式开启「本地个性化 AI 训练」。"
+            return
+        }
+        refreshBudgetSnapshot()
+        guard budgetSnapshot.isAllowedForBackgroundTraining else {
+            lastTrainingNotice = "当前处于算力保护状态（\(budgetSnapshot.status.shortBadgeTitle)），暂缓训练以保证流畅度与续航。"
+            return
+        }
+        let samples = sampleStore.loadAll()
+        let plan = PersonalStyleTrainer.analyzeTrainingPlan(samples: samples, existingModels: personalModels)
+        pendingTrainingPlan = plan
+        switch plan.action {
+        case .insufficientSamples(let have, let required):
+            lastTrainingNotice = "当前已采集 \(have) 条本地样本，至少需要 \(required) 条修图记录即可首次训练。"
+        case .createFirstModel(_, let summary):
+            lastTrainingNotice = summary
+        case .mergeIntoExisting(_, _, _, let summary):
+            lastTrainingNotice = summary
+        case .promptBranchOrMerge(_, _, _, _, let reason):
+            lastTrainingNotice = reason
+        }
+    }
+
+    public func dismissPendingTrainingPlan() {
+        pendingTrainingPlan = nil
+    }
+
+    public func executeTrainingCreateNew(name: String, origin: PersonalStyleOrigin = .personalTrained) {
+        guard policy.canPerform(.localStyleTraining) else {
+            lastTrainingNotice = "未获得本地训练授权。"
+            return
+        }
+        refreshBudgetSnapshot()
+        guard budgetSnapshot.isAllowedForBackgroundTraining else {
+            lastTrainingNotice = "当前算力受限（\(budgetSnapshot.status.shortBadgeTitle)），已暂停训练。"
+            return
+        }
+        isTrainingPersonalModel = true
+        let store = sampleStore
+        let mStore = modelStore
+        let hasExisting = !personalModels.isEmpty
+        Task.detached(priority: .utility) { [weak self] in
+            let all = store.loadAll().sorted { $0.capturedAt < $1.capturedAt }
+            let trainingSlice = hasExisting ? Array(all.suffix(min(all.count, 16))) : all
+            guard !trainingSlice.isEmpty else {
+                await MainActor.run { [weak self] in
+                    self?.isTrainingPersonalModel = false
+                    self?.lastTrainingNotice = "暂无可用本地样本。"
+                }
+                return
+            }
+            let trained = PersonalStyleTrainer.trainNewModel(from: trainingSlice, name: name, origin: origin)
+            let updatedList = (try? mStore.upsert(trained)) ?? mStore.loadAll()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.personalModels = updatedList
+                self.pendingTrainingPlan = nil
+                self.isTrainingPersonalModel = false
+                self.lastTrainingNotice = "已完成端侧训练，新增「\(trained.name)」(v\(trained.version) · \(trained.sampleCount) 样本)。"
+                self.statusToast = "已生成个人风格模型「\(trained.name)」"
+            }
+        }
+    }
+
+    public func executeTrainingMerge(into modelID: UUID) {
+        guard policy.canPerform(.localStyleTraining) else {
+            lastTrainingNotice = "未获得本地训练授权。"
+            return
+        }
+        guard let existing = personalModels.first(where: { $0.id == modelID }) else { return }
+        refreshBudgetSnapshot()
+        guard budgetSnapshot.isAllowedForBackgroundTraining else {
+            lastTrainingNotice = "当前算力受限（\(budgetSnapshot.status.shortBadgeTitle)），已暂停训练。"
+            return
+        }
+        isTrainingPersonalModel = true
+        let store = sampleStore
+        let mStore = modelStore
+        Task.detached(priority: .utility) { [weak self] in
+            let all = store.loadAll().sorted { $0.capturedAt < $1.capturedAt }
+            let recent = Array(all.suffix(min(all.count, 16)))
+            let refined = PersonalStyleTrainer.mergeAndRefine(existing: existing, with: recent)
+            let updatedList = (try? mStore.upsert(refined)) ?? mStore.loadAll()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.personalModels = updatedList
+                self.pendingTrainingPlan = nil
+                self.isTrainingPersonalModel = false
+                self.lastTrainingNotice = "已融合二次微调与近期样本，更新「\(refined.name)」至 v\(refined.version)。"
+                self.statusToast = "已更新模型「\(refined.name)」至 v\(refined.version)"
+            }
+        }
+    }
+
+    public func renamePersonalModel(id: UUID, newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, var target = personalModels.first(where: { $0.id == id }) else { return }
+        target.name = trimmed
+        target.updatedAt = Date()
+        if let updated = try? modelStore.upsert(target) {
+            personalModels = updated
+        }
+    }
+
+    public func deletePersonalModel(id: UUID) {
+        if let updated = try? modelStore.delete(id: id) {
+            personalModels = updated
+        }
+    }
+
+    public func prepareWeightPackExportURL(modelID: UUID, asBaseModel: Bool) -> URL? {
+        guard let model = personalModels.first(where: { $0.id == modelID }) else { return nil }
+        return try? modelStore.exportWeightPackURL(for: model, asBaseModel: asBaseModel)
+    }
+
+    public func importWeightPack(from url: URL) throws -> PersonalStyleModel {
+        let imported = try modelStore.importWeightPack(from: url)
+        personalModels = modelStore.loadAll()
+        statusToast = "已导入权重模型「\(imported.name)」"
+        return imported
+    }
+
+    public func uploadWeightPackToConfiguredEndpoint(modelID: UUID, asBaseModel: Bool) async -> String {
+        guard policy.canUpload(scope: .cloudWeightSync) else {
+            return "未开启「个人模型权重云端同步」授权，已阻止上传。"
+        }
+        let rawEndpoint = policy.cloudEndpoints.weightSyncEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let endpointURL = URL(string: rawEndpoint), let scheme = endpointURL.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
+            return "请先在 local_policy.json 中配置有效的权重同步地址。"
+        }
+        guard let fileURL = prepareWeightPackExportURL(modelID: modelID, asBaseModel: asBaseModel),
+              let payload = try? Data(contentsOf: fileURL) else {
+            return "打包模型权重失败。"
+        }
+        var request = URLRequest(url: endpointURL)
+        request.httpMethod = "PUT"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 15
+        do {
+            let (_, response) = try await URLSession.shared.upload(for: request, from: payload)
+            if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                return "已将模型权重上传至你配置的云盘地址（HTTP \(http.statusCode)）。"
+            }
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            return "云端返回状态码 \(code)，请检查你的同步链接配置。"
+        } catch {
+            return "上传失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func buildToneAndContext(
+        filename: String,
+        captureDate: Date?,
+        beforeHistogram64: [Float],
+        analysisProfile: PhotoAnalysisProfile?,
+        currentGrade: PhotoGradeSettings
+    ) -> (PhotoToneStyleSummary, PhotoContentContext) {
+        let ext = (filename as NSString).pathExtension.lowercased()
+        let isRAW = ["dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw", "iiq", "3fr", "fff"].contains(ext)
+        let beforeBins16 = Self.downsampleHistogramTo16(beforeHistogram64)
+        let rawHeadroomEV: Double = isRAW ? 2.5 : 0.5
+        let tone = PhotoToneStyleSummary(
+            lumaHistogram16: beforeBins16,
+            p05: analysisProfile?.p05 ?? 0.05,
+            p25: analysisProfile?.p25 ?? 0.25,
+            p50: analysisProfile?.p50 ?? 0.50,
+            p75: analysisProfile?.p75 ?? 0.75,
+            p95: analysisProfile?.p95 ?? 0.95,
+            darkRatio: analysisProfile?.darkRatio ?? 0.20,
+            brightRatio: analysisProfile?.brightRatio ?? 0.20,
+            clipHigh: analysisProfile?.clipHigh ?? 0.0,
+            clipLow: analysisProfile?.clipLow ?? 0.0,
+            meanSaturation: analysisProfile?.meanSat ?? 0.25,
+            warmthIndex: analysisProfile?.warmthIndex ?? 0.0,
+            hueBandWeights8: analysisProfile?.bandWeights ?? Array(repeating: 0, count: 8),
+            tonalKeyTag: analysisProfile?.detectedKey.rawValue ?? "balanced",
+            isRAWSource: isRAW,
+            estimatedRAWHeadroomEV: rawHeadroomEV
+        )
+        var tags: [String] = []
+        let faceCount = analysisProfile?.portraitContext.faceCount ?? currentGrade.liquify.faceAdjustments.count
+        if (analysisProfile?.hasPortrait == true) || faceCount > 0 {
+            tags.append(faceCount >= 2 ? "group" : "portrait")
+        }
+        if analysisProfile?.hasSky == true || currentGrade.masks.contains(where: { $0.kind == .sky }) {
+            tags.append("sky")
+            if !tags.contains("portrait") { tags.append("landscape") }
+        }
+        if tags.isEmpty { tags.append("general") }
+        let captureHour = captureDate.map { Calendar.current.component(.hour, from: $0) }
+        let context = PhotoContentContext(
+            sceneTags: tags,
+            faceCount: faceCount,
+            captureHour: captureHour,
+            captureTimeBucket: PhotoContentContext.timeBucket(forHour: captureHour),
+            moodHint: "neutral",
+            retainsShadows: false
+        )
+        return (tone, context)
     }
 }
 

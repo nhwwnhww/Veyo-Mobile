@@ -184,6 +184,17 @@ struct PhotoDevelopView: View {
                 .presentationBackgroundInteraction(.enabled)
                 .presentationDragIndicator(.visible)
         }
+        .sheet(isPresented: $viewModel.isPersonalStyleSheetPresented) {
+            PersonalStyleStudioSheetView(
+                governance: viewModel.aiGovernance,
+                recommendedModelID: viewModel.recommendedPersonalStyleModelForCurrentPhoto()?.model.id,
+                onApplyModel: { model, intensity, applyBeautyBody in
+                    viewModel.applyPersonalStyleModel(model, intensity: intensity, applyBeautyBody: applyBeautyBody)
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
     }
 
     // MARK: - Header
@@ -269,6 +280,19 @@ struct PhotoDevelopView: View {
                     .background(VeyoTheme.controlSurface, in: Circle())
             }
             .buttonStyle(.plain)
+
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                viewModel.isPersonalStyleSheetPresented = true
+            } label: {
+                Image(systemName: "wand.and.stars")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(viewModel.aiGovernance.personalModels.isEmpty ? VeyoTheme.textSecondary : VeyoTheme.accent)
+                    .frame(width: 26, height: 26)
+                    .background(VeyoTheme.controlSurface, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("个性化 AI 风格模型")
 
             Button {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()

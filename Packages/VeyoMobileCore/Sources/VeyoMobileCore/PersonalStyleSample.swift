@@ -127,6 +127,10 @@ public struct PersonalStyleGradeVector: Codable, Equatable, Hashable, Sendable {
     public var orangeSaturation: Double
     public var orangeLuminance: Double
 
+    public init() {
+        self.init(from: PhotoGradeSettings())
+    }
+
     public init(from grade: PhotoGradeSettings) {
         self.exposure = grade.exposure
         self.contrast = grade.contrast

@@ -200,6 +200,7 @@ public final class DarkroomViewModel {
     public var cachedAutoEnhanceRecipe: PhotoPresetRecipe?
     public var isComputingAutoEnhance: Bool = false
     public var isSmartEnhanceSheetPresented: Bool = false
+    public var isPersonalStyleSheetPresented: Bool = false
     public var isAnalyzingSmartEnhance: Bool = false
     public var smartEnhanceSession: AutoEnhanceSessionResult?
     public var smartEnhanceSelectedStyleID: String?
@@ -4836,6 +4837,58 @@ public final class DarkroomViewModel {
         showToast("已应用「\(recommendation.name)」")
         isSmartEnhanceSheetPresented = false
         cleanupSmartEnhanceSession()
+    }
+
+    // MARK: - P2 Personal Style Model Inference & Closed-Loop Application
+
+    public func recommendedPersonalStyleModelForCurrentPhoto() -> (model: PersonalStyleModel, score: Double)? {
+        guard activeAssetType == .photo, !aiGovernance.personalModels.isEmpty else { return nil }
+        let filename = selectedMediaItem?.filename ?? "photo.\(activePhotoFileExtension)"
+        let (tone, context) = aiGovernance.buildToneAndContext(
+            filename: filename,
+            captureDate: selectedMediaItem?.captureDate,
+            beforeHistogram64: activePhotoHistogram,
+            analysisProfile: smartEnhanceOriginalAnalysis,
+            currentGrade: photoGrade
+        )
+        return PersonalStyleTrainer.matchBestModel(
+            for: tone,
+            context: context,
+            among: aiGovernance.personalModels
+        )
+    }
+
+    public func applyPersonalStyleModel(
+        _ model: PersonalStyleModel,
+        intensity: Double,
+        applyBeautyBody: Bool
+    ) {
+        guard activeAssetType == .photo, let clipID = selectedClipID else { return }
+        let filename = selectedMediaItem?.filename ?? "photo.\(activePhotoFileExtension)"
+        let (tone, context) = aiGovernance.buildToneAndContext(
+            filename: filename,
+            captureDate: selectedMediaItem?.captureDate,
+            beforeHistogram64: activePhotoHistogram,
+            analysisProfile: smartEnhanceOriginalAnalysis,
+            currentGrade: photoGrade
+        )
+        let prediction = PersonalStyleTrainer.predictGrade(
+            using: model,
+            for: tone,
+            context: context,
+            intensity: intensity
+        )
+        let updated = PersonalStyleTrainer.applyPrediction(
+            prediction,
+            to: photoGrade,
+            applyBeautyBody: applyBeautyBody
+        )
+        photoGrade = updated
+        photoGradesByClipID[clipID] = updated
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+        aiGovernance.noteAIRecommendationApplied(clipID: clipID, grade: updated)
+        showToast("已应用个人模型「\(model.name)」· \(prediction.matchedContextSummary)")
     }
 
     public func cancelSmartEnhance() {

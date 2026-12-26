@@ -18,6 +18,7 @@ struct AIPrivacyGovernanceSheetView: View {
     @State private var endpointsSavedToast: Bool = false
     @State private var isConfirmingClearSamples: Bool = false
     @State private var isConfirmingResetPolicy: Bool = false
+    @State private var isShowingPersonalStyleStudio: Bool = false
     @State private var airDropPolicyURL: URL?
 
     var body: some View {
@@ -75,6 +76,9 @@ struct AIPrivacyGovernanceSheetView: View {
                 }
             } message: {
                 Text("将永久删除本机 style_samples.jsonl 中的所有历史修图特征日志，不会影响你的任何照片或已保存预设。")
+            }
+            .sheet(isPresented: $isShowingPersonalStyleStudio) {
+                PersonalStyleStudioSheetView(governance: governance)
             }
             .alert("重置本地策略文件？", isPresented: $isConfirmingResetPolicy) {
                 Button("取消", role: .cancel) {}
@@ -277,6 +281,19 @@ struct AIPrivacyGovernanceSheetView: View {
                 statPill(title: "二次微调", value: "\(stats.aiSecondaryTweakCount)")
                 statPill(title: "含美颜/RAW", value: "\(stats.beautyBodySampleCount)/\(stats.rawSampleCount)")
             }
+
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                isShowingPersonalStyleStudio = true
+            } label: {
+                Label("管理 / 训练个人风格模型（已生成 \(governance.personalModels.count) 个）", systemImage: "sparkles.rectangle.stack")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(VeyoTheme.onAccent)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(VeyoTheme.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .buttonStyle(.plain)
 
             if stats.totalSamples > 0 {
                 Button(role: .destructive) {

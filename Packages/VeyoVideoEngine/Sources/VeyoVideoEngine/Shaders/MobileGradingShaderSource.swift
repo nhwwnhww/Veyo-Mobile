@@ -27,6 +27,8 @@ public enum MobileGradingShaderSource {
     constant uint FLAG_HAS_EFFECTS                   = 1u << 14;
     constant uint FLAG_HAS_DENOISE                   = 1u << 15;
     constant uint FLAG_HAS_PREV_FRAME                = 1u << 16;
+    constant uint FLAG_HAS_VIDEO_MASK                = 1u << 17;
+    constant uint FLAG_VISUALIZE_VIDEO_MASK          = 1u << 18;
 
     struct MobileGradingUniforms {
         float3x3 ycbcrToRGB;
@@ -55,6 +57,11 @@ public enum MobileGradingShaderSource {
         float4 hslBands[8];             // (hueNorm[-1..1], satNorm[-1..1], lumNorm[-1..1], 0)
         float4 pointColorSamples[8];    // (h[0..360], s[0..1], l[0..1], range[0..1])
         float4 pointColorShifts[8];     // (hueShiftNorm[-1..1], satShiftNorm[-1..1], lumShiftNorm[-1..1], 0)
+        float4 maskTransform0;          // (curCenterX, curCenterY, invScaleX, invScaleY)
+        float4 maskTransform1;          // (anchorCenterX, anchorCenterY, feather, opacity)
+        float4 maskBoxBounds;           // (minX, minY, maxX, maxY)
+        float4 maskBasic0;              // (exposureEV, contrastNorm, highlightsNorm, shadowsNorm)
+        float4 maskBasic1;              // (tempNorm, tintNorm, satNorm, modeBits: bit0=useTex, bit1=invert)
     };
 
     struct MobileViewportDisplayUniforms {
@@ -645,6 +652,107 @@ public enum MobileGradingShaderSource {
         return ycbcr709ToRGB(float3(outY, outC.x, outC.y));
     }
 
+    inline float evaluateVideoMaskWeight(
+        float2 uv,
+        texture2d<float, access::sample> maskTex,
+        constant MobileGradingUniforms& u
+    ) {
+        uint modeBits = uint(u.maskBasic1.w + 0.5f);
+        bool useTex = (modeBits & 1u) != 0u;
+        bool inverted = (modeBits & 2u) != 0u;
+        float feather = clamp(u.maskTransform1.z, 0.0f, 1.0f);
+        float opacity = clamp(u.maskTransform1.w, 0.0f, 1.0f);
+
+        float rawMask = 0.0f;
+        if (useTex) {
+            float2 curCenter = u.maskTransform0.xy;
+            float2 invScale = u.maskTransform0.zw;
+            float2 anchorCenter = u.maskTransform1.xy;
+            float2 warpedUV = anchorCenter + (uv - curCenter) * invScale;
+            if (warpedUV.x >= 0.0f && warpedUV.x <= 1.0f && warpedUV.y >= 0.0f && warpedUV.y <= 1.0f) {
+                constexpr sampler maskSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+                float m = maskTex.sample(maskSampler, warpedUV).r;
+                if (feather > 0.01f) {
+                    float r = feather * 0.022f;
+                    float mL = maskTex.sample(maskSampler, clamp(warpedUV + float2(-r, 0.0f), 0.0f, 1.0f)).r;
+                    float mR = maskTex.sample(maskSampler, clamp(warpedUV + float2( r, 0.0f), 0.0f, 1.0f)).r;
+                    float mU = maskTex.sample(maskSampler, clamp(warpedUV + float2(0.0f, -r), 0.0f, 1.0f)).r;
+                    float mD = maskTex.sample(maskSampler, clamp(warpedUV + float2(0.0f,  r), 0.0f, 1.0f)).r;
+                    m = m * 0.40f + (mL + mR + mU + mD) * 0.15f;
+                }
+                rawMask = clamp(m, 0.0f, 1.0f);
+            }
+        } else {
+            float2 bMin = u.maskBoxBounds.xy;
+            float2 bMax = u.maskBoxBounds.zw;
+            float2 center = 0.5f * (bMin + bMax);
+            float2 halfExt = max(0.5f * (bMax - bMin), float2(0.01f));
+            float2 d = abs(uv - center) / halfExt;
+            float2 q = max(d - float2(0.72f), float2(0.0f));
+            float dist = length(q) / 0.28f;
+            float edgeLow = mix(0.88f, 0.28f, feather);
+            float edgeHigh = mix(1.02f, 1.32f, feather);
+            rawMask = 1.0f - smoothstep(edgeLow, edgeHigh, dist);
+        }
+
+        if (inverted) {
+            rawMask = 1.0f - rawMask;
+        }
+        return clamp(rawMask * opacity, 0.0f, 1.0f);
+    }
+
+    inline float3 applyVideoMaskLocalGrade(float3 rgb, float maskW, constant MobileGradingUniforms& u) {
+        if (maskW <= 1e-4f) {
+            return rgb;
+        }
+        const float3 lumaW = float3(0.2126f, 0.7152f, 0.0722f);
+        float3 lin = rec709InverseOETF(max(rgb, float3(0.0f)));
+
+        // 1. Exposure
+        lin *= exp2(u.maskBasic0.x);
+
+        // 2. White Balance
+        float temp = u.maskBasic1.x;
+        float tint = u.maskBasic1.y;
+        if (abs(temp) > 1e-5f || abs(tint) > 1e-5f) {
+            float3 wb = float3(
+                exp2(temp * 0.42f + tint * 0.18f),
+                exp2(-tint * 0.22f),
+                exp2(-temp * 0.42f + tint * 0.18f)
+            );
+            wb /= max(dot(wb, lumaW), 1e-4f);
+            lin *= wb;
+        }
+
+        // 3. Contrast
+        float contrast = u.maskBasic0.y;
+        if (abs(contrast) > 1e-5f) {
+            float p = exp2(contrast * 0.85f);
+            lin = 0.18f * pow(max(lin, float3(0.0f)) / 0.18f, float3(p));
+        }
+
+        // 4. Highlights & Shadows
+        float hi = u.maskBasic0.z;
+        float sh = u.maskBasic0.w;
+        if (abs(hi) > 1e-5f || abs(sh) > 1e-5f) {
+            float luma = max(dot(max(lin, float3(0.0f)), lumaW), 0.0f);
+            float shadowW = exp(-luma / 0.18f);
+            float highW = smoothstep(0.18f, 1.0f, luma);
+            lin *= exp2(sh * 1.10f * shadowW + hi * 1.10f * highW);
+        }
+
+        // 5. Saturation
+        float satShift = u.maskBasic1.z;
+        if (abs(satShift) > 1e-5f) {
+            float satScale = max(0.0f, 1.0f + satShift);
+            float outLuma = dot(lin, lumaW);
+            lin = mix(float3(outLuma), lin, satScale);
+        }
+
+        float3 graded = rec709OETF(max(lin, float3(0.0f)));
+        return clamp(mix(rgb, graded, maskW), 0.0f, 1.0f);
+    }
+
     kernel void mobile_video_grade_kernel(
         texture2d<float, access::read> lumaTex [[texture(0)]],
         texture2d<float, access::sample> chromaTex [[texture(1)]],
@@ -652,6 +760,7 @@ public enum MobileGradingShaderSource {
         texture3d<float, access::sample> lutTex [[texture(3)]],
         texture2d<float, access::sample> toneCurveTex [[texture(4)]],
         texture2d<float, access::read> prevGradedTex [[texture(5)]],
+        texture2d<float, access::sample> maskTex [[texture(6)]],
         constant MobileGradingUniforms& u [[buffer(0)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
@@ -804,6 +913,14 @@ public enum MobileGradingShaderSource {
                 rgb = visualizePointColorMask(rgb, u);
             } else if ((u.flags & FLAG_HAS_POINT_COLOR) != 0u) {
                 rgb = applyPointColor(rgb, u);
+            }
+
+            if ((u.flags & FLAG_HAS_VIDEO_MASK) != 0u) {
+                float maskW = evaluateVideoMaskWeight(ou, maskTex, u);
+                rgb = applyVideoMaskLocalGrade(rgb, maskW, u);
+                if ((u.flags & FLAG_VISUALIZE_VIDEO_MASK) != 0u) {
+                    rgb = mix(rgb, float3(0.08f, 0.86f, 0.92f), maskW * 0.42f);
+                }
             }
 
             // Motion-Adaptive Temporal Anti-Flicker (applied before creative film grain/bloom/vignette)

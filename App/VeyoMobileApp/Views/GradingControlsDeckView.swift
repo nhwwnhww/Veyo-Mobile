@@ -188,6 +188,7 @@ enum VideoDevelopDeckMode: String, CaseIterable, Identifiable {
     case lut
     case filter
     case grade
+    case mask
     case denoise
     case trim
     case rating
@@ -199,6 +200,7 @@ enum VideoDevelopDeckMode: String, CaseIterable, Identifiable {
         case .lut: return "LUT"
         case .filter: return "滤镜"
         case .grade: return "调色"
+        case .mask: return "蒙版"
         case .denoise: return "降噪"
         case .trim: return "剪辑"
         case .rating: return "评分"
@@ -210,6 +212,7 @@ enum VideoDevelopDeckMode: String, CaseIterable, Identifiable {
         case .lut: return "cube.transparent"
         case .filter: return "camera.filters"
         case .grade: return "slider.horizontal.3"
+        case .mask: return "theatermask.and.paintbrush"
         case .denoise: return "sparkles"
         case .trim: return "scissors"
         case .rating: return "star.fill"
@@ -292,6 +295,29 @@ struct GradingControlsDeckView: View {
     var onUpdateDenoise: ((inout VideoDenoiseSettings) -> Void) -> Void = { _ in }
     var onResetDenoise: () -> Void = {}
     var onAnalyzeVideoNoise: () -> Void = {}
+    var selectedVideoMaskID: UUID? = nil
+    var isVideoMaskOverlayVisible: Bool = false
+    var isGeneratingVideoMask: Bool = false
+    var isTrackingVideoMask: Bool = false
+    var videoMaskTrackingProgress: Double = 0
+    var isDrawingVideoMaskBox: Bool = false
+    var isPaintingVideoMaskBrush: Bool = false
+    var videoMaskBrushRadius: Double = 0.055
+    var onSelectVideoMask: (UUID) -> Void = { _ in }
+    var onAddVideoMask: (VideoMaskKind) -> Void = { _ in }
+    var onToggleVideoMaskOverlay: () -> Void = {}
+    var onToggleDrawVideoMaskBox: (Bool) -> Void = { _ in }
+    var onTogglePaintVideoMaskBrush: (Bool) -> Void = { _ in }
+    var onChangeVideoMaskBrushRadius: (Double) -> Void = { _ in }
+    var onToggleSelectedVideoMaskEnabled: () -> Void = {}
+    var onToggleSelectedVideoMaskInverted: () -> Void = {}
+    var onUpdateSelectedVideoMaskAdjustments: ((inout VideoMaskAdjustments) -> Void) -> Void = { _ in }
+    var onResetSelectedVideoMaskAdjustments: () -> Void = {}
+    var onSetVideoMaskTrackingMode: (VideoMaskTrackingMode) -> Void = { _ in }
+    var onTrackSelectedVideoMask: () -> Void = {}
+    var onCancelVideoMaskTracking: () -> Void = {}
+    var onDeleteSelectedVideoMask: () -> Void = {}
+    var onClearAllVideoMasks: () -> Void = {}
     var isLandscapeInspector: Bool = false
     var externalMode: VideoDevelopDeckMode? = nil
 
@@ -349,6 +375,13 @@ struct GradingControlsDeckView: View {
                 isDisabled: !isEnabled
             ),
             DevelopToolbarItem(
+                id: VideoDevelopDeckMode.mask.rawValue,
+                title: "蒙版",
+                icon: "theatermask.and.paintbrush",
+                isModified: grade.hasActiveMask,
+                isDisabled: !isEnabled
+            ),
+            DevelopToolbarItem(
                 id: VideoDevelopDeckMode.denoise.rawValue,
                 title: "降噪",
                 icon: "sparkles",
@@ -389,6 +422,14 @@ struct GradingControlsDeckView: View {
             }
             if isVisualizingPointColorRange {
                 onToggleVisualizePointColorRange()
+            }
+        }
+        if mode != .mask {
+            if isDrawingVideoMaskBox {
+                onToggleDrawVideoMaskBox(false)
+            }
+            if isPaintingVideoMaskBrush {
+                onTogglePaintVideoMaskBrush(false)
             }
         }
     }
@@ -486,6 +527,16 @@ struct GradingControlsDeckView: View {
                                             .foregroundStyle(!grade.effects.isDefault ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
                                     }
                                     .disabled(!isEnabled || grade.effects.isDefault)
+                                } else if activeMode == .mask {
+                                    Button {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        onClearAllVideoMasks()
+                                    } label: {
+                                        Label("清除蒙版", systemImage: "trash")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(!grade.masks.isEmpty ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                                    }
+                                    .disabled(!isEnabled || grade.masks.isEmpty)
                                 } else if activeMode == .denoise {
                                     Button {
                                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -578,6 +629,9 @@ struct GradingControlsDeckView: View {
                 .transition(.opacity)
         case .grade:
             videoGradingContent
+                .transition(.opacity)
+        case .mask:
+            videoMaskContent
                 .transition(.opacity)
         case .denoise:
             videoDenoiseContent
@@ -1264,6 +1318,461 @@ struct GradingControlsDeckView: View {
                 showsTicks: false
             )
         }
+    }
+
+    private var selectedVideoMaskLayer: VideoMaskLayer? {
+        if let id = selectedVideoMaskID,
+           let matched = grade.masks.first(where: { $0.id == id }) {
+            return matched
+        }
+        return grade.masks.first
+    }
+
+    private var videoMaskContent: some View {
+        let activeMask = selectedVideoMaskLayer
+        return ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text("新建视频蒙版")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                        Spacer()
+                        if isGeneratingVideoMask {
+                            HStack(spacing: 4) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text("识别中…")
+                                    .font(.caption2)
+                                    .foregroundStyle(VeyoTheme.accent)
+                            }
+                        }
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            videoMaskCreateButton(
+                                title: "框选",
+                                icon: "rectangle.dashed",
+                                isActive: isDrawingVideoMaskBox
+                            ) {
+                                onToggleDrawVideoMaskBox(!isDrawingVideoMaskBox)
+                            }
+                            videoMaskCreateButton(
+                                title: "魔术笔",
+                                icon: "wand.and.stars",
+                                isActive: isPaintingVideoMaskBrush
+                            ) {
+                                onTogglePaintVideoMaskBrush(!isPaintingVideoMaskBrush)
+                            }
+                            ForEach([VideoMaskKind.person, .subject, .sky, .water, .mountain, .object]) { kind in
+                                videoMaskCreateButton(
+                                    title: kind.displayName,
+                                    icon: kind.systemImage,
+                                    isActive: false
+                                ) {
+                                    onAddVideoMask(kind)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if isDrawingVideoMaskBox {
+                    HStack(spacing: 6) {
+                        Image(systemName: "hand.draw")
+                            .font(.caption)
+                            .foregroundStyle(VeyoTheme.accent)
+                        Text("在上方视频画面拖动框选目标区域，松手即生成锚点蒙版")
+                            .font(.caption2)
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                        Spacer()
+                        Button("取消") {
+                            onToggleDrawVideoMaskBox(false)
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.accent)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(VeyoTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                if isPaintingVideoMaskBrush {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "paintbrush.pointed.fill")
+                                .font(.caption)
+                                .foregroundStyle(VeyoTheme.accent)
+                            Text("在画面圈选/涂抹目标区域，松手即生成魔术笔蒙版")
+                                .font(.caption2)
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                            Spacer()
+                            Button("取消") {
+                                onTogglePaintVideoMaskBrush(false)
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(VeyoTheme.accent)
+                        }
+                        videoEffectSliderRow(
+                            title: "画笔大小",
+                            icon: "circle.dashed",
+                            valueText: "\(Int(round(videoMaskBrushRadius * 1000)))px",
+                            isModified: true,
+                            value: Binding(
+                                get: { videoMaskBrushRadius },
+                                set: { onChangeVideoMaskBrushRadius($0) }
+                            ),
+                            range: 0.02...0.14,
+                            step: 0.005
+                        )
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(VeyoTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                if !grade.masks.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(grade.masks) { layer in
+                                let isSelected = layer.id == activeMask?.id
+                                Button {
+                                    onSelectVideoMask(layer.id)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: layer.kind.systemImage)
+                                            .font(.caption2)
+                                        Text(layer.name)
+                                            .font(.caption2.weight(.semibold))
+                                        if layer.isInverted {
+                                            Text("反")
+                                                .font(.system(size: 9, weight: .bold))
+                                                .padding(.horizontal, 3)
+                                                .padding(.vertical, 1)
+                                                .background(Color.black.opacity(0.25), in: Capsule())
+                                        }
+                                        if layer.keyframes.count > 1 {
+                                            Text("\(layer.keyframes.count)帧")
+                                                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                                .foregroundStyle(isSelected ? .black.opacity(0.75) : VeyoTheme.textMuted)
+                                        }
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .foregroundStyle(isSelected ? .black : (layer.isEnabled ? VeyoTheme.textPrimary : VeyoTheme.textMuted))
+                                    .background(
+                                        isSelected ? VeyoTheme.accent : VeyoTheme.surfaceElevated,
+                                        in: Capsule()
+                                    )
+                                    .opacity(layer.isEnabled ? 1.0 : 0.55)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+
+                if let mask = activeMask {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            if isTrackingVideoMask {
+                                HStack(spacing: 6) {
+                                    ProgressView(value: videoMaskTrackingProgress)
+                                        .tint(VeyoTheme.accent)
+                                    Text("\(Int(round(videoMaskTrackingProgress * 100)))%")
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(VeyoTheme.accent)
+                                    Button("停止") {
+                                        onCancelVideoMaskTracking()
+                                    }
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.red)
+                                }
+                            } else {
+                                Button {
+                                    onTrackSelectedVideoMask()
+                                } label: {
+                                    Label(
+                                        mask.keyframes.count > 1 ? "重新追踪 (\(mask.keyframes.count)关键帧)" : "轻量追踪",
+                                        systemImage: "scope"
+                                    )
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(VeyoTheme.accent, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!isEnabled || isGeneratingVideoMask)
+
+                                Spacer()
+
+                                Button {
+                                    onSetVideoMaskTrackingMode(
+                                        mask.trackingMode == .staticAnchor ? .lightweightKeyframes : .staticAnchor
+                                    )
+                                } label: {
+                                    Text(mask.trackingMode == .staticAnchor ? "静态锚点" : "60fps插值")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(VeyoTheme.textSecondary)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 5)
+                                        .background(VeyoTheme.surfaceElevated, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    onSetVideoMaskTrackingMode(.cloudPrecisionReserved)
+                                } label: {
+                                    Label("精细·云端", systemImage: "icloud")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(VeyoTheme.textMuted)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 5)
+                                        .background(VeyoTheme.surfaceElevated.opacity(0.6), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        HStack(spacing: 6) {
+                            videoMaskActionChip(
+                                title: isVideoMaskOverlayVisible ? "隐藏叠加" : "叠加预览",
+                                icon: isVideoMaskOverlayVisible ? "eye.fill" : "eye",
+                                isActive: isVideoMaskOverlayVisible,
+                                action: onToggleVideoMaskOverlay
+                            )
+                            videoMaskActionChip(
+                                title: "反选",
+                                icon: "circle.lefthalf.filled",
+                                isActive: mask.isInverted,
+                                action: onToggleSelectedVideoMaskInverted
+                            )
+                            videoMaskActionChip(
+                                title: mask.isEnabled ? "已启用" : "已停用",
+                                icon: mask.isEnabled ? "checkmark.circle.fill" : "circle",
+                                isActive: mask.isEnabled,
+                                action: onToggleSelectedVideoMaskEnabled
+                            )
+                            Spacer()
+                            Button {
+                                onResetSelectedVideoMaskAdjustments()
+                            } label: {
+                                Image(systemName: "arrow.counterclockwise")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(mask.adjustments.hasColorAdjustment ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                                    .padding(6)
+                                    .background(VeyoTheme.surfaceElevated, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!mask.adjustments.hasColorAdjustment)
+
+                            Button {
+                                onDeleteSelectedVideoMask()
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.red.opacity(0.85))
+                                    .padding(6)
+                                    .background(VeyoTheme.surfaceElevated, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(10)
+                    .background(VeyoTheme.canvas.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(VeyoTheme.border, lineWidth: 1)
+                    )
+
+                    VStack(spacing: 10) {
+                        videoEffectSliderRow(
+                            title: "曝光",
+                            icon: "sun.max",
+                            valueText: String(format: "%+.2f", mask.adjustments.exposure),
+                            isModified: abs(mask.adjustments.exposure) > 0.001,
+                            value: Binding(
+                                get: { mask.adjustments.exposure },
+                                set: { v in onUpdateSelectedVideoMaskAdjustments { $0.exposure = v } }
+                            ),
+                            range: -2.5...2.5,
+                            step: 0.05
+                        )
+                        videoEffectSliderRow(
+                            title: "对比度",
+                            icon: "circle.lefthalf.striped.horizontal",
+                            valueText: String(format: "%+.0f", mask.adjustments.contrast * 100),
+                            isModified: abs(mask.adjustments.contrast) > 0.001,
+                            value: Binding(
+                                get: { mask.adjustments.contrast },
+                                set: { v in onUpdateSelectedVideoMaskAdjustments { $0.contrast = v } }
+                            ),
+                            range: -1.0...1.0,
+                            step: 0.02
+                        )
+                        videoEffectSliderRow(
+                            title: "高光",
+                            icon: "sun.min",
+                            valueText: String(format: "%+.0f", mask.adjustments.highlights * 100),
+                            isModified: abs(mask.adjustments.highlights) > 0.001,
+                            value: Binding(
+                                get: { mask.adjustments.highlights },
+                                set: { v in onUpdateSelectedVideoMaskAdjustments { $0.highlights = v } }
+                            ),
+                            range: -1.0...1.0,
+                            step: 0.02
+                        )
+                        videoEffectSliderRow(
+                            title: "阴影",
+                            icon: "moon.fill",
+                            valueText: String(format: "%+.0f", mask.adjustments.shadows * 100),
+                            isModified: abs(mask.adjustments.shadows) > 0.001,
+                            value: Binding(
+                                get: { mask.adjustments.shadows },
+                                set: { v in onUpdateSelectedVideoMaskAdjustments { $0.shadows = v } }
+                            ),
+                            range: -1.0...1.0,
+                            step: 0.02
+                        )
+                        videoEffectSliderRow(
+                            title: "色温",
+                            icon: "thermometer.medium",
+                            valueText: String(format: "%+.0f", mask.adjustments.temperature * 100),
+                            isModified: abs(mask.adjustments.temperature) > 0.001,
+                            value: Binding(
+                                get: { mask.adjustments.temperature },
+                                set: { v in onUpdateSelectedVideoMaskAdjustments { $0.temperature = v } }
+                            ),
+                            range: -1.0...1.0,
+                            step: 0.02
+                        )
+                        videoEffectSliderRow(
+                            title: "色调",
+                            icon: "drop.halffull",
+                            valueText: String(format: "%+.0f", mask.adjustments.tint * 100),
+                            isModified: abs(mask.adjustments.tint) > 0.001,
+                            value: Binding(
+                                get: { mask.adjustments.tint },
+                                set: { v in onUpdateSelectedVideoMaskAdjustments { $0.tint = v } }
+                            ),
+                            range: -1.0...1.0,
+                            step: 0.02
+                        )
+                        videoEffectSliderRow(
+                            title: "饱和度",
+                            icon: "paintpalette",
+                            valueText: String(format: "%+.0f", mask.adjustments.saturation * 100),
+                            isModified: abs(mask.adjustments.saturation) > 0.001,
+                            value: Binding(
+                                get: { mask.adjustments.saturation },
+                                set: { v in onUpdateSelectedVideoMaskAdjustments { $0.saturation = v } }
+                            ),
+                            range: -1.0...1.0,
+                            step: 0.02
+                        )
+                        videoEffectSliderRow(
+                            title: "边缘羽化",
+                            icon: "aqi.medium",
+                            valueText: "\(Int(round(mask.adjustments.feather * 100)))%",
+                            isModified: abs(mask.adjustments.feather - 0.18) > 0.01,
+                            value: Binding(
+                                get: { mask.adjustments.feather },
+                                set: { v in onUpdateSelectedVideoMaskAdjustments { $0.feather = v } }
+                            ),
+                            range: 0.0...1.0,
+                            step: 0.02
+                        )
+                        videoEffectSliderRow(
+                            title: "不透明度",
+                            icon: "circle.dotted.circle",
+                            valueText: "\(Int(round(mask.adjustments.opacity * 100)))%",
+                            isModified: mask.adjustments.opacity < 0.99,
+                            value: Binding(
+                                get: { mask.adjustments.opacity },
+                                set: { v in onUpdateSelectedVideoMaskAdjustments { $0.opacity = v } }
+                            ),
+                            range: 0.0...1.0,
+                            step: 0.02
+                        )
+                    }
+                } else {
+                    VStack(spacing: 6) {
+                        Image(systemName: "theatermask.and.paintbrush")
+                            .font(.title3)
+                            .foregroundStyle(VeyoTheme.textMuted)
+                        Text("点击上方按钮快速框选、魔术笔圈选或自动识别人物/天空/海面/山川")
+                            .font(.caption)
+                            .foregroundStyle(VeyoTheme.textSecondary)
+                            .multilineTextAlignment(.center)
+                        Text("采用稀疏关键帧追踪 + Metal 60fps 实时插值，优先保障手机流畅度")
+                            .font(.caption2)
+                            .foregroundStyle(VeyoTheme.textMuted)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 18)
+                    .padding(.horizontal, 12)
+                    .background(VeyoTheme.canvas.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+            }
+            .padding(.vertical, 2)
+        }
+        .frame(maxHeight: isLandscapeInspector ? .infinity : 250)
+    }
+
+    private func videoMaskCreateButton(
+        title: String,
+        icon: String,
+        isActive: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.caption2.weight(.semibold))
+                Text(title)
+                    .font(.caption2.weight(.semibold))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .foregroundStyle(isActive ? .black : VeyoTheme.textPrimary)
+            .background(
+                isActive ? VeyoTheme.accent : VeyoTheme.surfaceElevated,
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .stroke(isActive ? VeyoTheme.accent : VeyoTheme.border, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled || isGeneratingVideoMask)
+    }
+
+    private func videoMaskActionChip(
+        title: String,
+        icon: String,
+        isActive: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .semibold))
+                Text(title)
+                    .font(.caption2.weight(.medium))
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .foregroundStyle(isActive ? VeyoTheme.accent : VeyoTheme.textSecondary)
+            .background(
+                isActive ? VeyoTheme.accent.opacity(0.14) : VeyoTheme.surfaceElevated,
+                in: Capsule()
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     private var videoDenoiseContent: some View {

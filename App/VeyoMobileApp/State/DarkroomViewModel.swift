@@ -131,6 +131,16 @@ public final class DarkroomViewModel {
     public var isVisualizingVideoPointColorRange: Bool = false
     public var videoSamplingPreviewImage: UIImage?
     public var videoSamplingContentAspect: CGFloat = 16.0 / 9.0
+    public var selectedVideoMaskID: UUID?
+    public var isVideoMaskOverlayVisible: Bool = false
+    public var isGeneratingVideoMask: Bool = false
+    public var isTrackingVideoMask: Bool = false
+    public var videoMaskTrackingProgress: Double = 0
+    public var isDrawingVideoMaskBox: Bool = false
+    public var isPaintingVideoMaskBrush: Bool = false
+    public var videoMaskBrushRadius: Double = 0.055
+    public var videoMaskCanvasAspect: CGFloat = 16.0 / 9.0
+    private var videoMaskTrackingTask: Task<Void, Never>?
     public var isBeforeAfterHeld: Bool = false
     public var importedVideoLUTs: [ImportedVideoLUT] = []
     public var activeVideoFilmLookID: UUID? = nil
@@ -228,6 +238,7 @@ public final class DarkroomViewModel {
     public var importErrorMessage: String?
 
     public var isShowingExportSheet: Bool = false
+    public var pendingTripPhotoImport: PendingTripPhotoImport? = nil
     public var exportConfig: ExportConfiguration = ExportConfiguration.loadSaved()
     public var exportPreset: ExportPreset = .default
     public var isExporting: Bool = false
@@ -1043,6 +1054,7 @@ public final class DarkroomViewModel {
         videoSamplingPreviewImage = nil
         selectedVideoPointColorID = nil
         renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
+        resetVideoMaskInteractionState(clearTextures: true)
         activePhotoHistogram = []
         activePhotoRGBHistogram = .empty
         showShadowClippingWarning = false
@@ -1216,6 +1228,7 @@ public final class DarkroomViewModel {
                 videoSamplingPreviewImage = nil
                 renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
             }
+            resetVideoMaskInteractionState(clearTextures: false)
             if let id = selectedClipID {
                 if activeAssetType == .video {
                     gradesByClipID[id] = grade
@@ -1315,6 +1328,7 @@ public final class DarkroomViewModel {
             isVisualizingVideoPointColorRange = false
             renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
         }
+        resetVideoMaskInteractionState(clearTextures: false)
         isFullscreenPreviewPresented = true
         syncOrientationLock()
     }
@@ -1370,6 +1384,7 @@ public final class DarkroomViewModel {
             if isVisualizingVideoPointColorRange {
                 toggleVisualizeVideoPointColorRange()
             }
+            resetVideoMaskInteractionState(clearTextures: false)
             if isEditingPhotoMasks {
                 setPhotoMaskEditing(false)
             }
@@ -1836,6 +1851,7 @@ public final class DarkroomViewModel {
         videoSamplingPreviewImage = nil
         selectedVideoPointColorID = nil
         renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
+        resetVideoMaskInteractionState(clearTextures: true)
         activePhotoHistogram = []
         activePhotoRGBHistogram = .empty
         showShadowClippingWarning = false
@@ -2119,6 +2135,7 @@ public final class DarkroomViewModel {
         videoSamplingPreviewImage = nil
         selectedVideoPointColorID = nil
         renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
+        resetVideoMaskInteractionState(clearTextures: true)
         activePhotoHistogram = []
         activePhotoRGBHistogram = .empty
         pendingPhotoRenderRequest = nil
@@ -2800,10 +2817,13 @@ public final class DarkroomViewModel {
             isVisualizingVideoPointColorRange = false
             videoSamplingPreviewImage = nil
             isBeforeAfterHeld = false
+            resetVideoMaskInteractionState(clearTextures: true)
+            selectedVideoMaskID = nextGrade.masks.first?.id
 
             renderer?.updateOrientation(opened.decoder.orientation)
             renderer?.updateGrade(nextGrade)
             renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
+            renderer?.updateVideoMaskOverlay(enabled: false, selectedMaskID: selectedVideoMaskID)
             renderer?.updateBypassGrading(false)
 
             await presentInitialVideoFrame(
@@ -2900,10 +2920,13 @@ public final class DarkroomViewModel {
                 isVisualizingVideoPointColorRange = false
                 videoSamplingPreviewImage = nil
                 isBeforeAfterHeld = false
+                resetVideoMaskInteractionState(clearTextures: true)
+                selectedVideoMaskID = nextGrade.masks.first?.id
 
                 renderer?.updateOrientation(decoder.orientation)
                 renderer?.updateGrade(nextGrade)
                 renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
+                renderer?.updateVideoMaskOverlay(enabled: false, selectedMaskID: selectedVideoMaskID)
                 renderer?.updateBypassGrading(false)
 
                 await presentInitialVideoFrame(
@@ -3629,6 +3652,337 @@ public final class DarkroomViewModel {
         }
         let active = isVisualizingVideoPointColorRange && !grade.pointColor.swatches.isEmpty
         renderer?.updatePointColorVisualization(enabled: active, selectedIndex: selectedIdx)
+    }
+
+    // MARK: - Video Masking & Lightweight Real-Time Tracking
+
+    public var selectedVideoMask: VideoMaskLayer? {
+        if let id = selectedVideoMaskID,
+           let matched = grade.masks.first(where: { $0.id == id }) {
+            return matched
+        }
+        return grade.masks.first
+    }
+
+    public var activeVideoContentAspect: CGFloat {
+        if videoMaskCanvasAspect > 0.1 {
+            return videoMaskCanvasAspect
+        }
+        if let meta = metadata, meta.pixelWidth > 0, meta.pixelHeight > 0 {
+            return CGFloat(meta.pixelWidth) / CGFloat(meta.pixelHeight)
+        }
+        return 16.0 / 9.0
+    }
+
+    public func resetVideoMaskInteractionState(clearTextures: Bool) {
+        videoMaskTrackingTask?.cancel()
+        videoMaskTrackingTask = nil
+        isTrackingVideoMask = false
+        videoMaskTrackingProgress = 0
+        isGeneratingVideoMask = false
+        isDrawingVideoMaskBox = false
+        isPaintingVideoMaskBrush = false
+        isVideoMaskOverlayVisible = false
+        if clearTextures {
+            selectedVideoMaskID = nil
+            renderer?.clearAllVideoMaskTextures()
+        }
+        renderer?.updateVideoMaskOverlay(enabled: false, selectedMaskID: selectedVideoMaskID)
+    }
+
+    public func selectVideoMask(id: UUID) {
+        guard grade.masks.contains(where: { $0.id == id }) else { return }
+        selectedVideoMaskID = id
+        renderer?.updateVideoMaskOverlay(enabled: isVideoMaskOverlayVisible, selectedMaskID: id)
+        renderer?.updateGrade(grade)
+    }
+
+    public func toggleVideoMaskOverlay() {
+        isVideoMaskOverlayVisible.toggle()
+        renderer?.updateVideoMaskOverlay(enabled: isVideoMaskOverlayVisible, selectedMaskID: selectedVideoMask?.id)
+    }
+
+    public func setDrawingVideoMaskBox(_ enabled: Bool) {
+        if enabled {
+            if isPlaying { pause() }
+            if isBeforeAfterHeld { setBeforeAfterHeld(false) }
+            if isSamplingVideoPointColor { setSamplingVideoPointColor(false) }
+            if let captured = renderer?.captureCurrentFrameForColorSampling() {
+                videoMaskCanvasAspect = captured.aspect
+            }
+            isPaintingVideoMaskBrush = false
+            isDrawingVideoMaskBox = true
+        } else {
+            isDrawingVideoMaskBox = false
+        }
+    }
+
+    public func setPaintingVideoMaskBrush(_ enabled: Bool) {
+        if enabled {
+            if isPlaying { pause() }
+            if isBeforeAfterHeld { setBeforeAfterHeld(false) }
+            if isSamplingVideoPointColor { setSamplingVideoPointColor(false) }
+            if let captured = renderer?.captureCurrentFrameForColorSampling() {
+                videoMaskCanvasAspect = captured.aspect
+            }
+            isDrawingVideoMaskBox = false
+            isPaintingVideoMaskBrush = true
+        } else {
+            isPaintingVideoMaskBrush = false
+        }
+    }
+
+    public func addVideoMask(
+        kind: VideoMaskKind,
+        seedBox: VideoMaskNormalizedRect? = nil,
+        brushPoints: [VideoMaskBrushPoint] = []
+    ) {
+        guard hasPlayableVideo else {
+            showToast("当前视频尚未就绪")
+            return
+        }
+        guard !isGeneratingVideoMask else { return }
+        guard grade.masks.count < 6 else {
+            showToast("单个视频最多支持 6 个蒙版图层")
+            return
+        }
+        if isPlaying { pause() }
+        if isBeforeAfterHeld { setBeforeAfterHeld(false) }
+        guard let captured = renderer?.captureCurrentFrameForColorSampling() else {
+            showToast("当前视频帧尚未就绪，请稍后再试")
+            return
+        }
+
+        videoMaskCanvasAspect = captured.aspect
+        let frameBox = SendableCGImageBox(image: captured.cgImage)
+        let anchorTime = currentTimeSeconds
+        let existingCount = grade.masks.filter { $0.kind == kind }.count
+        let maskName = existingCount == 0 ? kind.displayName : "\(kind.displayName) \(existingCount + 1)"
+        isGeneratingVideoMask = true
+
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                VideoMaskTracker.generateAnchorMask(
+                    from: frameBox.image,
+                    kind: kind,
+                    seedBox: seedBox,
+                    brushPoints: brushPoints
+                )
+            }.value
+
+            await MainActor.run {
+                self.isGeneratingVideoMask = false
+                let maskID = UUID()
+                var hasRaster = false
+                if let maskCG = result.maskImage {
+                    self.renderer?.updateVideoMaskTexture(maskID: maskID, cgImage: maskCG)
+                    hasRaster = true
+                }
+                let initialKeyframe = VideoMaskTransformKeyframe(
+                    timeSeconds: anchorTime,
+                    bounds: result.anchorBounds,
+                    confidence: 1.0
+                )
+                let layer = VideoMaskLayer(
+                    id: maskID,
+                    name: maskName,
+                    kind: kind,
+                    isEnabled: true,
+                    isInverted: false,
+                    anchorTimeSeconds: anchorTime,
+                    anchorBounds: result.anchorBounds,
+                    keyframes: [initialKeyframe],
+                    brushPoints: brushPoints,
+                    trackingMode: .lightweightKeyframes,
+                    adjustments: .default,
+                    hasRasterizedAnchorMask: hasRaster
+                )
+                self.grade.masks.append(layer)
+                self.selectedVideoMaskID = maskID
+                self.isVideoMaskOverlayVisible = true
+                if let selectedClipID = self.selectedClipID {
+                    self.gradesByClipID[selectedClipID] = self.grade
+                }
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                self.renderer?.updateGrade(self.grade)
+                self.renderer?.updateVideoMaskOverlay(enabled: true, selectedMaskID: maskID)
+                self.schedulePersistActiveProject()
+                self.showToast(result.summary)
+            }
+        }
+    }
+
+    public func commitVideoMaskBox(rect: VideoMaskNormalizedRect) {
+        isDrawingVideoMaskBox = false
+        addVideoMask(kind: .box, seedBox: rect)
+    }
+
+    public func commitVideoMaskBrushStroke(points: [VideoMaskBrushPoint]) {
+        isPaintingVideoMaskBrush = false
+        guard !points.isEmpty else { return }
+        addVideoMask(kind: .brush, brushPoints: points)
+    }
+
+    public func toggleSelectedVideoMaskEnabled() {
+        guard let id = selectedVideoMask?.id,
+              let idx = grade.masks.firstIndex(where: { $0.id == id }) else { return }
+        grade.masks[idx].isEnabled.toggle()
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        renderer?.updateGrade(grade)
+        schedulePersistActiveProject()
+    }
+
+    public func toggleSelectedVideoMaskInverted() {
+        guard let id = selectedVideoMask?.id,
+              let idx = grade.masks.firstIndex(where: { $0.id == id }) else { return }
+        grade.masks[idx].isInverted.toggle()
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        renderer?.updateGrade(grade)
+        schedulePersistActiveProject()
+    }
+
+    public func updateSelectedVideoMaskAdjustments(_ mutate: (inout VideoMaskAdjustments) -> Void) {
+        guard let id = selectedVideoMask?.id,
+              let idx = grade.masks.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&grade.masks[idx].adjustments)
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        renderer?.updateGrade(grade)
+        schedulePersistActiveProject()
+    }
+
+    public func resetSelectedVideoMaskAdjustments() {
+        guard let id = selectedVideoMask?.id,
+              let idx = grade.masks.firstIndex(where: { $0.id == id }) else { return }
+        grade.masks[idx].adjustments = .default
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        renderer?.updateGrade(grade)
+        schedulePersistActiveProject()
+    }
+
+    public func setVideoMaskTrackingMode(_ mode: VideoMaskTrackingMode) {
+        guard let id = selectedVideoMask?.id,
+              let idx = grade.masks.firstIndex(where: { $0.id == id }) else { return }
+        if mode == .cloudPrecisionReserved {
+            showToast("精细逐帧跟踪将接入云端模型库（P5 预留），当前保持轻量实时追踪")
+            return
+        }
+        grade.masks[idx].trackingMode = mode
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        renderer?.updateGrade(grade)
+        schedulePersistActiveProject()
+    }
+
+    public func deleteSelectedVideoMask() {
+        guard let id = selectedVideoMask?.id,
+              let idx = grade.masks.firstIndex(where: { $0.id == id }) else { return }
+        cancelVideoMaskTracking()
+        grade.masks.remove(at: idx)
+        renderer?.removeVideoMaskTexture(maskID: id)
+        if grade.masks.isEmpty {
+            selectedVideoMaskID = nil
+            isVideoMaskOverlayVisible = false
+        } else {
+            let nextIdx = min(idx, grade.masks.count - 1)
+            selectedVideoMaskID = grade.masks[nextIdx].id
+        }
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        renderer?.updateGrade(grade)
+        renderer?.updateVideoMaskOverlay(enabled: isVideoMaskOverlayVisible, selectedMaskID: selectedVideoMaskID)
+        schedulePersistActiveProject()
+    }
+
+    public func clearAllVideoMasks() {
+        guard !grade.masks.isEmpty else { return }
+        cancelVideoMaskTracking()
+        grade.masks.removeAll()
+        selectedVideoMaskID = nil
+        isVideoMaskOverlayVisible = false
+        isDrawingVideoMaskBox = false
+        isPaintingVideoMaskBrush = false
+        renderer?.clearAllVideoMaskTextures()
+        if let selectedClipID { gradesByClipID[selectedClipID] = grade }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        renderer?.updateGrade(grade)
+        renderer?.updateVideoMaskOverlay(enabled: false, selectedMaskID: nil)
+        schedulePersistActiveProject()
+    }
+
+    public func trackSelectedVideoMask() {
+        guard let mask = selectedVideoMask else {
+            showToast("请先创建一个视频蒙版")
+            return
+        }
+        guard let assetURL = activeSourceURL else {
+            showToast("当前视频源不可用，无法执行追踪")
+            return
+        }
+        guard durationSeconds > 0.1 else { return }
+        if isPlaying { pause() }
+        cancelVideoMaskTracking()
+
+        let trimBounds = grade.trimRange.resolved(forDuration: durationSeconds)
+        let isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        let thermal = ProcessInfo.processInfo.thermalState
+        let maxKeyframes: Int
+        if isLowPower || thermal == .critical {
+            maxKeyframes = 12
+            showToast("省电/温控模式：启用轻量稀疏追踪（最多 12 关键帧）")
+        } else if thermal == .serious {
+            maxKeyframes = 18
+        } else {
+            maxKeyframes = 28
+        }
+
+        let targetMaskID = mask.id
+        let anchorTime = mask.anchorTimeSeconds
+        let anchorBounds = mask.anchorBounds
+        isTrackingVideoMask = true
+        videoMaskTrackingProgress = 0.02
+
+        videoMaskTrackingTask = Task {
+            let keyframes = await VideoMaskTracker.trackLightweightKeyframes(
+                assetURL: assetURL,
+                anchorTimeSeconds: anchorTime,
+                anchorBounds: anchorBounds,
+                trimStart: trimBounds.start,
+                trimEnd: trimBounds.end,
+                maxKeyframes: maxKeyframes,
+                onProgress: { [weak self] progress in
+                    Task { @MainActor in
+                        self?.videoMaskTrackingProgress = progress.fraction
+                    }
+                }
+            )
+
+            await MainActor.run {
+                guard !Task.isCancelled else { return }
+                self.isTrackingVideoMask = false
+                self.videoMaskTrackingProgress = 0
+                self.videoMaskTrackingTask = nil
+                guard let idx = self.grade.masks.firstIndex(where: { $0.id == targetMaskID }) else { return }
+                self.grade.masks[idx].keyframes = keyframes
+                self.grade.masks[idx].trackingMode = .lightweightKeyframes
+                if let selectedClipID = self.selectedClipID {
+                    self.gradesByClipID[selectedClipID] = self.grade
+                }
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                self.renderer?.updateGrade(self.grade)
+                self.schedulePersistActiveProject()
+                self.showToast("轻量追踪完成（\(keyframes.count) 个关键帧 · 60fps 实时插值）")
+            }
+        }
+    }
+
+    public func cancelVideoMaskTracking() {
+        videoMaskTrackingTask?.cancel()
+        videoMaskTrackingTask = nil
+        isTrackingVideoMask = false
+        videoMaskTrackingProgress = 0
     }
 
     public func setVideoLookPreset(_ presetID: String?) {
@@ -6919,6 +7273,7 @@ public final class DarkroomViewModel {
         workspaceActivePhotoMediaID = nil
 
         renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
+        renderer?.updateVideoMaskOverlay(enabled: false, selectedMaskID: nil)
         renderer?.updateBypassGrading(false)
 
         generateWorkspaceFilmstripsIfNeeded()
@@ -8633,8 +8988,14 @@ public final class DarkroomViewModel {
         }
     }
 
-    /// Handles audio files sent to Veyo Mobile via iOS Share Sheet / Open In (e.g., exported from Google Flow Music).
+    /// Handles audio files sent to Veyo Mobile via iOS Share Sheet / Open In, or trip photo batches sent from WhereToGo via `veyomobile://import-trip`.
     public func handleIncomingExternalURL(_ url: URL) {
+        if url.scheme?.lowercased() == "veyomobile",
+           url.host?.lowercased() == "import-trip" {
+            handleIncomingWhereToGoTripURL(url)
+            return
+        }
+
         guard url.isFileURL else { return }
         let ext = url.pathExtension.lowercased()
         let audioExts: Set<String> = ["mp3", "m4a", "wav", "aac", "aiff", "aif", "flac", "caf"]
@@ -8645,6 +9006,207 @@ public final class DarkroomViewModel {
             addToWorkspace: shouldAddToWorkspace,
             category: "Flow AI"
         )
+    }
+
+    /// 接收来自「玩啥儿 WhereToGo」的旅行照片深链：弹出相册选择弹窗（新建相册 / 加入已有相册 / 跳过重复）
+    private func handleIncomingWhereToGoTripURL(_ url: URL) {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
+        let queryItems = components.queryItems ?? []
+
+        let rawTripName = queryItems.first(where: { $0.name == "trip" })?.value?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let tripName = rawTripName.isEmpty ? "玩啥儿旅行" : rawTripName
+
+        var identifiers: [String] = []
+        if let assetsParam = queryItems.first(where: { $0.name == "assets" })?.value,
+           !assetsParam.isEmpty {
+            identifiers = assetsParam
+                .split(separator: ",")
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        } else if queryItems.first(where: { $0.name == "pasteboard" })?.value == "1",
+                  let pasted = UIPasteboard.general.string,
+                  let data = pasted.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode([String].self, from: data) {
+            identifiers = decoded.filter { !$0.isEmpty }
+        }
+
+        // 先对传入列表自身去重（保持原顺序）
+        var uniqueIDs: [String] = []
+        var seen = Set<String>()
+        for id in identifiers where !seen.contains(id) {
+            seen.insert(id)
+            uniqueIDs.append(id)
+        }
+
+        guard !uniqueIDs.isEmpty else {
+            importErrorMessage = "未收到可导入的旅行照片标识，请在玩啥儿中重新选择照片导出。"
+            return
+        }
+
+        refreshProjectsList()
+        pendingTripPhotoImport = PendingTripPhotoImport(
+            tripName: tripName,
+            assetIdentifiers: uniqueIDs
+        )
+    }
+
+    /// 预计算某已有相册中已包含多少张相同的系统相册照片（用于在确认弹窗中提前提示重复数）
+    public func duplicateCount(in project: VeyoProject, for assetIdentifiers: [String]) -> Int {
+        let incoming = Set(assetIdentifiers)
+        var existingIDs = Set<String>()
+        for entry in project.entries {
+            if case .photoLibrary(let localID, _) = entry.source {
+                existingIDs.insert(localID)
+            }
+        }
+        return incoming.intersection(existingIDs).count
+    }
+
+    public func importTripPhotosFromWhereToGo(
+        destination: TripImportDestination,
+        assetIdentifiers: [String],
+        skipDuplicates: Bool
+    ) {
+        guard !assetIdentifiers.isEmpty else { return }
+        pendingTripPhotoImport = nil
+        isImporting = true
+        importErrorMessage = nil
+
+        let targetProject: VeyoProject
+        switch destination {
+        case .createNew(let rawName):
+            let cleanName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalName = cleanName.isEmpty ? "玩啥儿旅行" : cleanName
+            let created = VeyoProject(name: finalName, workflowMode: .photo)
+            ProjectStore.saveProject(created)
+            refreshProjectsList()
+            targetProject = created
+
+        case .existing(let projectID):
+            if let existing = projects.first(where: { $0.id == projectID })
+                ?? ProjectStore.loadProjects().first(where: { $0.id == projectID }) {
+                targetProject = existing
+            } else {
+                let fallback = VeyoProject(name: "玩啥儿旅行", workflowMode: .photo)
+                ProjectStore.saveProject(fallback)
+                refreshProjectsList()
+                targetProject = fallback
+            }
+        }
+
+        if activeProject?.id != targetProject.id {
+            openProject(targetProject)
+        }
+
+        Task {
+            defer { isImporting = false }
+
+            let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+            guard status == .authorized || status == .limited else {
+                importErrorMessage = "需要系统相册访问权限才能零拷贝接收来自玩啥儿的旅行照片。"
+                return
+            }
+
+            let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: assetIdentifiers, options: nil)
+            var fetchedAssets: [PHAsset] = []
+            fetchResult.enumerateObjects { asset, _, _ in
+                if asset.mediaType == .image || asset.mediaType == .video {
+                    fetchedAssets.append(asset)
+                }
+            }
+
+            guard !fetchedAssets.isEmpty else {
+                importErrorMessage = "未能在系统相册中找到对应的旅行照片，请确认 Veyo Mobile 已开启相册访问权限。"
+                return
+            }
+
+            var addedIDs: [UUID] = []
+            var skippedCount = 0
+
+            for phAsset in fetchedAssets {
+                let isPhoto = phAsset.mediaType == .image
+                let resources = PHAssetResource.assetResources(for: phAsset)
+                let primaryResource: PHAssetResource? = isPhoto
+                    ? (resources.first(where: { $0.type == .fullSizePhoto || $0.type == .photo }) ?? resources.first)
+                    : (resources.first(where: { $0.type == .video }) ?? resources.first)
+                let defaultExt = isPhoto ? "HEIC" : "MOV"
+                let filename = primaryResource?.originalFilename ?? "IMG_\(phAsset.localIdentifier.prefix(8)).\(defaultExt)"
+                let fileSize = (primaryResource?.value(forKey: "fileSize") as? NSNumber)?.int64Value
+                let captureDate = phAsset.creationDate ?? Date()
+
+                // 重复检测：1) 同一 PHAsset.localIdentifier；2) 同文件名 + 同文件大小或 ±2 秒内同拍摄时间
+                let isDuplicate = mediaItems.contains { existing in
+                    if existing.photoLocalIdentifier == phAsset.localIdentifier {
+                        return true
+                    }
+                    let sameName = existing.filename.caseInsensitiveCompare(filename) == .orderedSame
+                    if sameName {
+                        if let existingSize = existing.fileSizeBytes, let incomingSize = fileSize, existingSize == incomingSize {
+                            return true
+                        }
+                        if abs(existing.captureDate.timeIntervalSince(captureDate)) <= 2.0 {
+                            return true
+                        }
+                    }
+                    return false
+                }
+
+                if isDuplicate && skipDuplicates {
+                    skippedCount += 1
+                    continue
+                }
+
+                let virtualURL = URL(fileURLWithPath: "/photos/\(phAsset.localIdentifier)/\(filename)")
+                let formatBadge = isPhoto
+                    ? PhotoSupportedFormats.formatBadge(forFileExtension: (filename as NSString).pathExtension)
+                    : nil
+
+                let item = MediaBinItem(
+                    url: virtualURL,
+                    filename: filename,
+                    containerKind: .standardVideo,
+                    assetType: isPhoto ? .photo : .video,
+                    captureDate: captureDate,
+                    importedDate: Date(),
+                    rating: 0,
+                    metadata: nil,
+                    fileSizeBytes: fileSize,
+                    isTemporaryCopy: false,
+                    scopeRootID: nil,
+                    availability: .available,
+                    relativePath: nil,
+                    bookmarkData: nil,
+                    folderBookmarkKey: nil,
+                    photoLocalIdentifier: phAsset.localIdentifier,
+                    photoFormatBadge: formatBadge
+                )
+                mediaItems.append(item)
+                addedIDs.append(item.id)
+            }
+
+            if !addedIDs.isEmpty {
+                persistActiveProject()
+                enqueueMetadataAndThumbnails(for: addedIDs)
+            }
+
+            if addedIDs.count == 1,
+               let onlyID = addedIDs.first,
+               let onlyItem = mediaItems.first(where: { $0.id == onlyID }) {
+                await selectAndDevelop(item: onlyItem)
+            } else {
+                activeTab = .mediaBin
+            }
+
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            if addedIDs.isEmpty && skippedCount > 0 {
+                showToast("所选 \(skippedCount) 张照片均已存在，已全部跳过")
+            } else if skippedCount > 0 {
+                showToast("已导入 \(addedIDs.count) 张，跳过 \(skippedCount) 张重复照片")
+            } else {
+                showToast("已导入 \(addedIDs.count) 张旅行照片")
+            }
+        }
     }
 
     /// Returns all audio `localRelativePath` values currently referenced by any project's Workspace timeline.
@@ -8895,4 +9457,21 @@ public final class DarkroomViewModel {
             }
         }
     }
+}
+
+public struct PendingTripPhotoImport: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let tripName: String
+    public let assetIdentifiers: [String]
+
+    public init(id: UUID = UUID(), tripName: String, assetIdentifiers: [String]) {
+        self.id = id
+        self.tripName = tripName
+        self.assetIdentifiers = assetIdentifiers
+    }
+}
+
+public enum TripImportDestination: Equatable, Sendable {
+    case createNew(name: String)
+    case existing(projectID: UUID)
 }

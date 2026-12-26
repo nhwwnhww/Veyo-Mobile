@@ -167,12 +167,17 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
     public var effects: VideoEffectsSettings
     public var denoise: VideoDenoiseSettings
     public var trimRange: VideoTrimRange
+    public var masks: [VideoMaskLayer]
 
     public static let `default` = MobileGradeConfiguration()
 
     public var hasActiveLook: Bool {
         guard let lookPresetID, !lookPresetID.isEmpty else { return false }
         return lutIntensity > 1e-4
+    }
+
+    public var hasActiveMask: Bool {
+        masks.contains { $0.isEnabled }
     }
 
     public var isDefault: Bool {
@@ -185,6 +190,7 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
             && effects.isDefault
             && denoise.isDefault
             && trimRange.isDefault
+            && masks.isEmpty
     }
 
     public var isEdited: Bool {
@@ -202,7 +208,8 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
         pointColor: PhotoPointColorSettings = .default,
         effects: VideoEffectsSettings = .default,
         denoise: VideoDenoiseSettings = .default,
-        trimRange: VideoTrimRange = .full
+        trimRange: VideoTrimRange = .full,
+        masks: [VideoMaskLayer] = []
     ) {
         self.inputProfile = inputProfile
         self.toneMapping = toneMapping
@@ -215,6 +222,7 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
         self.effects = effects
         self.denoise = denoise
         self.trimRange = trimRange
+        self.masks = masks
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -229,6 +237,7 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
         case effects
         case denoise
         case trimRange
+        case masks
     }
 
     public init(from decoder: Decoder) throws {
@@ -246,6 +255,7 @@ public struct MobileGradeConfiguration: Codable, Equatable, Hashable, Sendable {
         self.effects = try container.decodeIfPresent(VideoEffectsSettings.self, forKey: .effects) ?? .default
         self.denoise = try container.decodeIfPresent(VideoDenoiseSettings.self, forKey: .denoise) ?? .default
         self.trimRange = try container.decodeIfPresent(VideoTrimRange.self, forKey: .trimRange) ?? .full
+        self.masks = try container.decodeIfPresent([VideoMaskLayer].self, forKey: .masks) ?? []
     }
 
     private static func clampIntensity(_ value: Double) -> Double {

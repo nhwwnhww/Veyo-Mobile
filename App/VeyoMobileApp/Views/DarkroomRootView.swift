@@ -183,6 +183,11 @@ struct DarkroomRootView: View {
         .onOpenURL { url in
             viewModel.handleIncomingExternalURL(url)
         }
+        .sheet(item: $viewModel.pendingTripPhotoImport) { pending in
+            IncomingTripImportSheetView(viewModel: viewModel, pending: pending)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
         .sheet(
             isPresented: $viewModel.isVideoSmartGradeSheetPresented,
             onDismiss: { viewModel.handleVideoSmartGradeSheetDismissed() }
@@ -346,6 +351,13 @@ struct DarkroomRootView: View {
                 isDisabled: !isEnabled
             ),
             DevelopToolbarItem(
+                id: VideoDevelopDeckMode.mask.rawValue,
+                title: "蒙版",
+                icon: "theatermask.and.paintbrush",
+                isModified: viewModel.grade.hasActiveMask,
+                isDisabled: !isEnabled
+            ),
+            DevelopToolbarItem(
                 id: VideoDevelopDeckMode.denoise.rawValue,
                 title: "降噪",
                 icon: "sparkles",
@@ -412,6 +424,15 @@ struct DarkroomRootView: View {
                 .foregroundStyle(changed ? VeyoTheme.accent : VeyoTheme.textMuted)
                 .disabled(!isEnabled || !changed)
             }
+        case .mask:
+            let changed = !viewModel.grade.masks.isEmpty
+            Button("清除蒙版") {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                viewModel.clearAllVideoMasks()
+            }
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(changed ? VeyoTheme.accent : VeyoTheme.textMuted)
+            .disabled(!isEnabled || !changed)
         case .denoise:
             let changed = viewModel.grade.denoise.hasActiveEffect
             Button("重置降噪") {
@@ -655,6 +676,29 @@ struct DarkroomRootView: View {
             onUpdateDenoise: { viewModel.updateVideoDenoise($0) },
             onResetDenoise: { viewModel.resetVideoDenoise() },
             onAnalyzeVideoNoise: { viewModel.analyzeActiveVideoNoise() },
+            selectedVideoMaskID: viewModel.selectedVideoMaskID,
+            isVideoMaskOverlayVisible: viewModel.isVideoMaskOverlayVisible,
+            isGeneratingVideoMask: viewModel.isGeneratingVideoMask,
+            isTrackingVideoMask: viewModel.isTrackingVideoMask,
+            videoMaskTrackingProgress: viewModel.videoMaskTrackingProgress,
+            isDrawingVideoMaskBox: viewModel.isDrawingVideoMaskBox,
+            isPaintingVideoMaskBrush: viewModel.isPaintingVideoMaskBrush,
+            videoMaskBrushRadius: viewModel.videoMaskBrushRadius,
+            onSelectVideoMask: { viewModel.selectVideoMask(id: $0) },
+            onAddVideoMask: { viewModel.addVideoMask(kind: $0) },
+            onToggleVideoMaskOverlay: { viewModel.toggleVideoMaskOverlay() },
+            onToggleDrawVideoMaskBox: { viewModel.setDrawingVideoMaskBox($0) },
+            onTogglePaintVideoMaskBrush: { viewModel.setPaintingVideoMaskBrush($0) },
+            onChangeVideoMaskBrushRadius: { viewModel.videoMaskBrushRadius = $0 },
+            onToggleSelectedVideoMaskEnabled: { viewModel.toggleSelectedVideoMaskEnabled() },
+            onToggleSelectedVideoMaskInverted: { viewModel.toggleSelectedVideoMaskInverted() },
+            onUpdateSelectedVideoMaskAdjustments: { viewModel.updateSelectedVideoMaskAdjustments($0) },
+            onResetSelectedVideoMaskAdjustments: { viewModel.resetSelectedVideoMaskAdjustments() },
+            onSetVideoMaskTrackingMode: { viewModel.setVideoMaskTrackingMode($0) },
+            onTrackSelectedVideoMask: { viewModel.trackSelectedVideoMask() },
+            onCancelVideoMaskTracking: { viewModel.cancelVideoMaskTracking() },
+            onDeleteSelectedVideoMask: { viewModel.deleteSelectedVideoMask() },
+            onClearAllVideoMasks: { viewModel.clearAllVideoMasks() },
             isLandscapeInspector: isLandscapeInspector,
             externalMode: isLandscapeInspector ? videoLandscapeDeckMode : nil
         )
@@ -806,6 +850,31 @@ struct DarkroomRootView: View {
                             }
                         )
                     }
+
+                    if viewModel.isDrawingVideoMaskBox
+                        || viewModel.isPaintingVideoMaskBrush
+                        || (viewModel.isVideoMaskOverlayVisible && viewModel.selectedVideoMask != nil) {
+                        let videoRect = aspectFitRect(
+                            aspect: viewModel.activeVideoContentAspect,
+                            in: proxy.size
+                        )
+                        VideoMaskCanvasOverlay(
+                            videoRect: videoRect,
+                            containerSize: proxy.size,
+                            activeMask: viewModel.selectedVideoMask,
+                            currentTimeSeconds: viewModel.currentTimeSeconds,
+                            isDrawingBox: viewModel.isDrawingVideoMaskBox,
+                            isPaintingBrush: viewModel.isPaintingVideoMaskBrush,
+                            brushRadius: viewModel.videoMaskBrushRadius,
+                            showTrackingBox: viewModel.isVideoMaskOverlayVisible,
+                            onCommitBox: { rect in
+                                viewModel.commitVideoMaskBox(rect: rect)
+                            },
+                            onCommitBrush: { points in
+                                viewModel.commitVideoMaskBrushStroke(points: points)
+                            }
+                        )
+                    }
                 }
                 .frame(width: proxy.size.width, height: proxy.size.height)
                 .clipped()
@@ -813,7 +882,10 @@ struct DarkroomRootView: View {
                 .gesture(
                     DragGesture(minimumDistance: 12)
                         .onChanged { value in
-                            guard !isAnimatingVideoPageCommit, !viewModel.isSamplingVideoPointColor else { return }
+                            guard !isAnimatingVideoPageCommit,
+                                  !viewModel.isSamplingVideoPointColor,
+                                  !viewModel.isDrawingVideoMaskBox,
+                                  !viewModel.isPaintingVideoMaskBrush else { return }
                             let dx = value.translation.width
                             let dy = value.translation.height
                             if !videoDragAxisLocked {
@@ -1124,3 +1196,459 @@ struct DarkroomRootView: View {
         )
     }
 }
+
+// MARK: - 从「玩啥儿 WhereToGo」导入旅行照片的目标相册选择与去重弹窗
+
+private struct IncomingTripImportSheetView: View {
+    enum DestinationMode: String, CaseIterable, Identifiable {
+        case createNew
+        case existing
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .createNew: "新建相册"
+            case .existing: "加入已有相册"
+            }
+        }
+    }
+
+    @Environment(\.dismiss) private var dismiss
+
+    let viewModel: DarkroomViewModel
+    let pending: PendingTripPhotoImport
+
+    @State private var mode: DestinationMode = .createNew
+    @State private var newAlbumName: String = ""
+    @State private var selectedProjectID: UUID?
+    @State private var skipDuplicates: Bool = true
+    @State private var didInitialize: Bool = false
+
+    private var availableProjects: [VeyoProject] {
+        viewModel.projects
+    }
+
+    private var selectedExistingProject: VeyoProject? {
+        guard let selectedProjectID else { return nil }
+        return availableProjects.first(where: { $0.id == selectedProjectID })
+    }
+
+    private var previewDuplicateCount: Int {
+        guard mode == .existing, let project = selectedExistingProject else { return 0 }
+        return viewModel.duplicateCount(in: project, for: pending.assetIdentifiers)
+    }
+
+    private var estimatedImportCount: Int {
+        let total = pending.assetIdentifiers.count
+        if mode == .existing && skipDuplicates {
+            return max(0, total - previewDuplicateCount)
+        }
+        return total
+    }
+
+    private var canConfirm: Bool {
+        switch mode {
+        case .createNew:
+            return !newAlbumName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .existing:
+            guard selectedExistingProject != nil else { return false }
+            return !(skipDuplicates && estimatedImportCount == 0)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    // 顶部来源摘要卡
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(VeyoTheme.accent.opacity(0.16))
+                                .frame(width: 44, height: 44)
+                            Image(systemName: "photo.stack.fill")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(VeyoTheme.accent)
+                        }
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("收到 \(pending.assetIdentifiers.count) 张旅行照片")
+                                .font(.headline)
+                                .foregroundStyle(VeyoTheme.textPrimary)
+                            Text("来源：玩啥儿 · \(pending.tripName)")
+                                .font(.caption)
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                        }
+                        Spacer()
+                    }
+                    .padding(14)
+                    .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(VeyoTheme.border, lineWidth: 1)
+                    )
+
+                    // 目标模式切换
+                    Picker("导入位置", selection: $mode) {
+                        ForEach(DestinationMode.allCases) { item in
+                            Text(item.title).tag(item)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    if mode == .createNew {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("新相册名称")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                            TextField("输入相册名称", text: $newAlbumName)
+                                .font(.subheadline)
+                                .foregroundStyle(VeyoTheme.textPrimary)
+                                .padding(12)
+                                .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .stroke(VeyoTheme.border, lineWidth: 1)
+                                )
+                        }
+                        .padding(14)
+                        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .stroke(VeyoTheme.border, lineWidth: 1)
+                        )
+                    } else {
+                        existingProjectsSection
+                    }
+
+                    // 自动去重开关
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle(isOn: $skipDuplicates) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("自动跳过重复照片")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(VeyoTheme.textPrimary)
+                                Text("自动比对系统相册标识、文件名与拍摄时间，避免重复导入。")
+                                    .font(.caption2)
+                                    .foregroundStyle(VeyoTheme.textSecondary)
+                            }
+                        }
+                        .tint(VeyoTheme.accent)
+
+                        if mode == .existing && previewDuplicateCount > 0 {
+                            Label(
+                                skipDuplicates
+                                    ? "检测到 \(previewDuplicateCount) 张相同照片，将自动跳过（仅导入其余 \(estimatedImportCount) 张）。"
+                                    : "检测到 \(previewDuplicateCount) 张相同照片，关闭跳过后会一并加入。",
+                                systemImage: "checkmark.shield.fill"
+                            )
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(skipDuplicates ? VeyoTheme.accent : VeyoTheme.warningAmber)
+                            .padding(.top, 2)
+                        }
+                    }
+                    .padding(14)
+                    .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(VeyoTheme.border, lineWidth: 1)
+                    )
+
+                    // 确认导入按钮
+                    Button {
+                        confirmImport()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "square.and.arrow.down.on.square.fill")
+                            Text(confirmButtonTitle)
+                                .font(.headline)
+                        }
+                        .foregroundStyle(VeyoTheme.onAccent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                        .background(
+                            canConfirm ? VeyoTheme.accent : VeyoTheme.controlSurface,
+                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canConfirm)
+                }
+                .padding(16)
+            }
+            .background(VeyoTheme.canvas.ignoresSafeArea())
+            .navigationTitle("导入到 Veyo 相册")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        viewModel.pendingTripPhotoImport = nil
+                        dismiss()
+                    }
+                }
+            }
+            .onAppear {
+                guard !didInitialize else { return }
+                didInitialize = true
+                newAlbumName = pending.tripName
+                if let matching = availableProjects.first(where: { $0.name == pending.tripName }) {
+                    selectedProjectID = matching.id
+                    mode = .existing
+                } else if let first = availableProjects.first {
+                    selectedProjectID = first.id
+                    mode = .createNew
+                } else {
+                    mode = .createNew
+                }
+            }
+        }
+    }
+
+    private var existingProjectsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("选择目标相册")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(VeyoTheme.textSecondary)
+
+            if availableProjects.isEmpty {
+                Text("当前还没有已创建的相册，请切换到「新建相册」。")
+                    .font(.caption)
+                    .foregroundStyle(VeyoTheme.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 8)
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(availableProjects) { project in
+                        let isSelected = selectedProjectID == project.id
+                        let dupCount = viewModel.duplicateCount(in: project, for: pending.assetIdentifiers)
+
+                        Button {
+                            selectedProjectID = project.id
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundStyle(isSelected ? VeyoTheme.accent : VeyoTheme.textMuted)
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(project.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(VeyoTheme.textPrimary)
+                                        .lineLimit(1)
+                                    Text("已有 \(project.entries.count) 项素材")
+                                        .font(.caption2)
+                                        .foregroundStyle(VeyoTheme.textSecondary)
+                                }
+
+                                Spacer(minLength: 4)
+
+                                if dupCount > 0 {
+                                    Text("\(dupCount) 张重复")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(VeyoTheme.warningAmber)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(VeyoTheme.warningAmber.opacity(0.15), in: Capsule())
+                                }
+                            }
+                            .padding(12)
+                            .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(isSelected ? VeyoTheme.accent : VeyoTheme.border, lineWidth: isSelected ? 1.4 : 0.75)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(VeyoTheme.border, lineWidth: 1)
+        )
+    }
+
+    private var confirmButtonTitle: String {
+        switch mode {
+        case .createNew:
+            return "新建相册并导入 \(pending.assetIdentifiers.count) 张"
+        case .existing:
+            if skipDuplicates && estimatedImportCount == 0 {
+                return "所选照片已全部存在"
+            }
+            if skipDuplicates && previewDuplicateCount > 0 {
+                return "导入 \(estimatedImportCount) 张（跳过 \(previewDuplicateCount) 张重复）"
+            }
+            return "加入到所选相册（\(pending.assetIdentifiers.count) 张）"
+        }
+    }
+
+    private func confirmImport() {
+        let destination: TripImportDestination
+        switch mode {
+        case .createNew:
+            destination = .createNew(name: newAlbumName)
+        case .existing:
+            guard let id = selectedProjectID else { return }
+            destination = .existing(projectID: id)
+        }
+        viewModel.importTripPhotosFromWhereToGo(
+            destination: destination,
+            assetIdentifiers: pending.assetIdentifiers,
+            skipDuplicates: skipDuplicates
+        )
+        dismiss()
+    }
+}
+
+// MARK: - Video Mask Interactive Canvas Overlay
+
+private struct VideoMaskCanvasOverlay: View {
+    let videoRect: CGRect
+    let containerSize: CGSize
+    let activeMask: VideoMaskLayer?
+    let currentTimeSeconds: Double
+    let isDrawingBox: Bool
+    let isPaintingBrush: Bool
+    let brushRadius: Double
+    let showTrackingBox: Bool
+    let onCommitBox: (VideoMaskNormalizedRect) -> Void
+    let onCommitBrush: ([VideoMaskBrushPoint]) -> Void
+
+    @State private var boxStart: CGPoint?
+    @State private var boxCurrent: CGPoint?
+    @State private var brushTrail: [CGPoint] = []
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if showTrackingBox, let mask = activeMask, !isDrawingBox, !isPaintingBrush {
+                let norm = mask.interpolatedBounds(at: currentTimeSeconds)
+                let rect = CGRect(
+                    x: videoRect.minX + CGFloat(norm.x) * videoRect.width,
+                    y: videoRect.minY + CGFloat(norm.y) * videoRect.height,
+                    width: max(8, CGFloat(norm.width) * videoRect.width),
+                    height: max(8, CGFloat(norm.height) * videoRect.height)
+                )
+                ZStack(alignment: .topLeading) {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(
+                            Color(red: 0.08, green: 0.86, blue: 0.92).opacity(0.9),
+                            style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])
+                        )
+                        .frame(width: rect.width, height: rect.height)
+                        .position(x: rect.midX, y: rect.midY)
+
+                    Text(mask.keyframes.count > 1 ? "\(mask.name) · 追踪中" : mask.name)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color(red: 0.08, green: 0.86, blue: 0.92), in: Capsule())
+                        .position(x: min(max(rect.minX + 36, videoRect.minX + 40), videoRect.maxX - 40),
+                                  y: max(rect.minY - 10, videoRect.minY + 12))
+                }
+                .allowsHitTesting(false)
+            }
+
+            if isDrawingBox, let start = boxStart, let current = boxCurrent {
+                let dragRect = CGRect(
+                    x: min(start.x, current.x),
+                    y: min(start.y, current.y),
+                    width: max(4, abs(current.x - start.x)),
+                    height: max(4, abs(current.y - start.y))
+                )
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color(red: 0.08, green: 0.86, blue: 0.92).opacity(0.18))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(Color(red: 0.08, green: 0.86, blue: 0.92), style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                    )
+                    .frame(width: dragRect.width, height: dragRect.height)
+                    .position(x: dragRect.midX, y: dragRect.midY)
+                    .allowsHitTesting(false)
+            }
+
+            if isPaintingBrush, !brushTrail.isEmpty {
+                let strokeDiameter = max(14, CGFloat(brushRadius * 2.0) * min(videoRect.width, videoRect.height))
+                Path { path in
+                    guard let first = brushTrail.first else { return }
+                    path.move(to: first)
+                    for pt in brushTrail.dropFirst() {
+                        path.addLine(to: pt)
+                    }
+                }
+                .stroke(
+                    Color(red: 0.08, green: 0.86, blue: 0.92).opacity(0.5),
+                    style: StrokeStyle(lineWidth: strokeDiameter, lineCap: .round, lineJoin: .round)
+                )
+                .allowsHitTesting(false)
+            }
+        }
+        .frame(width: containerSize.width, height: containerSize.height)
+        .contentShape(Rectangle())
+        .allowsHitTesting(isDrawingBox || isPaintingBrush)
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 2)
+                .onChanged { value in
+                    guard videoRect.width > 1, videoRect.height > 1 else { return }
+                    let clamped = clampToVideoRect(value.location)
+                    if isDrawingBox {
+                        if boxStart == nil {
+                            boxStart = clampToVideoRect(value.startLocation)
+                        }
+                        boxCurrent = clamped
+                    } else if isPaintingBrush {
+                        if let last = brushTrail.last {
+                            if hypot(clamped.x - last.x, clamped.y - last.y) >= 4 {
+                                brushTrail.append(clamped)
+                            }
+                        } else {
+                            brushTrail = [clamped]
+                        }
+                    }
+                }
+                .onEnded { value in
+                    guard videoRect.width > 1, videoRect.height > 1 else { return }
+                    if isDrawingBox {
+                        let p0 = boxStart ?? clampToVideoRect(value.startLocation)
+                        let p1 = boxCurrent ?? clampToVideoRect(value.location)
+                        boxStart = nil
+                        boxCurrent = nil
+                        let minX = (min(p0.x, p1.x) - videoRect.minX) / videoRect.width
+                        let minY = (min(p0.y, p1.y) - videoRect.minY) / videoRect.height
+                        let w = abs(p1.x - p0.x) / videoRect.width
+                        let h = abs(p1.y - p0.y) / videoRect.height
+                        let normalized = VideoMaskNormalizedRect(
+                            x: Double(minX),
+                            y: Double(minY),
+                            width: max(0.08, Double(w)),
+                            height: max(0.08, Double(h))
+                        )
+                        onCommitBox(normalized)
+                    } else if isPaintingBrush {
+                        let points: [VideoMaskBrushPoint] = brushTrail.map { pt in
+                            VideoMaskBrushPoint(
+                                x: Double((pt.x - videoRect.minX) / videoRect.width),
+                                y: Double((pt.y - videoRect.minY) / videoRect.height),
+                                radius: brushRadius
+                            )
+                        }
+                        brushTrail = []
+                        onCommitBrush(points)
+                    }
+                }
+        )
+    }
+
+    private func clampToVideoRect(_ point: CGPoint) -> CGPoint {
+        CGPoint(
+            x: min(max(point.x, videoRect.minX), videoRect.maxX),
+            y: min(max(point.y, videoRect.minY), videoRect.maxY)
+        )
+    }
+}
+

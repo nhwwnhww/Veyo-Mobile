@@ -69,6 +69,8 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         public static let hasEffects                 = GradingFlags(rawValue: 1 << 14)
         public static let hasDenoise                 = GradingFlags(rawValue: 1 << 15)
         public static let hasPrevFrame               = GradingFlags(rawValue: 1 << 16)
+        public static let hasVideoMask               = GradingFlags(rawValue: 1 << 17)
+        public static let visualizeVideoMask         = GradingFlags(rawValue: 1 << 18)
     }
 
     private typealias Float4x8Tuple = (
@@ -103,6 +105,11 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         var hslBands: Float4x8Tuple
         var pointColorSamples: Float4x8Tuple
         var pointColorShifts: Float4x8Tuple
+        var maskTransform0: SIMD4<Float>
+        var maskTransform1: SIMD4<Float>
+        var maskBoxBounds: SIMD4<Float>
+        var maskBasic0: SIMD4<Float>
+        var maskBasic1: SIMD4<Float>
     }
 
     private struct MobileViewportDisplayUniforms {
@@ -117,6 +124,8 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         var isBypassingGrading: Bool = false
         var isVisualizingPointColorRange: Bool = false
         var selectedPointColorIndex: Int32 = -1
+        var isVisualizingVideoMask: Bool = false
+        var selectedVideoMaskID: UUID? = nil
         var backgroundGray: Float = MobileVideoMetalRenderer.defaultBackgroundGray
         var lastPixelBuffer: CVPixelBuffer?
         var lastPresentationTime: CMTime = .invalid
@@ -293,6 +302,8 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
     private var textureCache: CVMetalTextureCache?
     private let dummyChromaTexture: MTLTexture
     private let dummyPrevFrameTexture: MTLTexture
+    private let dummyMaskTexture: MTLTexture
+    private let maskTextureLock = OSAllocatedUnfairLock<[UUID: MTLTexture]>(initialState: [:])
     private let lutCache: MetalLUTTextureCache
     private let liveToneCurveCache: ToneCurveTextureCache
     private let exportToneCurveCache: ToneCurveTextureCache
@@ -315,6 +326,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         self.shaderLibrary = try MobileShaderLibrary.shared(for: device)
         self.dummyChromaTexture = try Self.makeDummyChromaTexture(device: device)
         self.dummyPrevFrameTexture = try Self.makeDummyPrevFrameTexture(device: device)
+        self.dummyMaskTexture = try Self.makeDummyMaskTexture(device: device)
         self.lutCache = try MetalLUTTextureCache(device: device)
         self.liveToneCurveCache = try ToneCurveTextureCache(device: device)
         self.exportToneCurveCache = try ToneCurveTextureCache(device: device)
@@ -396,6 +408,80 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
             return true
         }
         if changed { requestRedraw() }
+    }
+
+    public func updateVideoMaskOverlay(enabled: Bool, selectedMaskID: UUID?) {
+        let changed = stateLock.withLockUnchecked { state -> Bool in
+            guard state.isVisualizingVideoMask != enabled || state.selectedVideoMaskID != selectedMaskID else {
+                return false
+            }
+            state.isVisualizingVideoMask = enabled
+            state.selectedVideoMaskID = selectedMaskID
+            return true
+        }
+        if changed { requestRedraw() }
+    }
+
+    public func updateVideoMaskTexture(maskID: UUID, cgImage: CGImage) {
+        let width = max(1, cgImage.width)
+        let height = max(1, cgImage.height)
+        var bytes = [UInt8](repeating: 0, count: width * height)
+        let graySpace = CGColorSpaceCreateDeviceGray()
+        guard let ctx = CGContext(
+            data: &bytes,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width,
+            space: graySpace,
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else {
+            return
+        }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r8Unorm,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        desc.usage = [.shaderRead]
+        guard let texture = device.makeTexture(descriptor: desc) else { return }
+        texture.label = "VeyoMobile.VideoMask.\(maskID.uuidString.prefix(6))"
+        bytes.withUnsafeBytes { rawPtr in
+            if let base = rawPtr.baseAddress {
+                texture.replace(
+                    region: MTLRegionMake2D(0, 0, width, height),
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: width
+                )
+            }
+        }
+        maskTextureLock.withLockUnchecked { dict in
+            dict[maskID] = texture
+        }
+        requestRedraw()
+    }
+
+    public func removeVideoMaskTexture(maskID: UUID) {
+        maskTextureLock.withLockUnchecked { dict in
+            dict.removeValue(forKey: maskID)
+        }
+        requestRedraw()
+    }
+
+    public func clearAllVideoMaskTextures() {
+        maskTextureLock.withLockUnchecked { dict in
+            dict.removeAll()
+        }
+        requestRedraw()
+    }
+
+    public func hasVideoMaskTexture(maskID: UUID) -> Bool {
+        maskTextureLock.withLockUnchecked { $0[maskID] != nil }
     }
 
     /// Captures the currently paused/active video frame as a graded sRGB `CGImage` for Point Color eyedropper sampling.
@@ -838,6 +924,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
                     && prevGradedTexture?.width == outDims.width
                     && prevGradedTexture?.height == outDims.height
 
+                let curTimeSeconds = curPTS.isValid ? CMTimeGetSeconds(curPTS) : 0.0
                 var prepared = makeGradingUniforms(
                     pixelBuffer: pixelBuffer,
                     descriptor: descriptor,
@@ -849,6 +936,9 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
                     selectedPointColorIndex: snapshot.selectedPointColorIndex,
                     hasPrevFrame: canUsePrevFrame,
                     frameSeed: UInt32(truncatingIfNeeded: drawFrameCounter),
+                    presentationTimeSeconds: curTimeSeconds,
+                    visualizeVideoMask: snapshot.isVisualizingVideoMask,
+                    selectedVideoMaskID: snapshot.selectedVideoMaskID,
                     toneCurveCache: liveToneCurveCache
                 )
                 let expectsCustomLUT = snapshot.grade.hasActiveLook
@@ -871,6 +961,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
                     lutTexture: prepared.lutTexture,
                     toneCurveTexture: prepared.toneCurveTexture,
                     prevGradedTexture: canUsePrevFrame ? (prevGradedTexture ?? dummyPrevFrameTexture) : dummyPrevFrameTexture,
+                    maskTexture: prepared.maskTexture,
                     outputTexture: graded,
                     uniforms: &prepared.uniforms
                 )
@@ -973,6 +1064,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
                 lutTexture: prepared.lutTexture,
                 toneCurveTexture: prepared.toneCurveTexture,
                 prevGradedTexture: dummyPrevFrameTexture,
+                maskTexture: prepared.maskTexture,
                 outputTexture: outTexture,
                 uniforms: &prepared.uniforms
             )
@@ -1054,6 +1146,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
                 lutTexture: prepared.lutTexture,
                 toneCurveTexture: prepared.toneCurveTexture,
                 prevGradedTexture: self.dummyPrevFrameTexture,
+                maskTexture: prepared.maskTexture,
                 outputTexture: outMTL,
                 uniforms: &prepared.uniforms
             )
@@ -1206,8 +1299,11 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         selectedPointColorIndex: Int32,
         hasPrevFrame: Bool = false,
         frameSeed: UInt32 = 1,
+        presentationTimeSeconds: Double = 0.0,
+        visualizeVideoMask: Bool = false,
+        selectedVideoMaskID: UUID? = nil,
         toneCurveCache: ToneCurveTextureCache
-    ) -> (uniforms: MobileGradingUniforms, lutTexture: MTLTexture, toneCurveTexture: MTLTexture) {
+    ) -> (uniforms: MobileGradingUniforms, lutTexture: MTLTexture, toneCurveTexture: MTLTexture, maskTexture: MTLTexture) {
         let hasBasic = !grade.basic.isDefault
         let activeBuiltInLook = grade.hasActiveLook ? VideoBuiltInLook.from(presetID: grade.lookPresetID) : nil
         let resolvedCustomLUT: MetalLUTTextureCache.ResolvedLUT3D? = (grade.hasActiveLook && activeBuiltInLook == nil && !bypassGrading)
@@ -1221,7 +1317,11 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         let hasEffects = !grade.effects.isDefault
         let hasDenoise = grade.denoise.hasActiveEffect
         let shouldVisualizeRange = visualizePointColorRange && !activeSwatches.isEmpty && !bypassGrading
-        let hasAnyColorOp = hasBasic || hasActiveLook || hasToneCurve || hasColorMixer || hasPointColor || hasEffects || hasDenoise || shouldVisualizeRange
+
+        let activeMask = VideoMaskLayer.activeRenderMask(in: grade.masks, preferredID: selectedVideoMaskID)
+        let shouldApplyVideoMask = !bypassGrading && activeMask != nil && (activeMask!.adjustments.hasColorAdjustment || visualizeVideoMask)
+        let shouldVisualizeVideoMask = shouldApplyVideoMask && visualizeVideoMask
+        let hasAnyColorOp = hasBasic || hasActiveLook || hasToneCurve || hasColorMixer || hasPointColor || hasEffects || hasDenoise || shouldVisualizeRange || shouldApplyVideoMask
 
         var flags: GradingFlags = []
         if descriptor.isRGBA {
@@ -1274,6 +1374,12 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         }
         if shouldVisualizeRange {
             flags.insert(.visualizePointColorRange)
+        }
+        if shouldApplyVideoMask {
+            flags.insert(.hasVideoMask)
+        }
+        if shouldVisualizeVideoMask {
+            flags.insert(.visualizeVideoMask)
         }
 
         let ycbcrToRGB: simd_float3x3
@@ -1398,6 +1504,55 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
             Float(min(max(grade.denoise.detailPreservation / 100.0, 0.0), 1.0))
         )
 
+        var maskTransform0 = SIMD4<Float>(0.5, 0.5, 1.0, 1.0)
+        var maskTransform1 = SIMD4<Float>(0.5, 0.5, 0.16, 1.0)
+        var maskBoxBounds = SIMD4<Float>(0.25, 0.25, 0.75, 0.75)
+        var maskBasic0 = SIMD4<Float>.zero
+        var maskBasic1 = SIMD4<Float>.zero
+        var resolvedMaskTexture: MTLTexture = dummyMaskTexture
+
+        if shouldApplyVideoMask, let activeMask {
+            let curBounds = activeMask.interpolatedBounds(at: presentationTimeSeconds)
+            let anchorBounds = activeMask.anchorBounds
+            let invScaleX = Float(anchorBounds.width / max(curBounds.width, 0.02))
+            let invScaleY = Float(anchorBounds.height / max(curBounds.height, 0.02))
+            let uploadedTex = maskTextureLock.withLockUnchecked { $0[activeMask.id] }
+            if let uploadedTex {
+                resolvedMaskTexture = uploadedTex
+            }
+            let modeBits: UInt32 = (uploadedTex != nil ? 1 : 0) | (activeMask.isInverted ? 2 : 0)
+            maskTransform0 = SIMD4<Float>(
+                Float(curBounds.centerX),
+                Float(curBounds.centerY),
+                min(max(invScaleX, 0.2), 5.0),
+                min(max(invScaleY, 0.2), 5.0)
+            )
+            maskTransform1 = SIMD4<Float>(
+                Float(anchorBounds.centerX),
+                Float(anchorBounds.centerY),
+                Float(activeMask.adjustments.feather),
+                Float(activeMask.adjustments.opacity)
+            )
+            maskBoxBounds = SIMD4<Float>(
+                Float(curBounds.minX),
+                Float(curBounds.minY),
+                Float(curBounds.maxX),
+                Float(curBounds.maxY)
+            )
+            maskBasic0 = SIMD4<Float>(
+                Float(activeMask.adjustments.exposure),
+                Float(activeMask.adjustments.contrast / 100.0),
+                Float(activeMask.adjustments.highlights / 100.0),
+                Float(activeMask.adjustments.shadows / 100.0)
+            )
+            maskBasic1 = SIMD4<Float>(
+                Float(activeMask.adjustments.temperature / 100.0),
+                Float(activeMask.adjustments.tint / 100.0),
+                Float(activeMask.adjustments.saturation / 100.0),
+                Float(modeBits)
+            )
+        }
+
         let uniforms = MobileGradingUniforms(
             ycbcrToRGB: ycbcrToRGB,
             gamutMatrix: gamutMatrix,
@@ -1424,10 +1579,15 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
             reserved1: 0,
             hslBands: hslBands,
             pointColorSamples: pointColorSamples,
-            pointColorShifts: pointColorShifts
+            pointColorShifts: pointColorShifts,
+            maskTransform0: maskTransform0,
+            maskTransform1: maskTransform1,
+            maskBoxBounds: maskBoxBounds,
+            maskBasic0: maskBasic0,
+            maskBasic1: maskBasic1
         )
         let curveTexture = hasToneCurve ? toneCurveCache.texture(for: grade.toneCurve) : toneCurveCache.dummyTexture
-        return (uniforms, resolvedCustomLUT?.texture ?? lutCache.dummyTexture, curveTexture)
+        return (uniforms, resolvedCustomLUT?.texture ?? lutCache.dummyTexture, curveTexture, resolvedMaskTexture)
     }
 
     private func encodeGradingPass(
@@ -1437,6 +1597,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         lutTexture: MTLTexture,
         toneCurveTexture: MTLTexture,
         prevGradedTexture: MTLTexture,
+        maskTexture: MTLTexture,
         outputTexture: MTLTexture,
         uniforms: inout MobileGradingUniforms
     ) {
@@ -1449,6 +1610,7 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         encoder.setTexture(lutTexture, index: 3)
         encoder.setTexture(toneCurveTexture, index: 4)
         encoder.setTexture(prevGradedTexture, index: 5)
+        encoder.setTexture(maskTexture, index: 6)
         encoder.setBytes(&uniforms, length: MemoryLayout<MobileGradingUniforms>.stride, index: 0)
 
         let threadsPerGroup = MTLSize(
@@ -1583,6 +1745,27 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
             mipmapLevel: 0,
             withBytes: &zeroPixel,
             bytesPerRow: MemoryLayout<UInt16>.stride * 4
+        )
+        return texture
+    }
+
+    private static func makeDummyMaskTexture(device: MTLDevice) throws -> MTLTexture {
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r8Unorm,
+            width: 1,
+            height: 1,
+            mipmapped: false
+        )
+        desc.usage = [.shaderRead]
+        guard let texture = device.makeTexture(descriptor: desc) else {
+            throw VideoEngineError.pipelineCreationFailed("Failed to allocate dummy video mask texture.")
+        }
+        var zero: [UInt8] = [0]
+        texture.replace(
+            region: MTLRegionMake2D(0, 0, 1, 1),
+            mipmapLevel: 0,
+            withBytes: &zero,
+            bytesPerRow: 1
         )
         return texture
     }

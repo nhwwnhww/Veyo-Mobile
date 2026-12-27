@@ -106,6 +106,9 @@ public final class PhotoEngine: @unchecked Sendable {
     public let metalDevice: MTLDevice
     public let ciContext: CIContext
     private let analysisCIContext: CIContext
+    private let exportCIContexts: [CIContext]
+    private let exportContextLock = NSLock()
+    private var nextExportContextIndex: Int = 0
     private let workingColorSpace: CGColorSpace
     private let displayP3ColorSpace: CGColorSpace
     private let srgbColorSpace: CGColorSpace
@@ -164,12 +167,35 @@ public final class PhotoEngine: @unchecked Sendable {
                 .name: "VeyoPhotoEngine.Analysis"
             ]
         )
+        // Dedicated 2-slot export context pool avoids lock contention across concurrent batch RAW workers.
+        self.exportCIContexts = (0..<2).map { idx in
+            CIContext(
+                mtlDevice: device,
+                options: [
+                    .workingColorSpace: workingCS,
+                    .workingFormat: CIFormat.RGBAh,
+                    .cacheIntermediates: false,
+                    .name: "VeyoPhotoEngine.Export.\(idx)"
+                ]
+            )
+        }
+    }
+
+    private func acquireExportContext() -> CIContext {
+        exportContextLock.lock()
+        let idx = nextExportContextIndex % exportCIContexts.count
+        nextExportContextIndex &+= 1
+        exportContextLock.unlock()
+        return exportCIContexts[idx]
     }
 
     /// Flushes CoreImage/Metal intermediate caches and transient brush masks to keep unified memory flat.
     public func clearTransientCaches() {
         ciContext.clearCaches()
         analysisCIContext.clearCaches()
+        for ctx in exportCIContexts {
+            ctx.clearCaches()
+        }
         maskBrushProcessor.removeAll()
     }
 
@@ -1629,16 +1655,17 @@ public final class PhotoEngine: @unchecked Sendable {
             let rawProps = extractRawProperties(fromURL: url)
             let originalProps = configuration.preserveEXIF ? sanitizedMetadata(rawProps) : [:]
 
+            let targetMaxLongEdge = requiredSourceLongEdge(for: grade, configuration: configuration)
             let fullCI: CIImage
             let usedFallback: Bool
             let hasEmbeddedLens: Bool
             if isRAW {
-                let decoded = try decodeFullResolutionRAW(url: url)
+                let decoded = try decodeFullResolutionRAW(url: url, targetMaxLongEdge: targetMaxLongEdge)
                 fullCI = decoded.image
                 usedFallback = decoded.usedFallback
                 hasEmbeddedLens = decoded.hasEmbeddedLensCorrection
             } else {
-                fullCI = try decodeFullResolutionStandard(url: url)
+                fullCI = try decodeFullResolutionStandard(url: url, targetMaxLongEdge: targetMaxLongEdge)
                 usedFallback = false
                 hasEmbeddedLens = false
             }
@@ -1692,17 +1719,23 @@ public final class PhotoEngine: @unchecked Sendable {
             let isRAW = PhotoSupportedFormats.isRAWExtension(fileExtension)
             let rawProps = extractRawProperties(fromData: data)
             let originalProps = configuration.preserveEXIF ? sanitizedMetadata(rawProps) : [:]
+            let targetMaxLongEdge = requiredSourceLongEdge(for: grade, configuration: configuration)
 
             let fullCI: CIImage
             let usedFallback: Bool
             let hasEmbeddedLens: Bool
             if isRAW {
-                let decoded = try decodeFullResolutionRAW(data: data, filename: filename, fileExtension: fileExtension)
+                let decoded = try decodeFullResolutionRAW(
+                    data: data,
+                    filename: filename,
+                    fileExtension: fileExtension,
+                    targetMaxLongEdge: targetMaxLongEdge
+                )
                 fullCI = decoded.image
                 usedFallback = decoded.usedFallback
                 hasEmbeddedLens = decoded.hasEmbeddedLensCorrection
             } else {
-                fullCI = try decodeFullResolutionStandard(data: data, filename: filename)
+                fullCI = try decodeFullResolutionStandard(data: data, filename: filename, targetMaxLongEdge: targetMaxLongEdge)
                 usedFallback = false
                 hasEmbeddedLens = false
             }
@@ -1723,9 +1756,30 @@ public final class PhotoEngine: @unchecked Sendable {
 
     // MARK: - Private Decode & Export Helpers
 
-    private func decodeFullResolutionRAW(url: URL) throws -> (image: CIImage, usedFallback: Bool, hasEmbeddedLensCorrection: Bool) {
+    /// Computes the minimum source long edge needed before crop so RAW demosaic can scale early when exporting resized presets.
+    private func requiredSourceLongEdge(for grade: PhotoGradeSettings, configuration: ExportConfiguration) -> CGFloat? {
+        guard let maxLongEdge = configuration.photoDimensionLimit.maxLongEdge, maxLongEdge > 0 else {
+            return nil
+        }
+        let target = CGFloat(maxLongEdge)
+        guard grade.crop.isCropped else {
+            return target
+        }
+        let minCropFactor = max(0.05, min(CGFloat(grade.crop.width), CGFloat(grade.crop.height)))
+        return ceil(target / minCropFactor)
+    }
+
+    private func decodeFullResolutionRAW(
+        url: URL,
+        targetMaxLongEdge: CGFloat? = nil
+    ) throws -> (image: CIImage, usedFallback: Bool, hasEmbeddedLensCorrection: Bool) {
         if let rawFilter = CIRAWFilter(imageURL: url) {
-            rawFilter.scaleFactor = 1.0
+            if let targetMaxLongEdge {
+                let maxNative = max(rawFilter.nativeSize.width, rawFilter.nativeSize.height)
+                rawFilter.scaleFactor = maxNative > 0 ? Float(min(1.0, targetMaxLongEdge / maxNative)) : 1.0
+            } else {
+                rawFilter.scaleFactor = 1.0
+            }
             rawFilter.isDraftModeEnabled = false
             let hasEmbeddedLens = rawFilter.isLensCorrectionSupported
             if hasEmbeddedLens {
@@ -1738,7 +1792,7 @@ public final class PhotoEngine: @unchecked Sendable {
                 return (normalizeOrigin(preview), true, false)
             }
         }
-        if let fallback = decodeEmbeddedPreviewFallback(fromURL: url, maxLongEdge: nil) {
+        if let fallback = decodeEmbeddedPreviewFallback(fromURL: url, maxLongEdge: targetMaxLongEdge.map { Int(ceil($0)) }) {
             return (fallback, true, false)
         }
         throw PhotoEngineError.unreadableImage(url.lastPathComponent)
@@ -1747,11 +1801,17 @@ public final class PhotoEngine: @unchecked Sendable {
     private func decodeFullResolutionRAW(
         data: Data,
         filename: String,
-        fileExtension: String
+        fileExtension: String,
+        targetMaxLongEdge: CGFloat? = nil
     ) throws -> (image: CIImage, usedFallback: Bool, hasEmbeddedLensCorrection: Bool) {
         let hint = PhotoSupportedFormats.typeIdentifierHint(forFileExtension: fileExtension)
         if let rawFilter = CIRAWFilter(imageData: data, identifierHint: hint) {
-            rawFilter.scaleFactor = 1.0
+            if let targetMaxLongEdge {
+                let maxNative = max(rawFilter.nativeSize.width, rawFilter.nativeSize.height)
+                rawFilter.scaleFactor = maxNative > 0 ? Float(min(1.0, targetMaxLongEdge / maxNative)) : 1.0
+            } else {
+                rawFilter.scaleFactor = 1.0
+            }
             rawFilter.isDraftModeEnabled = false
             let hasEmbeddedLens = rawFilter.isLensCorrectionSupported
             if hasEmbeddedLens {
@@ -1764,13 +1824,29 @@ public final class PhotoEngine: @unchecked Sendable {
                 return (normalizeOrigin(preview), true, false)
             }
         }
-        if let fallback = decodeEmbeddedPreviewFallback(fromData: data, maxLongEdge: nil) {
+        if let fallback = decodeEmbeddedPreviewFallback(fromData: data, maxLongEdge: targetMaxLongEdge.map { Int(ceil($0)) }) {
             return (fallback, true, false)
         }
         throw PhotoEngineError.unreadableImage(filename)
     }
 
-    private func decodeFullResolutionStandard(url: URL) throws -> CIImage {
+    private func decodeFullResolutionStandard(url: URL, targetMaxLongEdge: CGFloat? = nil) throws -> CIImage {
+        if let targetMaxLongEdge,
+           let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            if let dims = orientedDimensions(from: props),
+               CGFloat(max(dims.width, dims.height)) > targetMaxLongEdge * 1.05 {
+                let opts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: Int(ceil(targetMaxLongEdge)),
+                    kCGImageSourceShouldCacheImmediately: true
+                ]
+                if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary) {
+                    return normalizeOrigin(CIImage(cgImage: cg))
+                }
+            }
+        }
         if let ci = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]),
            ci.extent.width > 0 {
             return normalizeOrigin(ci)
@@ -1783,7 +1859,23 @@ public final class PhotoEngine: @unchecked Sendable {
         return normalizeOrigin(CIImage(cgImage: cg).oriented(exifOrientation(from: props)))
     }
 
-    private func decodeFullResolutionStandard(data: Data, filename: String) throws -> CIImage {
+    private func decodeFullResolutionStandard(data: Data, filename: String, targetMaxLongEdge: CGFloat? = nil) throws -> CIImage {
+        if let targetMaxLongEdge,
+           let source = CGImageSourceCreateWithData(data as CFData, nil) {
+            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            if let dims = orientedDimensions(from: props),
+               CGFloat(max(dims.width, dims.height)) > targetMaxLongEdge * 1.05 {
+                let opts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: Int(ceil(targetMaxLongEdge)),
+                    kCGImageSourceShouldCacheImmediately: true
+                ]
+                if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary) {
+                    return normalizeOrigin(CIImage(cgImage: cg))
+                }
+            }
+        }
         if let ci = CIImage(data: data, options: [.applyOrientationProperty: true]),
            ci.extent.width > 0 {
             return normalizeOrigin(ci)
@@ -1835,6 +1927,9 @@ public final class PhotoEngine: @unchecked Sendable {
         maskImages: [PhotoMaskKind: CIImage] = [:],
         lensMetadata: PhotoLensMetadata = .empty
     ) throws -> PhotoExportResult {
+        let renderContext = acquireExportContext()
+        defer { renderContext.clearCaches() }
+
         var graded = applyGrade(
             grade,
             to: ciImage,
@@ -1851,7 +1946,73 @@ public final class PhotoEngine: @unchecked Sendable {
             ? srgbColorSpace
             : displayP3ColorSpace
 
-        guard let cgImage = ciContext.createCGImage(
+        let outputWidth = max(1, Int(graded.extent.width.rounded()))
+        let outputHeight = max(1, Int(graded.extent.height.rounded()))
+        let quality = min(max(configuration.photoQuality, 0.60), 1.0)
+
+        var metadata: [CFString: Any] = configuration.preserveEXIF ? originalProperties : [:]
+        // Baked pixels are already upright and cropped; enforce orientation = 1 to prevent double-rotation.
+        metadata[kCGImagePropertyOrientation] = 1
+        metadata[kCGImagePropertyPixelWidth] = outputWidth
+        metadata[kCGImagePropertyPixelHeight] = outputHeight
+        if configuration.preserveEXIF,
+           var tiff = metadata[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+            tiff[kCGImagePropertyTIFFOrientation] = 1
+            metadata[kCGImagePropertyTIFFDictionary] = tiff
+        }
+
+        try? FileManager.default.removeItem(at: outputURL)
+
+        // Fast hardware-accelerated direct GPU encode path (skips 128MB intermediate CGImage allocation on 32MP RAWs).
+        let imageWithMetadata = graded.settingProperties(metadata as [AnyHashable: Any])
+        let directEncodeSucceeded: Bool = {
+            do {
+                switch configuration.photoFormat {
+                case .jpeg:
+                    try renderContext.writeJPEGRepresentation(
+                        of: imageWithMetadata,
+                        to: outputURL,
+                        colorSpace: targetColorSpace,
+                        options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality]
+                    )
+                case .heic:
+                    try renderContext.writeHEIFRepresentation(
+                        of: imageWithMetadata,
+                        to: outputURL,
+                        format: .RGBA8,
+                        colorSpace: targetColorSpace,
+                        options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality]
+                    )
+                case .png:
+                    try renderContext.writePNGRepresentation(
+                        of: imageWithMetadata,
+                        to: outputURL,
+                        format: .RGBA8,
+                        colorSpace: targetColorSpace,
+                        options: [:]
+                    )
+                }
+                let writtenSize = (try? FileManager.default.attributesOfItem(atPath: outputURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+                return writtenSize > 0
+            } catch {
+                try? FileManager.default.removeItem(at: outputURL)
+                return false
+            }
+        }()
+
+        if directEncodeSucceeded {
+            let fileSize = (try? FileManager.default.attributesOfItem(atPath: outputURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+            return PhotoExportResult(
+                outputURL: outputURL,
+                pixelWidth: outputWidth,
+                pixelHeight: outputHeight,
+                fileSizeBytes: fileSize,
+                usedPreviewFallback: usedPreviewFallback
+            )
+        }
+
+        // Fallback: CGImage + CGImageDestination path.
+        guard let cgImage = renderContext.createCGImage(
             graded,
             from: graded.extent,
             format: .RGBA8,
@@ -1875,18 +2036,10 @@ public final class PhotoEngine: @unchecked Sendable {
             throw PhotoEngineError.destinationCreationFailed
         }
 
-        var metadata: [CFString: Any] = configuration.preserveEXIF ? originalProperties : [:]
-        // Baked pixels are already upright and cropped; enforce orientation = 1 to prevent double-rotation.
-        metadata[kCGImagePropertyOrientation] = 1
         metadata[kCGImagePropertyPixelWidth] = cgImage.width
         metadata[kCGImagePropertyPixelHeight] = cgImage.height
-        if configuration.preserveEXIF,
-           var tiff = metadata[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
-            tiff[kCGImagePropertyTIFFOrientation] = 1
-            metadata[kCGImagePropertyTIFFDictionary] = tiff
-        }
         if configuration.photoFormat.supportsCompressionQuality {
-            metadata[kCGImageDestinationLossyCompressionQuality] = min(max(configuration.photoQuality, 0.60), 1.0)
+            metadata[kCGImageDestinationLossyCompressionQuality] = quality
         }
 
         CGImageDestinationAddImage(destination, cgImage, metadata as CFDictionary)

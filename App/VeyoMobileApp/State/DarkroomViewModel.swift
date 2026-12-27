@@ -345,6 +345,7 @@ public final class DarkroomViewModel {
     @ObservationIgnored private var isActivelyBrushingStroke: Bool = false
     @ObservationIgnored private let photoRenderQueue = DispatchQueue(label: "com.veyo.mobile.photoRender", qos: .userInteractive)
     @ObservationIgnored private let photoAnalysisQueue = DispatchQueue(label: "com.veyo.mobile.photoAnalysis", qos: .userInitiated)
+    @ObservationIgnored private let photoExportQueue = DispatchQueue(label: "com.veyo.mobile.photoExport", qos: .userInitiated, attributes: .concurrent)
     @ObservationIgnored private var photoHistogramTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
     private var preEyedropperTemperature: Double = 0
@@ -2696,8 +2697,8 @@ public final class DarkroomViewModel {
             await previous?.value
             for id in itemIDs {
                 if Task.isCancelled || activeProject?.id != projectID { return }
-                // Yield while user is actively developing or running Smart Enhance so scanning 250+ RAWs never stalls GPU/CPU.
-                while activeTab == .develop || isSmartEnhanceSheetPresented || activeDevelopLoadTask != nil {
+                // Yield while user is actively developing, running Smart Enhance, or batch exporting so scanning 250+ RAWs never stalls GPU/CPU.
+                while activeTab == .develop || isSmartEnhanceSheetPresented || activeDevelopLoadTask != nil || isBatchExporting {
                     if Task.isCancelled || activeProject?.id != projectID { return }
                     try? await Task.sleep(for: .milliseconds(400))
                 }
@@ -7068,7 +7069,36 @@ public final class DarkroomViewModel {
         isShowingExportSheet = false
     }
 
-    // MARK: - Serial Memory-Safe Batch Export (Export Tab)
+    // MARK: - Pipelined Memory-Safe Batch Export (Export Tab)
+
+    private struct BatchPhotoExportJob: Sendable {
+        let offset: Int
+        let item: MediaBinItem
+        let outURL: URL
+        let grade: PhotoGradeSettings
+        let isActiveItem: Bool
+        let aiMaskKinds: [PhotoMaskKind]
+        let preloadedMasks: SendableMaskSetBox
+    }
+
+    private struct BatchPhotoExportOutcome: Sendable {
+        let offset: Int
+        let filename: String
+        let outputURL: URL?
+        let errorMessage: String?
+        let cancelled: Bool
+    }
+
+    /// Adaptive photo batch concurrency: 2 overlapping RAW workers on >=6GB devices under nominal/fair thermals; 1 otherwise.
+    private func recommendedPhotoBatchExportConcurrency() -> Int {
+        let processInfo = ProcessInfo.processInfo
+        let ramGB = Double(processInfo.physicalMemory) / (1024.0 * 1024.0 * 1024.0)
+        let thermal = processInfo.thermalState
+        if ramGB >= 5.5 && !processInfo.isLowPowerModeEnabled && (thermal == .nominal || thermal == .fair) {
+            return 2
+        }
+        return 1
+    }
 
     public func startBatchExport(itemIDs: [UUID], destination: BatchExportDestination) {
         guard !isBatchExporting, !isExporting else { return }
@@ -7076,6 +7106,14 @@ public final class DarkroomViewModel {
         if isPlaying {
             pause()
         }
+        // Preempt background preview/thumbnail work so batch export gets full I/O and GPU throughput.
+        neighborPreloadTask?.cancel()
+        neighborPreloadTask = nil
+        presetThumbTask?.cancel()
+        presetThumbTask = nil
+        photoHistogramTask?.cancel()
+        photoHistogramTask = nil
+
         if let currentID = selectedClipID {
             if activeAssetType == .photo {
                 photoGradesByClipID[currentID] = photoGrade
@@ -7112,6 +7150,7 @@ public final class DarkroomViewModel {
         let photoFormat = configSnapshot.photoFormat
         let videoPreset = configSnapshot.videoExportPreset
         let engine = photoEngine
+        let exportQueue = photoExportQueue
         let activeRenderer = renderer
 
         batchExportTask = Task { @MainActor [weak self] in
@@ -7119,8 +7158,9 @@ public final class DarkroomViewModel {
             var succeededCount = 0
             var failedCount = 0
             var errorNotes: [String] = []
-            var shareURLs: [URL] = []
+            var orderedShareEntries: [(offset: Int, url: URL)] = []
             var wasCancelled = false
+            var completedItems = 0
 
             if destination == .photoLibrary {
                 let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
@@ -7138,126 +7178,285 @@ public final class DarkroomViewModel {
                 }
             }
 
-            for (offset, item) in targets.enumerated() {
+            // Commit completed photos to Photos in chunks of 8 to cut Photos daemon IPC overhead while capping temp disk use.
+            let photoLibraryCommitChunkSize = 8
+            var pendingPhotoLibrarySaves: [(url: URL, filename: String)] = []
+
+            func flushPendingPhotoLibrarySaves() async {
+                guard !pendingPhotoLibrarySaves.isEmpty else { return }
+                let chunk = pendingPhotoLibrarySaves
+                pendingPhotoLibrarySaves.removeAll(keepingCapacity: true)
+                do {
+                    try await PHPhotoLibrary.shared().performChanges {
+                        for entry in chunk {
+                            PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: entry.url)
+                        }
+                    }
+                    succeededCount += chunk.count
+                    for entry in chunk {
+                        try? FileManager.default.removeItem(at: entry.url)
+                    }
+                } catch {
+                    // Fallback to per-item save if a single corrupt temp file fails the chunk transaction.
+                    for entry in chunk {
+                        do {
+                            try await PHPhotoLibrary.shared().performChanges {
+                                PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: entry.url)
+                            }
+                            succeededCount += 1
+                        } catch {
+                            failedCount += 1
+                            errorNotes.append("\(entry.filename)：\(error.localizedDescription)")
+                        }
+                        try? FileManager.default.removeItem(at: entry.url)
+                    }
+                }
+            }
+
+            var cursor = 0
+            while cursor < targets.count {
                 if Task.isCancelled {
                     wasCancelled = true
                     break
                 }
 
-                self.batchExportCurrentIndex = offset + 1
-                self.batchExportCurrentFilename = item.filename
-                self.batchExportCurrentItemFraction = 0.05
-
-                let baseName = (item.filename as NSString).deletingPathExtension
-                let safeBase = baseName.isEmpty ? "Veyo_Asset_\(offset + 1)" : baseName
-
-                if item.assetType == .photo {
-                    let outURL = batchDir.appendingPathComponent("\(offset + 1)_\(safeBase)_Veyo.\(photoFormat.fileExtension)")
-                    let itemGrade = self.effectivePhotoGrade(for: item.id)
-                    let isActiveItem = (item.id == self.selectedClipID && self.activeAssetType == .photo)
-                    let aiMaskKinds = Array(Set(itemGrade.masks.map(\.kind))).filter { $0 != .brush }
-
-                    var preloadedMaskBox = SendableMaskSetBox(masks: [:], overlay: nil)
-                    if isActiveItem {
-                        await self.ensurePhotoMasksLoaded()
-                        preloadedMaskBox = SendableMaskSetBox(masks: self.activeMaskImages, overlay: nil)
+                if targets[cursor].assetType == .photo {
+                    // Collect contiguous photo run for bounded pipelined export.
+                    var photoRun: [(offset: Int, item: MediaBinItem)] = []
+                    while cursor < targets.count && targets[cursor].assetType == .photo {
+                        photoRun.append((offset: cursor, item: targets[cursor]))
+                        cursor += 1
                     }
 
-                    var fetchedDataBox: SendableImageDataBox?
-                    if let localID = item.photoLocalIdentifier {
-                        fetchedDataBox = await self.fetchPhotoImageData(localIdentifier: localID)
+                    var jobs: [BatchPhotoExportJob] = []
+                    jobs.reserveCapacity(photoRun.count)
+                    for entry in photoRun {
+                        let baseName = (entry.item.filename as NSString).deletingPathExtension
+                        let safeBase = baseName.isEmpty ? "Veyo_Asset_\(entry.offset + 1)" : baseName
+                        let outURL = batchDir.appendingPathComponent("\(entry.offset + 1)_\(safeBase)_Veyo.\(photoFormat.fileExtension)")
+                        let itemGrade = self.effectivePhotoGrade(for: entry.item.id)
+                        let isActiveItem = (entry.item.id == self.selectedClipID && self.activeAssetType == .photo)
+                        let aiMaskKinds = Array(Set(itemGrade.masks.map(\.kind))).filter { $0 != .brush }
+                        var preloadedMaskBox = SendableMaskSetBox(masks: [:], overlay: nil)
+                        if isActiveItem {
+                            await self.ensurePhotoMasksLoaded()
+                            preloadedMaskBox = SendableMaskSetBox(masks: self.activeMaskImages, overlay: nil)
+                        }
+                        jobs.append(BatchPhotoExportJob(
+                            offset: entry.offset,
+                            item: entry.item,
+                            outURL: outURL,
+                            grade: itemGrade,
+                            isActiveItem: isActiveItem,
+                            aiMaskKinds: aiMaskKinds,
+                            preloadedMasks: preloadedMaskBox
+                        ))
                     }
 
-                    do {
-                        let sourceData = fetchedDataBox?.data
-                        let sourceURL = item.photoLocalIdentifier == nil ? item.url : nil
-                        let fileExt = (item.filename as NSString).pathExtension
-                        let tempMaskKey = "batch-\(item.id.uuidString)"
-                        let existingMasks = preloadedMaskBox.masks
+                    var nextJobIndex = 0
+                    await withTaskGroup(of: BatchPhotoExportOutcome.self) { group in
+                        func enqueueNextJobIfAvailable() {
+                            guard nextJobIndex < jobs.count, !Task.isCancelled else { return }
+                            let job = jobs[nextJobIndex]
+                            nextJobIndex += 1
+                            self.batchExportCurrentFilename = job.item.filename
+                            if self.batchExportCurrentItemFraction < 0.12 {
+                                self.batchExportCurrentItemFraction = 0.12
+                            }
 
-                        let resultURL: URL = try await Task.detached(priority: .userInitiated) {
-                            try autoreleasepool {
-                                if let sourceURL, !FileManager.default.fileExists(atPath: sourceURL.path) {
-                                    throw PhotoEngineError.unreadableImage(item.filename)
-                                }
-                                if item.photoLocalIdentifier != nil && sourceData == nil {
-                                    throw PhotoEngineError.unreadableImage(item.filename)
+                            group.addTask { [weak self] in
+                                if Task.isCancelled {
+                                    return BatchPhotoExportOutcome(
+                                        offset: job.offset,
+                                        filename: job.item.filename,
+                                        outputURL: nil,
+                                        errorMessage: nil,
+                                        cancelled: true
+                                    )
                                 }
 
-                                var resolvedMasks = existingMasks
-                                if !isActiveItem && !aiMaskKinds.isEmpty {
-                                    let tempProxy: PhotoProxyPayload
-                                    if let sourceData {
-                                        tempProxy = try engine.decodeProxy(from: sourceData, filename: item.filename, fileExtension: fileExt)
-                                    } else if let sourceURL {
-                                        tempProxy = try engine.decodeProxy(from: sourceURL)
-                                    } else {
-                                        throw PhotoEngineError.unreadableImage(item.filename)
+                                var fetchedDataBox: SendableImageDataBox?
+                                if let localID = job.item.photoLocalIdentifier {
+                                    if let strongSelf = self {
+                                        fetchedDataBox = await strongSelf.fetchPhotoImageData(localIdentifier: localID)
                                     }
-                                    for kind in aiMaskKinds {
-                                        if let mask = try engine.generateMask(kind: kind, proxy: tempProxy, cacheKey: tempMaskKey) {
-                                            resolvedMasks[kind] = mask
+                                }
+
+                                if Task.isCancelled {
+                                    return BatchPhotoExportOutcome(
+                                        offset: job.offset,
+                                        filename: job.item.filename,
+                                        outputURL: nil,
+                                        errorMessage: nil,
+                                        cancelled: true
+                                    )
+                                }
+
+                                let sourceData = fetchedDataBox?.data
+                                let sourceURL = job.item.photoLocalIdentifier == nil ? job.item.url : nil
+                                let fileExt = (job.item.filename as NSString).pathExtension
+                                let tempMaskKey = "batch-\(job.item.id.uuidString)"
+
+                                do {
+                                    let resultURL: URL = try await withCheckedThrowingContinuation { continuation in
+                                        exportQueue.async {
+                                            do {
+                                                let url: URL = try autoreleasepool {
+                                                    if let sourceURL, !FileManager.default.fileExists(atPath: sourceURL.path) {
+                                                        throw PhotoEngineError.unreadableImage(job.item.filename)
+                                                    }
+                                                    if job.item.photoLocalIdentifier != nil && sourceData == nil {
+                                                        throw PhotoEngineError.unreadableImage(job.item.filename)
+                                                    }
+
+                                                    var resolvedMasks = job.preloadedMasks.masks
+                                                    if !job.isActiveItem && !job.aiMaskKinds.isEmpty {
+                                                        let tempProxy: PhotoProxyPayload
+                                                        if let sourceData {
+                                                            tempProxy = try engine.decodeProxy(from: sourceData, filename: job.item.filename, fileExtension: fileExt)
+                                                        } else if let sourceURL {
+                                                            tempProxy = try engine.decodeProxy(from: sourceURL)
+                                                        } else {
+                                                            throw PhotoEngineError.unreadableImage(job.item.filename)
+                                                        }
+                                                        for kind in job.aiMaskKinds {
+                                                            if let mask = try engine.generateMask(kind: kind, proxy: tempProxy, cacheKey: tempMaskKey) {
+                                                                resolvedMasks[kind] = mask
+                                                            }
+                                                        }
+                                                    }
+
+                                                    defer {
+                                                        if !job.isActiveItem {
+                                                            engine.removeCachedMasks(cacheKey: tempMaskKey)
+                                                        }
+                                                        engine.clearBrushMaskCache()
+                                                    }
+
+                                                    let exported: PhotoExportResult
+                                                    if let sourceData {
+                                                        exported = try engine.exportFullResolution(
+                                                            fromData: sourceData,
+                                                            filename: job.item.filename,
+                                                            fileExtension: fileExt,
+                                                            grade: job.grade,
+                                                            configuration: configSnapshot,
+                                                            outputURL: job.outURL,
+                                                            maskImages: resolvedMasks
+                                                        )
+                                                    } else if let sourceURL {
+                                                        exported = try engine.exportFullResolution(
+                                                            fromURL: sourceURL,
+                                                            grade: job.grade,
+                                                            configuration: configSnapshot,
+                                                            outputURL: job.outURL,
+                                                            maskImages: resolvedMasks
+                                                        )
+                                                    } else {
+                                                        throw PhotoEngineError.unreadableImage(job.item.filename)
+                                                    }
+                                                    return exported.outputURL
+                                                }
+                                                continuation.resume(returning: url)
+                                            } catch {
+                                                continuation.resume(throwing: error)
+                                            }
                                         }
                                     }
-                                }
-
-                                defer {
-                                    if !isActiveItem {
-                                        engine.removeCachedMasks(cacheKey: tempMaskKey)
-                                    }
-                                    engine.clearBrushMaskCache()
-                                    engine.ciContext.clearCaches()
-                                }
-
-                                let exported: PhotoExportResult
-                                if let sourceData {
-                                    exported = try engine.exportFullResolution(
-                                        fromData: sourceData,
-                                        filename: item.filename,
-                                        fileExtension: fileExt,
-                                        grade: itemGrade,
-                                        configuration: configSnapshot,
-                                        outputURL: outURL,
-                                        maskImages: resolvedMasks
+                                    return BatchPhotoExportOutcome(
+                                        offset: job.offset,
+                                        filename: job.item.filename,
+                                        outputURL: resultURL,
+                                        errorMessage: nil,
+                                        cancelled: false
                                     )
-                                } else if let sourceURL {
-                                    exported = try engine.exportFullResolution(
-                                        fromURL: sourceURL,
-                                        grade: itemGrade,
-                                        configuration: configSnapshot,
-                                        outputURL: outURL,
-                                        maskImages: resolvedMasks
+                                } catch is CancellationError {
+                                    try? FileManager.default.removeItem(at: job.outURL)
+                                    return BatchPhotoExportOutcome(
+                                        offset: job.offset,
+                                        filename: job.item.filename,
+                                        outputURL: nil,
+                                        errorMessage: nil,
+                                        cancelled: true
                                     )
-                                } else {
-                                    throw PhotoEngineError.unreadableImage(item.filename)
+                                } catch {
+                                    try? FileManager.default.removeItem(at: job.outURL)
+                                    return BatchPhotoExportOutcome(
+                                        offset: job.offset,
+                                        filename: job.item.filename,
+                                        outputURL: nil,
+                                        errorMessage: error.localizedDescription,
+                                        cancelled: false
+                                    )
                                 }
-                                return exported.outputURL
                             }
-                        }.value
-
-                        fetchedDataBox = nil
-                        self.batchExportCurrentItemFraction = 0.90
-
-                        if destination == .photoLibrary {
-                            try await PHPhotoLibrary.shared().performChanges {
-                                PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: resultURL)
-                            }
-                            try? FileManager.default.removeItem(at: resultURL)
-                        } else {
-                            shareURLs.append(resultURL)
                         }
-                        self.batchExportCurrentItemFraction = 1.0
-                        succeededCount += 1
-                    } catch is CancellationError {
-                        try? FileManager.default.removeItem(at: outURL)
-                        wasCancelled = true
-                        break
-                    } catch {
-                        try? FileManager.default.removeItem(at: outURL)
-                        failedCount += 1
-                        errorNotes.append("\(item.filename)：\(error.localizedDescription)")
+
+                        let initialConcurrency = self.recommendedPhotoBatchExportConcurrency()
+                        var inFlight = 0
+                        while inFlight < initialConcurrency && nextJobIndex < jobs.count {
+                            enqueueNextJobIfAvailable()
+                            inFlight += 1
+                        }
+
+                        while let outcome = await group.next() {
+                            inFlight = max(0, inFlight - 1)
+                            if outcome.cancelled {
+                                wasCancelled = true
+                                group.cancelAll()
+                                continue
+                            }
+                            completedItems += 1
+                            self.batchExportCurrentIndex = min(targets.count, completedItems)
+                            self.batchExportCurrentFilename = outcome.filename
+                            self.batchExportCurrentItemFraction = 1.0
+
+                            if let outURL = outcome.outputURL {
+                                if destination == .photoLibrary {
+                                    pendingPhotoLibrarySaves.append((url: outURL, filename: outcome.filename))
+                                    if pendingPhotoLibrarySaves.count >= photoLibraryCommitChunkSize {
+                                        await flushPendingPhotoLibrarySaves()
+                                    }
+                                } else {
+                                    orderedShareEntries.append((offset: outcome.offset, url: outURL))
+                                    succeededCount += 1
+                                }
+                            } else if let msg = outcome.errorMessage {
+                                failedCount += 1
+                                errorNotes.append("\(outcome.filename)：\(msg)")
+                            }
+
+                            if Task.isCancelled {
+                                wasCancelled = true
+                                group.cancelAll()
+                                continue
+                            }
+
+                            // Dynamically adapt concurrency to live thermal/power state mid-batch.
+                            let targetConcurrency = self.recommendedPhotoBatchExportConcurrency()
+                            while inFlight < targetConcurrency && nextJobIndex < jobs.count && !Task.isCancelled {
+                                enqueueNextJobIfAvailable()
+                                inFlight += 1
+                            }
+                        }
                     }
+
+                    if destination == .photoLibrary {
+                        await flushPendingPhotoLibrarySaves()
+                    }
+                    engine.clearTransientCaches()
+                    if wasCancelled { break }
                 } else {
+                    let offset = cursor
+                    let item = targets[offset]
+                    cursor += 1
+
+                    self.batchExportCurrentIndex = min(targets.count, completedItems + 1)
+                    self.batchExportCurrentFilename = item.filename
+                    self.batchExportCurrentItemFraction = 0.05
+
+                    let baseName = (item.filename as NSString).deletingPathExtension
+                    let safeBase = baseName.isEmpty ? "Veyo_Asset_\(offset + 1)" : baseName
                     let outURL = batchDir.appendingPathComponent("\(offset + 1)_\(safeBase)_Veyo.mp4")
                     do {
                         guard let activeRenderer else {
@@ -7321,8 +7520,9 @@ public final class DarkroomViewModel {
                             }
                             try? FileManager.default.removeItem(at: exportedURL)
                         } else {
-                            shareURLs.append(exportedURL)
+                            orderedShareEntries.append((offset: offset, url: exportedURL))
                         }
+                        completedItems += 1
                         self.batchExportCurrentItemFraction = 1.0
                         succeededCount += 1
                     } catch is CancellationError {
@@ -7333,11 +7533,19 @@ public final class DarkroomViewModel {
                     } catch {
                         activeRenderer?.clearFrameAndFlushCache()
                         try? FileManager.default.removeItem(at: outURL)
+                        completedItems += 1
                         failedCount += 1
                         errorNotes.append("\(item.filename)：\(error.localizedDescription)")
                     }
                 }
             }
+
+            if destination == .photoLibrary {
+                await flushPendingPhotoLibrarySaves()
+            }
+            engine.clearTransientCaches()
+
+            let shareURLs = orderedShareEntries.sorted { $0.offset < $1.offset }.map(\.url)
 
             self.isBatchExporting = false
             self.batchExportCurrentItemFraction = 0

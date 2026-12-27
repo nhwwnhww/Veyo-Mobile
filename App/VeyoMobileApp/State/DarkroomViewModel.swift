@@ -37,10 +37,6 @@ private struct SendableCGImageBox: @unchecked Sendable {
     let image: CGImage?
 }
 
-private struct SendableCIImageBox: @unchecked Sendable {
-    let image: CIImage
-}
-
 private struct SendableImageDataBox: @unchecked Sendable {
     let data: Data?
     let uti: String?
@@ -5384,14 +5380,14 @@ public final class DarkroomViewModel {
 
         smartEnhanceTask = Task { @MainActor [weak self] in
             // Watchdog fallback: if Vision portrait detection stalls under GPU/ANE contention, fall back to fast tone/color analysis.
-            let fallbackTask = Task { @MainActor [weak self] in
+            let fallbackTask = Task { @MainActor [weak vm = self] in
                 try? await Task.sleep(for: .seconds(5))
-                guard let self,
+                guard let vm,
                       !Task.isCancelled,
-                      self.isSmartEnhanceSheetPresented,
-                      self.isAnalyzingSmartEnhance,
-                      self.smartEnhanceClipID == clipID,
-                      self.selectedClipID == clipID else { return }
+                      vm.isSmartEnhanceSheetPresented,
+                      vm.isAnalyzingSmartEnhance,
+                      vm.smartEnhanceClipID == clipID,
+                      vm.selectedClipID == clipID else { return }
                 let fallbackSession: AutoEnhanceSessionResult = await withCheckedContinuation { continuation in
                     DispatchQueue.global(qos: .userInitiated).async {
                         let result = engine.analyzeAndRecommendAutoStyles(
@@ -5403,7 +5399,7 @@ public final class DarkroomViewModel {
                         continuation.resume(returning: result)
                     }
                 }
-                self.applySmartEnhanceSession(
+                vm.applySmartEnhanceSession(
                     fallbackSession,
                     proxy: proxy,
                     baselineGrade: baselineGrade,
@@ -5519,7 +5515,8 @@ public final class DarkroomViewModel {
                 let gradeSnapshot = previewGrade
                 let box: SendableCGImageBox = await withCheckedContinuation { continuation in
                     analysisQueue.async {
-                        continuation.resume(returning: SendableCGImageBox(image: engine.renderPresetThumbnailCGImage(baseCI: baseBox.image, grade: gradeSnapshot)))
+                        let rendered = baseBox.image.flatMap { engine.renderPresetThumbnailCGImage(baseCI: $0, grade: gradeSnapshot) }
+                        continuation.resume(returning: SendableCGImageBox(image: rendered))
                     }
                 }
                 guard !Task.isCancelled,
@@ -5837,7 +5834,8 @@ public final class DarkroomViewModel {
                 let jobGrade = job.grade
                 let cgBox: SendableCGImageBox = await withCheckedContinuation { continuation in
                     analysisQueue.async {
-                        continuation.resume(returning: SendableCGImageBox(image: engine.renderPresetThumbnailCGImage(baseCI: baseBox.image, grade: jobGrade)))
+                        let rendered = baseBox.image.flatMap { engine.renderPresetThumbnailCGImage(baseCI: $0, grade: jobGrade) }
+                        continuation.resume(returning: SendableCGImageBox(image: rendered))
                     }
                 }
                 guard !Task.isCancelled,
@@ -7182,7 +7180,7 @@ public final class DarkroomViewModel {
             let photoLibraryCommitChunkSize = 8
             var pendingPhotoLibrarySaves: [(url: URL, filename: String)] = []
 
-            func flushPendingPhotoLibrarySaves() async {
+            @MainActor func flushPendingPhotoLibrarySaves() async {
                 guard !pendingPhotoLibrarySaves.isEmpty else { return }
                 let chunk = pendingPhotoLibrarySaves
                 pendingPhotoLibrarySaves.removeAll(keepingCapacity: true)
@@ -7255,7 +7253,7 @@ public final class DarkroomViewModel {
 
                     var nextJobIndex = 0
                     await withTaskGroup(of: BatchPhotoExportOutcome.self) { group in
-                        func enqueueNextJobIfAvailable() {
+                        @MainActor func enqueueNextJobIfAvailable() {
                             guard nextJobIndex < jobs.count, !Task.isCancelled else { return }
                             let job = jobs[nextJobIndex]
                             nextJobIndex += 1
@@ -7264,7 +7262,7 @@ public final class DarkroomViewModel {
                                 self.batchExportCurrentItemFraction = 0.12
                             }
 
-                            group.addTask { [weak self] in
+                            group.addTask { [weak vm = self] in
                                 if Task.isCancelled {
                                     return BatchPhotoExportOutcome(
                                         offset: job.offset,
@@ -7277,7 +7275,7 @@ public final class DarkroomViewModel {
 
                                 var fetchedDataBox: SendableImageDataBox?
                                 if let localID = job.item.photoLocalIdentifier {
-                                    if let strongSelf = self {
+                                    if let strongSelf = vm {
                                         fetchedDataBox = await strongSelf.fetchPhotoImageData(localIdentifier: localID)
                                     }
                                 }

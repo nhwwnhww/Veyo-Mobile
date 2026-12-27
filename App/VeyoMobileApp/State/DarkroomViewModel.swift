@@ -37,6 +37,10 @@ private struct SendableCGImageBox: @unchecked Sendable {
     let image: CGImage?
 }
 
+private struct SendableCIImageBox: @unchecked Sendable {
+    let image: CIImage
+}
+
 private struct SendableImageDataBox: @unchecked Sendable {
     let data: Data?
     let uti: String?
@@ -340,6 +344,9 @@ public final class DarkroomViewModel {
     @ObservationIgnored private var isPhotoRenderLoopRunning: Bool = false
     @ObservationIgnored private var isActivelyBrushingStroke: Bool = false
     @ObservationIgnored private let photoRenderQueue = DispatchQueue(label: "com.veyo.mobile.photoRender", qos: .userInteractive)
+    @ObservationIgnored private let photoAnalysisQueue = DispatchQueue(label: "com.veyo.mobile.photoAnalysis", qos: .userInitiated)
+    @ObservationIgnored private var photoHistogramTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
     private var preEyedropperTemperature: Double = 0
     private var preEyedropperTint: Double = 0
     @ObservationIgnored private var whiteBalanceBaseCGImage: CGImage?
@@ -404,6 +411,34 @@ public final class DarkroomViewModel {
             self?.reloadUserPresets()
         }
         lanSync.start()
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleMemoryWarning()
+            }
+        }
+    }
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
+    }
+
+    private func handleMemoryWarning() {
+        let keepID = selectedClipID
+        for key in Array(developPreviewCache.keys) where key != keepID {
+            developPreviewCache.removeValue(forKey: key)
+        }
+        presetThumbnails.removeAll()
+        presetThumbnailSignature = nil
+        if !isSmartEnhanceSheetPresented {
+            smartEnhanceThumbnails.removeAll()
+        }
+        photoEngine.clearTransientCaches()
     }
 
     /// Live-reloads ratings and grades into the currently open project when Mac pushes a real-time sync update.
@@ -920,8 +955,15 @@ public final class DarkroomViewModel {
         videoHistogramTask = nil
         activeDevelopLoadTask?.cancel()
         activeDevelopLoadTask = nil
+        photoHistogramTask?.cancel()
+        photoHistogramTask = nil
+        smartEnhanceTask?.cancel()
+        smartEnhanceTask = nil
+        smartEnhanceThumbnailTask?.cancel()
+        smartEnhanceThumbnailTask = nil
         presetThumbTask?.cancel()
         presetThumbTask = nil
+        photoEngine.clearTransientCaches()
         photoNoiseAnalysis = nil
         isAnalyzingPhotoNoise = false
         videoNoiseAnalysis = nil
@@ -2141,8 +2183,18 @@ public final class DarkroomViewModel {
         pendingPhotoRenderRequest = nil
         maskOverlayHideTask?.cancel()
         maskOverlayHideTask = nil
+        photoHistogramTask?.cancel()
+        photoHistogramTask = nil
+        smartEnhanceTask?.cancel()
+        smartEnhanceTask = nil
+        smartEnhanceThumbnailTask?.cancel()
+        smartEnhanceThumbnailTask = nil
+        neighborPreloadTask?.cancel()
+        neighborPreloadTask = nil
         presetThumbTask?.cancel()
         presetThumbTask = nil
+        activePhotoSourceData = nil
+        photoEngine.clearTransientCaches()
         presetThumbnails.removeAll()
         presetThumbnailsClipID = nil
         trimFilmstripTask?.cancel()
@@ -2644,6 +2696,11 @@ public final class DarkroomViewModel {
             await previous?.value
             for id in itemIDs {
                 if Task.isCancelled || activeProject?.id != projectID { return }
+                // Yield while user is actively developing or running Smart Enhance so scanning 250+ RAWs never stalls GPU/CPU.
+                while activeTab == .develop || isSmartEnhanceSheetPresented || activeDevelopLoadTask != nil {
+                    if Task.isCancelled || activeProject?.id != projectID { return }
+                    try? await Task.sleep(for: .milliseconds(400))
+                }
                 guard let idx = mediaItems.firstIndex(where: { $0.id == id }) else { continue }
                 let item = mediaItems[idx]
                 guard item.availability == .available else { continue }
@@ -2687,6 +2744,7 @@ public final class DarkroomViewModel {
                             ProjectStore.saveThumbnail(img, projectID: projectID, entryID: id)
                         }
                     }
+                    try? await Task.sleep(for: .milliseconds(15))
                     continue
                 }
 
@@ -4690,6 +4748,7 @@ public final class DarkroomViewModel {
         maskOverlayHideTask = nil
 
         let engine = photoEngine
+        let analysisQueue = photoAnalysisQueue
         do {
             let proxy: PhotoProxyPayload
             if let localID = item.photoLocalIdentifier {
@@ -4701,12 +4760,19 @@ public final class DarkroomViewModel {
                 }
                 guard selectedClipID == item.id && !Task.isCancelled else { return }
                 let ext = (item.filename as NSString).pathExtension
+                let filename = item.filename
                 activePhotoSourceData = data
                 activePhotoFileExtension = ext
                 activeSourceURL = nil
-                proxy = try await Task.detached(priority: .userInitiated) {
-                    try engine.decodeProxy(from: data, filename: item.filename, fileExtension: ext)
-                }.value
+                proxy = try await withCheckedThrowingContinuation { continuation in
+                    analysisQueue.async {
+                        do {
+                            continuation.resume(returning: try engine.decodeProxy(from: data, filename: filename, fileExtension: ext))
+                        } catch {
+                            continuation.resume(throwing: error)
+                        }
+                    }
+                }
             } else {
                 guard isURLReachable(item.url, scopeID: item.scopeRootID) else {
                     guard selectedClipID == item.id && !Task.isCancelled else { return }
@@ -4717,9 +4783,15 @@ public final class DarkroomViewModel {
                 activePhotoSourceData = nil
                 activePhotoFileExtension = fileURL.pathExtension
                 activeSourceURL = fileURL
-                proxy = try await Task.detached(priority: .userInitiated) {
-                    try engine.decodeProxy(from: fileURL)
-                }.value
+                proxy = try await withCheckedThrowingContinuation { continuation in
+                    analysisQueue.async {
+                        do {
+                            continuation.resume(returning: try engine.decodeProxy(from: fileURL))
+                        } catch {
+                            continuation.resume(throwing: error)
+                        }
+                    }
+                }
             }
 
             guard selectedClipID == item.id && !Task.isCancelled else { return }
@@ -4756,17 +4828,21 @@ public final class DarkroomViewModel {
             schedulePersistActiveProject()
             let clipID = item.id
             let shouldCacheAutoRecipe = (nextGrade.activePresetID == PhotoPreset.autoEnhanceID)
-            Task.detached(priority: .utility) { [weak self] in
-                let bins = engine.computeHistogram(for: proxy)
-                let autoRecipe = shouldCacheAutoRecipe ? engine.computeAutoEnhanceRecipe(for: proxy) : nil
-                await MainActor.run { [weak self] in
-                    guard let self, self.selectedClipID == clipID else { return }
-                    self.activePhotoHistogram = bins
-                    if let autoRecipe {
-                        self.cachedAutoEnhanceRecipe = autoRecipe
-                        if self.photoGrade.activePresetID == PhotoPreset.autoEnhanceID {
-                            self.activePresetBaseRecipe = autoRecipe
-                        }
+            photoHistogramTask?.cancel()
+            photoHistogramTask = Task { [weak self] in
+                let result: ([Float], PhotoPresetRecipe?) = await withCheckedContinuation { continuation in
+                    analysisQueue.async {
+                        let bins = engine.computeHistogram(for: proxy)
+                        let autoRecipe = shouldCacheAutoRecipe ? engine.computeAutoEnhanceRecipe(for: proxy) : nil
+                        continuation.resume(returning: (bins, autoRecipe))
+                    }
+                }
+                guard let self, !Task.isCancelled, self.selectedClipID == clipID else { return }
+                self.activePhotoHistogram = result.0
+                if let autoRecipe = result.1 {
+                    self.cachedAutoEnhanceRecipe = autoRecipe
+                    if self.photoGrade.activePresetID == PhotoPreset.autoEnhanceID {
+                        self.activePresetBaseRecipe = autoRecipe
                     }
                 }
             }
@@ -5277,6 +5353,14 @@ public final class DarkroomViewModel {
         smartEnhanceTask?.cancel()
         smartEnhanceThumbnailTask?.cancel()
         smartEnhanceThumbnailTask = nil
+        // Preempt background preset thumbnails, neighbor preloads, and histogram work so Smart Enhance runs immediately.
+        presetThumbTask?.cancel()
+        presetThumbTask = nil
+        neighborPreloadTask?.cancel()
+        neighborPreloadTask = nil
+        photoHistogramTask?.cancel()
+        photoHistogramTask = nil
+
         smartEnhanceOriginalAnalysis = nil
         smartEnhanceSceneOverride = .auto
         smartEnhanceBaselineGrade = photoGrade
@@ -5295,37 +5379,84 @@ public final class DarkroomViewModel {
         let hasSky = photoGrade.masks.contains { $0.kind == .sky }
         let baselineGrade = photoGrade
         let engine = photoEngine
+        let analysisQueue = photoAnalysisQueue
 
-        smartEnhanceTask = Task.detached(priority: .userInitiated) { [weak self] in
-            let session = engine.analyzeAndRecommendAutoStyles(
-                for: proxy,
-                hasPortrait: hasPortraitHint,
-                hasSky: hasSky
-            )
-            if Task.isCancelled { return }
-
-            await MainActor.run { [weak self] in
+        smartEnhanceTask = Task { @MainActor [weak self] in
+            // Watchdog fallback: if Vision portrait detection stalls under GPU/ANE contention, fall back to fast tone/color analysis.
+            let fallbackTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(5))
                 guard let self,
+                      !Task.isCancelled,
                       self.isSmartEnhanceSheetPresented,
+                      self.isAnalyzingSmartEnhance,
                       self.smartEnhanceClipID == clipID,
                       self.selectedClipID == clipID else { return }
-                self.smartEnhanceOriginalAnalysis = session.analysis
-                self.smartEnhanceSession = session
-                self.smartEnhanceIntensity = session.defaultIntensity
-                self.isAnalyzingSmartEnhance = false
-                if let first = session.recommendations.first {
-                    self.smartEnhanceSelectedStyleID = first.id
-                    self.applySmartEnhancePreview(recommendation: first, intensity: session.defaultIntensity)
+                let fallbackSession: AutoEnhanceSessionResult = await withCheckedContinuation { continuation in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let result = engine.analyzeAndRecommendAutoStyles(
+                            for: proxy,
+                            hasPortrait: hasPortraitHint,
+                            hasSky: hasSky,
+                            includePortraitDetection: false
+                        )
+                        continuation.resume(returning: result)
+                    }
                 }
-                self.startSmartEnhanceThumbnails(
-                    for: session.recommendations,
+                self.applySmartEnhanceSession(
+                    fallbackSession,
                     proxy: proxy,
                     baselineGrade: baselineGrade,
-                    intensity: session.defaultIntensity,
                     clipID: clipID
                 )
             }
+
+            let session: AutoEnhanceSessionResult = await withCheckedContinuation { continuation in
+                analysisQueue.async {
+                    let result = engine.analyzeAndRecommendAutoStyles(
+                        for: proxy,
+                        hasPortrait: hasPortraitHint,
+                        hasSky: hasSky,
+                        includePortraitDetection: true
+                    )
+                    continuation.resume(returning: result)
+                }
+            }
+            fallbackTask.cancel()
+            guard let self, !Task.isCancelled else { return }
+            self.applySmartEnhanceSession(
+                session,
+                proxy: proxy,
+                baselineGrade: baselineGrade,
+                clipID: clipID
+            )
         }
+    }
+
+    private func applySmartEnhanceSession(
+        _ session: AutoEnhanceSessionResult,
+        proxy: PhotoProxyPayload,
+        baselineGrade: PhotoGradeSettings,
+        clipID: UUID
+    ) {
+        guard isSmartEnhanceSheetPresented,
+              isAnalyzingSmartEnhance,
+              smartEnhanceClipID == clipID,
+              selectedClipID == clipID else { return }
+        smartEnhanceOriginalAnalysis = session.analysis
+        smartEnhanceSession = session
+        smartEnhanceIntensity = session.defaultIntensity
+        isAnalyzingSmartEnhance = false
+        if let first = session.recommendations.first {
+            smartEnhanceSelectedStyleID = first.id
+            applySmartEnhancePreview(recommendation: first, intensity: session.defaultIntensity)
+        }
+        startSmartEnhanceThumbnails(
+            for: session.recommendations,
+            proxy: proxy,
+            baselineGrade: baselineGrade,
+            intensity: session.defaultIntensity,
+            clipID: clipID
+        )
     }
 
     public func overrideSmartEnhanceScene(_ mode: AutoEnhanceSceneOverride) {
@@ -5369,24 +5500,32 @@ public final class DarkroomViewModel {
     ) {
         smartEnhanceThumbnailTask?.cancel()
         let engine = photoEngine
-        smartEnhanceThumbnailTask = Task.detached(priority: .userInitiated) { [weak self] in
-            let baseCI = engine.makePresetPreviewBase(from: proxy, maxLongEdge: 220)
+        let analysisQueue = photoAnalysisQueue
+        smartEnhanceThumbnailTask = Task { @MainActor [weak self] in
+            let baseBox: SendableCIImageBox = await withCheckedContinuation { continuation in
+                analysisQueue.async {
+                    continuation.resume(returning: SendableCIImageBox(image: engine.makePresetPreviewBase(from: proxy, maxLongEdge: 220)))
+                }
+            }
             for rec in recommendations {
-                if Task.isCancelled { return }
+                guard let self, !Task.isCancelled else { return }
                 var previewGrade = baselineGrade
                 previewGrade.applyPresetRecipe(
                     rec.synthesizedRecipe,
                     presetID: PhotoPreset.autoEnhanceID,
                     intensity: intensity
                 )
-                let box = SendableCGImageBox(image: engine.renderPresetThumbnailCGImage(baseCI: baseCI, grade: previewGrade))
-                await MainActor.run { [weak self] in
-                    guard let self,
-                          self.isSmartEnhanceSheetPresented,
-                          self.smartEnhanceClipID == clipID,
-                          let cgImage = box.image else { return }
-                    self.smartEnhanceThumbnails[rec.id] = UIImage(cgImage: cgImage)
+                let gradeSnapshot = previewGrade
+                let box: SendableCGImageBox = await withCheckedContinuation { continuation in
+                    analysisQueue.async {
+                        continuation.resume(returning: SendableCGImageBox(image: engine.renderPresetThumbnailCGImage(baseCI: baseBox.image, grade: gradeSnapshot)))
+                    }
                 }
+                guard !Task.isCancelled,
+                      self.isSmartEnhanceSheetPresented,
+                      self.smartEnhanceClipID == clipID,
+                      let cgImage = box.image else { continue }
+                self.smartEnhanceThumbnails[rec.id] = UIImage(cgImage: cgImage)
             }
         }
     }
@@ -5641,25 +5780,31 @@ public final class DarkroomViewModel {
         presetThumbTask?.cancel()
 
         let engine = photoEngine
+        let analysisQueue = photoAnalysisQueue
         let rotationTurns = photoGrade.rotationQuarterTurns
         let cropAspect = photoGrade.cropAspect
         let builtIns = builtInPresets
         let customPresets = activeUserPresets
         let existingAuto = cachedAutoEnhanceRecipe
 
-        let worker = Task.detached(priority: .utility) { [weak self] in
-            let baseCI = engine.makePresetPreviewBase(from: proxy, maxLongEdge: 140)
-            let autoRecipe = existingAuto ?? engine.computeAutoEnhanceRecipe(for: proxy)
-
-            await MainActor.run { [weak self] in
-                guard let self,
-                      !Task.isCancelled,
-                      self.selectedClipID == clipID,
-                      self.activePhotoProxyClipID == clipID else { return }
-                self.cachedAutoEnhanceRecipe = autoRecipe
-                if self.photoGrade.activePresetID == PhotoPreset.autoEnhanceID {
-                    self.activePresetBaseRecipe = autoRecipe
+        let worker = Task { @MainActor [weak self] in
+            let prep: (SendableCIImageBox, PhotoPresetRecipe) = await withCheckedContinuation { continuation in
+                analysisQueue.async {
+                    let baseCI = engine.makePresetPreviewBase(from: proxy, maxLongEdge: 140)
+                    let autoRecipe = existingAuto ?? engine.computeAutoEnhanceRecipe(for: proxy)
+                    continuation.resume(returning: (SendableCIImageBox(image: baseCI), autoRecipe))
                 }
+            }
+            let baseBox = prep.0
+            let autoRecipe = prep.1
+
+            guard let self,
+                  !Task.isCancelled,
+                  self.selectedClipID == clipID,
+                  self.activePhotoProxyClipID == clipID else { return }
+            self.cachedAutoEnhanceRecipe = autoRecipe
+            if self.photoGrade.activePresetID == PhotoPreset.autoEnhanceID {
+                self.activePresetBaseRecipe = autoRecipe
             }
 
             func makeGrade(for recipe: PhotoPresetRecipe, presetID: String?) -> PhotoGradeSettings {
@@ -5684,18 +5829,22 @@ public final class DarkroomViewModel {
             }
 
             for job in jobs {
-                if Task.isCancelled { return }
-                let cgBox = SendableCGImageBox(image: engine.renderPresetThumbnailCGImage(baseCI: baseCI, grade: job.grade))
-                guard let cg = cgBox.image else { continue }
-                let uiImage = UIImage(cgImage: cg)
-                await MainActor.run { [weak self] in
-                    guard let self,
-                          !Task.isCancelled,
-                          self.selectedClipID == clipID,
-                          self.activePhotoProxyClipID == clipID,
-                          self.presetThumbnailSignature == sig else { return }
-                    self.presetThumbnails[job.id] = uiImage
+                guard !Task.isCancelled,
+                      self.selectedClipID == clipID,
+                      self.activePhotoProxyClipID == clipID,
+                      self.presetThumbnailSignature == sig else { return }
+                let jobGrade = job.grade
+                let cgBox: SendableCGImageBox = await withCheckedContinuation { continuation in
+                    analysisQueue.async {
+                        continuation.resume(returning: SendableCGImageBox(image: engine.renderPresetThumbnailCGImage(baseCI: baseBox.image, grade: jobGrade)))
+                    }
                 }
+                guard !Task.isCancelled,
+                      self.selectedClipID == clipID,
+                      self.activePhotoProxyClipID == clipID,
+                      self.presetThumbnailSignature == sig,
+                      let cg = cgBox.image else { continue }
+                self.presetThumbnails[job.id] = UIImage(cgImage: cg)
             }
         }
         presetThumbTask = worker

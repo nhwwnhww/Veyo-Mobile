@@ -105,6 +105,7 @@ public final class PhotoEngine: @unchecked Sendable {
 
     public let metalDevice: MTLDevice
     public let ciContext: CIContext
+    private let analysisCIContext: CIContext
     private let workingColorSpace: CGColorSpace
     private let displayP3ColorSpace: CGColorSpace
     private let srgbColorSpace: CGColorSpace
@@ -144,15 +145,32 @@ public final class PhotoEngine: @unchecked Sendable {
         self.workingColorSpace = workingCS
         self.displayP3ColorSpace = p3CS
         self.srgbColorSpace = srgbCS
+        // Disable unbounded intermediate caching on iOS unified memory so long RAW editing sessions stay flat.
         self.ciContext = CIContext(
             mtlDevice: device,
             options: [
                 .workingColorSpace: workingCS,
                 .workingFormat: CIFormat.RGBAh,
-                .cacheIntermediates: true,
+                .cacheIntermediates: false,
                 .name: "VeyoPhotoEngine"
             ]
         )
+        self.analysisCIContext = CIContext(
+            mtlDevice: device,
+            options: [
+                .workingColorSpace: workingCS,
+                .workingFormat: CIFormat.RGBAh,
+                .cacheIntermediates: false,
+                .name: "VeyoPhotoEngine.Analysis"
+            ]
+        )
+    }
+
+    /// Flushes CoreImage/Metal intermediate caches and transient brush masks to keep unified memory flat.
+    public func clearTransientCaches() {
+        ciContext.clearCaches()
+        analysisCIContext.clearCaches()
+        maskBrushProcessor.removeAll()
     }
 
     // MARK: - Media Bin Metadata & Thumbnails
@@ -175,59 +193,63 @@ public final class PhotoEngine: @unchecked Sendable {
 
     public func generateThumbnail(from url: URL, maxPixelSize: Int = 360) -> CGImage? {
         guard maxPixelSize > 0 else { return nil }
-        if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-                kCGImageSourceShouldCacheImmediately: true
-            ]
-            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
-                return cgImage
+        return autoreleasepool {
+            if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                    kCGImageSourceShouldCacheImmediately: true
+                ]
+                if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                    return cgImage
+                }
             }
+            if PhotoSupportedFormats.isRAWExtension(url.pathExtension),
+               let rawFilter = CIRAWFilter(imageURL: url) {
+                let nativeMax = max(rawFilter.nativeSize.width, rawFilter.nativeSize.height)
+                if nativeMax > 0 {
+                    rawFilter.scaleFactor = Float(min(1.0, CGFloat(maxPixelSize) / nativeMax))
+                }
+                rawFilter.isDraftModeEnabled = true
+                if let out = rawFilter.outputImage {
+                    return analysisCIContext.createCGImage(out, from: out.extent, format: .RGBA8, colorSpace: displayP3ColorSpace)
+                }
+            }
+            return nil
         }
-        if PhotoSupportedFormats.isRAWExtension(url.pathExtension),
-           let rawFilter = CIRAWFilter(imageURL: url) {
-            let nativeMax = max(rawFilter.nativeSize.width, rawFilter.nativeSize.height)
-            if nativeMax > 0 {
-                rawFilter.scaleFactor = Float(min(1.0, CGFloat(maxPixelSize) / nativeMax))
-            }
-            rawFilter.isDraftModeEnabled = true
-            if let out = rawFilter.outputImage {
-                return ciContext.createCGImage(out, from: out.extent, format: .RGBA8, colorSpace: displayP3ColorSpace)
-            }
-        }
-        return nil
     }
 
     public func generateThumbnail(from data: Data, fileExtension: String, maxPixelSize: Int = 360) -> CGImage? {
         guard maxPixelSize > 0 else { return nil }
-        if let source = CGImageSourceCreateWithData(data as CFData, nil) {
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-                kCGImageSourceShouldCacheImmediately: true
-            ]
-            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
-                return cgImage
+        return autoreleasepool {
+            if let source = CGImageSourceCreateWithData(data as CFData, nil) {
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                    kCGImageSourceShouldCacheImmediately: true
+                ]
+                if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                    return cgImage
+                }
             }
+            if PhotoSupportedFormats.isRAWExtension(fileExtension),
+               let rawFilter = CIRAWFilter(
+                   imageData: data,
+                   identifierHint: PhotoSupportedFormats.typeIdentifierHint(forFileExtension: fileExtension)
+               ) {
+                let nativeMax = max(rawFilter.nativeSize.width, rawFilter.nativeSize.height)
+                if nativeMax > 0 {
+                    rawFilter.scaleFactor = Float(min(1.0, CGFloat(maxPixelSize) / nativeMax))
+                }
+                rawFilter.isDraftModeEnabled = true
+                if let out = rawFilter.outputImage {
+                    return analysisCIContext.createCGImage(out, from: out.extent, format: .RGBA8, colorSpace: displayP3ColorSpace)
+                }
+            }
+            return nil
         }
-        if PhotoSupportedFormats.isRAWExtension(fileExtension),
-           let rawFilter = CIRAWFilter(
-               imageData: data,
-               identifierHint: PhotoSupportedFormats.typeIdentifierHint(forFileExtension: fileExtension)
-           ) {
-            let nativeMax = max(rawFilter.nativeSize.width, rawFilter.nativeSize.height)
-            if nativeMax > 0 {
-                rawFilter.scaleFactor = Float(min(1.0, CGFloat(maxPixelSize) / nativeMax))
-            }
-            rawFilter.isDraftModeEnabled = true
-            if let out = rawFilter.outputImage {
-                return ciContext.createCGImage(out, from: out.extent, format: .RGBA8, colorSpace: displayP3ColorSpace)
-            }
-        }
-        return nil
     }
 
     // MARK: - Proxy Decode (~2048px GPU Cache)
@@ -253,7 +275,7 @@ public final class PhotoEngine: @unchecked Sendable {
                 }
                 rawFilter.isDraftModeEnabled = false
                 if let output = rawFilter.outputImage, output.extent.width > 0, output.extent.height > 0 {
-                    let oriented = normalizeOrigin(output)
+                    let oriented = materializeRAWProxy(output)
                     let sourceW = max(nativeW, Int(oriented.extent.width.rounded()))
                     let sourceH = max(nativeH, Int(oriented.extent.height.rounded()))
                     let spec = makeSpecBadge(formatBadge: formatBadge, width: sourceW, height: sourceH, suffix: "RAW")
@@ -375,7 +397,7 @@ public final class PhotoEngine: @unchecked Sendable {
                 }
                 rawFilter.isDraftModeEnabled = false
                 if let output = rawFilter.outputImage, output.extent.width > 0, output.extent.height > 0 {
-                    let oriented = normalizeOrigin(output)
+                    let oriented = materializeRAWProxy(output)
                     let sourceW = max(nativeW, Int(oriented.extent.width.rounded()))
                     let sourceH = max(nativeH, Int(oriented.extent.height.rounded()))
                     let spec = makeSpecBadge(formatBadge: formatBadge, width: sourceW, height: sourceH, suffix: "RAW")
@@ -723,7 +745,7 @@ public final class PhotoEngine: @unchecked Sendable {
         autoreleasepool {
             colorLUTProcessor.computeLuminanceHistogram(
                 from: normalizeOrigin(proxy.proxyCIImage),
-                ciContext: ciContext,
+                ciContext: analysisCIContext,
                 bins: bins
             )
         }
@@ -732,7 +754,7 @@ public final class PhotoEngine: @unchecked Sendable {
     public func computeRGBHistogram(from cgImage: CGImage, bins: Int = 64) -> PhotoRGBHistogram {
         autoreleasepool {
             let ci = normalizeOrigin(CIImage(cgImage: cgImage))
-            return colorLUTProcessor.computeRGBHistogram(from: ci, ciContext: ciContext, bins: bins)
+            return colorLUTProcessor.computeRGBHistogram(from: ci, ciContext: analysisCIContext, bins: bins)
         }
     }
 
@@ -740,7 +762,7 @@ public final class PhotoEngine: @unchecked Sendable {
         autoreleasepool {
             autoEnhancer.computeRecipe(
                 from: normalizeOrigin(proxy.proxyCIImage),
-                ciContext: ciContext
+                ciContext: analysisCIContext
             )
         }
     }
@@ -750,7 +772,7 @@ public final class PhotoEngine: @unchecked Sendable {
         autoreleasepool {
             aiDenoiseProcessor.estimateNoise(
                 in: normalizeOrigin(proxy.proxyCIImage),
-                ciContext: ciContext,
+                ciContext: analysisCIContext,
                 isNativeRAW: proxy.decodeMode == .rawFull
             )
         }
@@ -759,11 +781,14 @@ public final class PhotoEngine: @unchecked Sendable {
     public func analyzeAndRecommendAutoStyles(
         for proxy: PhotoProxyPayload,
         hasPortrait: Bool = false,
-        hasSky: Bool = false
+        hasSky: Bool = false,
+        includePortraitDetection: Bool = true
     ) -> AutoEnhanceSessionResult {
         autoreleasepool {
             let normalized = normalizeOrigin(proxy.proxyCIImage)
-            let detectedPortrait = portraitAnalyzer.analyze(ciImage: normalized, ciContext: ciContext)
+            let detectedPortrait = includePortraitDetection
+                ? portraitAnalyzer.analyze(ciImage: normalized, ciContext: analysisCIContext)
+                : .none
             let effectivePortrait: PortraitContext
             if detectedPortrait.hasPortrait {
                 effectivePortrait = detectedPortrait
@@ -780,7 +805,7 @@ public final class PhotoEngine: @unchecked Sendable {
             }
             return autoEnhancer.analyzeAndRecommend(
                 from: normalized,
-                ciContext: ciContext,
+                ciContext: analysisCIContext,
                 hasPortrait: effectivePortrait.hasPortrait,
                 portraitContext: effectivePortrait,
                 hasSky: hasSky
@@ -801,7 +826,20 @@ public final class PhotoEngine: @unchecked Sendable {
     }
 
     public func makePresetPreviewBase(from proxy: PhotoProxyPayload, maxLongEdge: CGFloat = 140) -> CIImage {
-        downscaleIfNeeded(normalizeOrigin(proxy.proxyCIImage), maxLongEdge: maxLongEdge)
+        autoreleasepool {
+            let scaled = downscaleIfNeeded(normalizeOrigin(proxy.proxyCIImage), maxLongEdge: maxLongEdge)
+            let extent = scaled.extent
+            if !extent.isNull, !extent.isInfinite, extent.width >= 2, extent.height >= 2,
+               let baked = analysisCIContext.createCGImage(
+                   scaled,
+                   from: extent,
+                   format: .RGBAh,
+                   colorSpace: workingColorSpace
+               ) {
+                return normalizeOrigin(CIImage(cgImage: baked))
+            }
+            return scaled
+        }
     }
 
     public func renderPresetThumbnailCGImage(baseCI: CIImage, grade: PhotoGradeSettings) -> CGImage? {
@@ -817,7 +855,7 @@ public final class PhotoEngine: @unchecked Sendable {
                 isPreview: true,
                 refineSmartBrushEdges: false
             )
-            return ciContext.createCGImage(
+            return analysisCIContext.createCGImage(
                 ci,
                 from: ci.extent,
                 format: .RGBA8,
@@ -1927,6 +1965,27 @@ public final class PhotoEngine: @unchecked Sendable {
             }
         }
         return result
+    }
+
+    /// Bakes a decoded ~2048px CIRAWFilter output once into a 16-bit half-float extended-linear CGImage so
+    /// subsequent grading, histograms, preset thumbs, and Smart Enhance never re-evaluate the 32MP RAW graph.
+    private func materializeRAWProxy(_ image: CIImage) -> CIImage {
+        autoreleasepool {
+            let oriented = normalizeOrigin(image)
+            let extent = oriented.extent
+            guard !extent.isNull, !extent.isInfinite, extent.width >= 2, extent.height >= 2 else {
+                return oriented
+            }
+            if let baked = analysisCIContext.createCGImage(
+                oriented,
+                from: extent,
+                format: .RGBAh,
+                colorSpace: workingColorSpace
+            ) {
+                return normalizeOrigin(CIImage(cgImage: baked))
+            }
+            return oriented
+        }
     }
 
     private func normalizeOrigin(_ image: CIImage) -> CIImage {

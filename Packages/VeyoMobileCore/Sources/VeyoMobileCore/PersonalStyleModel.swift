@@ -213,25 +213,99 @@ public struct PersonalStyleInferenceResult: Equatable, Hashable, Sendable {
     }
 }
 
+/// Result of deterministically merging local and remote personal style models across devices.
+public struct PersonalStyleModelMergeResult: Equatable, Sendable {
+    public let mergedModels: [PersonalStyleModel]
+    public let addedCount: Int
+    public let updatedCount: Int
+
+    public init(mergedModels: [PersonalStyleModel], addedCount: Int, updatedCount: Int) {
+        self.mergedModels = mergedModels
+        self.addedCount = addedCount
+        self.updatedCount = updatedCount
+    }
+
+    public var hasChanges: Bool { addedCount > 0 || updatedCount > 0 }
+}
+
+public extension PersonalStyleModel {
+    /// Deterministic cross-device merge of personal style models (iOS <-> macOS <-> Windows).
+    /// Unions all unique style branches by `id`; when both sides have the same `id`,
+    /// the model with the newer `updatedAt` (> 0.5s delta), higher `version`, or larger `sampleCount` wins.
+    static func mergePersonalModels(
+        local: [PersonalStyleModel],
+        incoming: [PersonalStyleModel]
+    ) -> PersonalStyleModelMergeResult {
+        var byID: [UUID: PersonalStyleModel] = [:]
+        for model in local {
+            byID[model.id] = model
+        }
+        var addedCount = 0
+        var updatedCount = 0
+
+        for remote in incoming {
+            if let existing = byID[remote.id] {
+                let timeDelta = remote.updatedAt.timeIntervalSince(existing.updatedAt)
+                let remoteWins: Bool
+                if abs(timeDelta) > 0.5 {
+                    remoteWins = timeDelta > 0
+                } else if remote.version != existing.version {
+                    remoteWins = remote.version > existing.version
+                } else if remote.sampleCount != existing.sampleCount {
+                    remoteWins = remote.sampleCount > existing.sampleCount
+                } else {
+                    remoteWins = false
+                }
+                if remoteWins && remote != existing {
+                    byID[remote.id] = remote
+                    updatedCount += 1
+                }
+            } else {
+                byID[remote.id] = remote
+                addedCount += 1
+            }
+        }
+
+        let sorted = byID.values.sorted { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt {
+                return lhs.updatedAt > rhs.updatedAt
+            }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+        return PersonalStyleModelMergeResult(
+            mergedModels: sorted,
+            addedCount: addedCount,
+            updatedCount: updatedCount
+        )
+    }
+}
+
 /// Clean, anonymized weight pack (`.veyomodel.json`) for AirDrop handoff, personal cloud sync,
 /// or bootstrapping a reusable Base Model without any photos, filenames, or personal metadata.
 public struct PersonalStyleWeightPack: Codable, Equatable, Hashable, Sendable {
-    public static let currentSchemaVersion = 1
+    public static let currentSchemaVersion = 2
+    public static let currentFeatureSchemaVersion = 1
 
     public let schemaVersion: Int
     public let exportedAt: Date
     public let isAnonymizedBaseModel: Bool
+    public let sourcePlatform: String?
+    public let featureSchemaVersion: Int?
     public let model: PersonalStyleModel
 
     public init(
         schemaVersion: Int = currentSchemaVersion,
         exportedAt: Date = Date(),
         isAnonymizedBaseModel: Bool,
+        sourcePlatform: String? = nil,
+        featureSchemaVersion: Int? = currentFeatureSchemaVersion,
         model: PersonalStyleModel
     ) {
         self.schemaVersion = schemaVersion
         self.exportedAt = exportedAt
         self.isAnonymizedBaseModel = isAnonymizedBaseModel
+        self.sourcePlatform = sourcePlatform
+        self.featureSchemaVersion = featureSchemaVersion
         self.model = model
     }
 }
@@ -1102,6 +1176,16 @@ public final class PersonalStyleModelStore: @unchecked Sendable {
         return all
     }
 
+    @discardableResult
+    public func mergeAndSave(remote: [PersonalStyleModel]) throws -> PersonalStyleModelMergeResult {
+        let local = loadAll()
+        let result = PersonalStyleModel.mergePersonalModels(local: local, incoming: remote)
+        if result.hasChanges {
+            try saveAll(result.mergedModels)
+        }
+        return result
+    }
+
     /// Exports a standalone `.veyomodel.json` weight pack into a temporary file suitable for AirDrop
     /// or user-initiated cloud drive upload. Contains zero photos, filenames, or personal metadata.
     public func exportWeightPackURL(for model: PersonalStyleModel, asBaseModel: Bool) throws -> URL {
@@ -1112,6 +1196,8 @@ public final class PersonalStyleModelStore: @unchecked Sendable {
         }
         let pack = PersonalStyleWeightPack(
             isAnonymizedBaseModel: asBaseModel,
+            sourcePlatform: "iOS",
+            featureSchemaVersion: PersonalStyleWeightPack.currentFeatureSchemaVersion,
             model: exportedModel
         )
         let encoder = JSONEncoder()

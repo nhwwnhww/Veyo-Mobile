@@ -336,13 +336,23 @@ struct LANSyncSheetView: View {
                 Button {
                     Task { await lanSync.syncPresetsWithPeer(peer) }
                 } label: {
-                    Label("同步自定义预设", systemImage: "slider.horizontal.2.square.on.square")
+                    Label("同步预设", systemImage: "slider.horizontal.2.square.on.square")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
                 .disabled(lanSync.isSyncing || isLoadingPreview)
             }
+
+            Button {
+                Task { await lanSync.syncPersonalModelsWithPeer(peer) }
+            } label: {
+                Label("同步个人风格模型（跨端 AI 权重）", systemImage: "sparkles.rectangle.stack")
+                    .font(.caption.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .disabled(lanSync.isSyncing || isLoadingPreview)
 
             Divider()
 

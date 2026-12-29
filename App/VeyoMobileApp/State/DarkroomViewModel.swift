@@ -267,6 +267,14 @@ public final class DarkroomViewModel {
     private var batchExportTask: Task<Void, Never>?
     private var batchExportTempDirectory: URL?
 
+    // P8 Batch AI Retouching state (Screening -> Batch Personal Style AI -> Batch Export)
+    public var isBatchAIRetouching: Bool = false
+    public var batchAIRetouchCurrentIndex: Int = 0
+    public var batchAIRetouchTotalCount: Int = 0
+    public var batchAIRetouchStatusText: String = ""
+    public var batchAIRetouchCompletedSummary: String?
+    private var batchAIRetouchTask: Task<Void, Never>?
+
     // MARK: - Workspace Multi-Clip Timeline State
     public var workspaceTimeline: WorkspaceTimelineSequence = .empty
     public var selectedWorkspaceClipID: UUID?
@@ -406,6 +414,9 @@ public final class DarkroomViewModel {
         }
         lanSync.onPresetsDidUpdate = { [weak self] in
             self?.reloadUserPresets()
+        }
+        lanSync.onPersonalModelsDidUpdate = { [weak self] in
+            self?.aiGovernance.reloadPersonalModels()
         }
         lanSync.start()
         memoryWarningObserver = NotificationCenter.default.addObserver(
@@ -5616,6 +5627,175 @@ public final class DarkroomViewModel {
         schedulePersistActiveProject()
         aiGovernance.noteAIRecommendationApplied(clipID: clipID, grade: updated)
         showToast("已应用个人模型「\(model.name)」· \(prediction.matchedContextSummary)")
+    }
+
+    // MARK: - P8 Imagen-Style Batch AI Retouching Loop
+
+    public func isPhotoAIRetouched(id: UUID) -> Bool {
+        effectivePhotoGrade(for: id).activePresetID?.hasPrefix("personal-ai:") == true
+    }
+
+    public var batchAIRetouchOverallProgress: Double {
+        guard batchAIRetouchTotalCount > 0 else { return 0 }
+        return min(max(Double(batchAIRetouchCurrentIndex) / Double(batchAIRetouchTotalCount), 0), 1)
+    }
+
+    public func cancelBatchAIRetouch() {
+        batchAIRetouchTask?.cancel()
+        batchAIRetouchTask = nil
+        isBatchAIRetouching = false
+        batchAIRetouchStatusText = ""
+    }
+
+    public func dismissBatchAIRetouchSummary() {
+        batchAIRetouchCompletedSummary = nil
+    }
+
+    public func runBatchPersonalStyleRetouch(
+        itemIDs: Set<UUID>,
+        modelID: UUID?,
+        intensity: Double = 1.0,
+        preserveGeometry: Bool = true,
+        applyBeautyBody: Bool = false
+    ) {
+        guard !isBatchAIRetouching else { return }
+        let models = aiGovernance.personalModels
+        guard !models.isEmpty else {
+            showToast("暂无已训练的个人风格模型，请先在「AI 风格中心」训练或同步模型")
+            return
+        }
+        let targets = mediaItems.filter {
+            itemIDs.contains($0.id) && $0.assetType == .photo && $0.availability == .available
+        }
+        guard !targets.isEmpty else {
+            showToast("没有可批量 AI 修图的在线照片")
+            return
+        }
+
+        aiGovernance.refreshBudgetSnapshot()
+        if aiGovernance.budgetSnapshot.status.shouldAutoDisableAI {
+            showToast("设备当前算力/温控受限，已暂停批量 AI 修图以防止卡顿")
+            return
+        }
+
+        let clampedIntensity = min(max(intensity, 0.0), 1.0)
+        let explicitModel = modelID.flatMap { id in models.first(where: { $0.id == id }) }
+        isBatchAIRetouching = true
+        batchAIRetouchCurrentIndex = 0
+        batchAIRetouchTotalCount = targets.count
+        batchAIRetouchStatusText = "正在准备批量 AI 修图…"
+        batchAIRetouchCompletedSummary = nil
+
+        batchAIRetouchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var succeeded = 0
+            var activePhotoTouched = false
+            let thermalThrottleNs: UInt64 = (self.aiGovernance.budgetSnapshot.telemetry.thermalLevel == .serious || self.aiGovernance.budgetSnapshot.telemetry.thermalLevel == .critical) ? 25_000_000 : 0
+
+            for (index, item) in targets.enumerated() {
+                if Task.isCancelled { break }
+                self.batchAIRetouchCurrentIndex = index + 1
+                self.batchAIRetouchStatusText = "正在 AI 修图 (\(index + 1)/\(targets.count))：\(item.filename)"
+
+                let existingGrade = self.effectivePhotoGrade(for: item.id)
+                let thumbBox = SendableUIImageBox(image: self.thumbnails[item.id] ?? self.developPreviewCache[item.id])
+                let hist64: [Float] = await withCheckedContinuation { continuation in
+                    self.photoAnalysisQueue.async {
+                        continuation.resume(returning: Self.computeFastLumaHistogram64(from: thumbBox.image?.cgImage))
+                    }
+                }
+                if Task.isCancelled { break }
+
+                let (tone, context) = self.aiGovernance.buildToneAndContext(
+                    filename: item.filename,
+                    captureDate: item.captureDate,
+                    beforeHistogram64: hist64,
+                    analysisProfile: nil,
+                    currentGrade: existingGrade
+                )
+                let chosenModel = explicitModel
+                    ?? PersonalStyleTrainer.matchBestModel(for: tone, context: context, among: models)?.model
+                    ?? models[0]
+
+                let prediction = PersonalStyleTrainer.predictGrade(
+                    using: chosenModel,
+                    for: tone,
+                    context: context,
+                    intensity: clampedIntensity
+                )
+                var updated = PersonalStyleTrainer.applyPrediction(
+                    prediction,
+                    to: existingGrade,
+                    applyBeautyBody: applyBeautyBody
+                )
+                if preserveGeometry {
+                    updated.crop = existingGrade.crop
+                    updated.cropAspect = existingGrade.cropAspect
+                    updated.rotationQuarterTurns = existingGrade.rotationQuarterTurns
+                    if !applyBeautyBody {
+                        updated.liquify = existingGrade.liquify
+                    }
+                }
+
+                self.photoGradesByClipID[item.id] = updated
+                if item.id == self.selectedClipID && self.activeAssetType == .photo {
+                    self.photoGrade = updated
+                    activePhotoTouched = true
+                }
+                self.aiGovernance.noteAIRecommendationApplied(clipID: item.id, grade: updated)
+                succeeded += 1
+
+                if thermalThrottleNs > 0 {
+                    try? await Task.sleep(nanoseconds: thermalThrottleNs)
+                } else if index % 4 == 3 {
+                    await Task.yield()
+                }
+            }
+
+            let wasCancelled = Task.isCancelled
+            self.isBatchAIRetouching = false
+            self.batchAIRetouchTask = nil
+            self.batchAIRetouchStatusText = ""
+
+            if activePhotoTouched {
+                self.refreshPhotoPreview()
+            }
+            if succeeded > 0 {
+                self.persistActiveProject()
+                let modelLabel = explicitModel?.name ?? "自动匹配风格"
+                let summary = wasCancelled
+                    ? "已取消：已完成 \(succeeded)/\(targets.count) 张 AI 修图"
+                    : "已完成 \(succeeded) 张照片 AI 修图（\(modelLabel)）"
+                self.batchAIRetouchCompletedSummary = summary
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                self.showToast(summary)
+            }
+        }
+    }
+
+    private nonisolated static func computeFastLumaHistogram64(from cgImage: CGImage?) -> [Float] {
+        guard let cgImage else { return [] }
+        let size = 64
+        var pixels = [UInt8](repeating: 0, count: size * size)
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: size,
+            height: size,
+            bitsPerComponent: 8,
+            bytesPerRow: size,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else {
+            return []
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: size, height: size))
+        var bins = [Float](repeating: 0, count: 64)
+        let invTotal = 1.0 / Float(size * size)
+        for v in pixels {
+            bins[Int(v >> 2)] += invTotal
+        }
+        return bins
     }
 
     public func cancelSmartEnhance() {

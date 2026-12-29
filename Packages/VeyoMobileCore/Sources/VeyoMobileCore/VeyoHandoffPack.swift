@@ -4,7 +4,7 @@ import Foundation
 /// and imported into Veyo Desktop via AirDrop + Finder double-click.
 /// Contains only file fingerprints, ratings, and non-destructive grading parameters — never original media.
 public struct VeyoHandoffPack: Codable, Equatable, Sendable {
-    public static let currentSchemaVersion: Int = 2
+    public static let currentSchemaVersion: Int = 3
     public static let fileExtension: String = "veyopack"
 
     public var schemaVersion: Int
@@ -344,9 +344,17 @@ public struct HandoffPhotoGrade: Codable, Equatable, Sendable {
     public var maskCount: Int
     public var liquify: PhotoLiquifySettings? = nil
     public var aiDenoise: PhotoAIDenoiseSettings? = nil
+    public var aiStyleModelID: String? = nil
 
     public static func from(_ settings: PhotoGradeSettings) -> HandoffPhotoGrade {
         let activeMaskCount = settings.masks.filter { $0.isEnabled && !$0.adjustments.isDefault }.count
+        let styleID: String? = {
+            guard let presetID = settings.activePresetID, presetID.hasPrefix("personal-ai:") else {
+                return nil
+            }
+            let trimmed = String(presetID.dropFirst("personal-ai:".count))
+            return trimmed.isEmpty ? nil : trimmed
+        }()
         return HandoffPhotoGrade(
             exposure: settings.exposure,
             contrast: settings.contrast,
@@ -375,7 +383,8 @@ public struct HandoffPhotoGrade: Codable, Equatable, Sendable {
             pointColor: settings.pointColor.isDefault ? nil : .from(settings.pointColor),
             maskCount: activeMaskCount,
             liquify: settings.liquify.isDefault ? nil : settings.liquify,
-            aiDenoise: settings.aiDenoise.isDefault ? nil : settings.aiDenoise
+            aiDenoise: settings.aiDenoise.isDefault ? nil : settings.aiDenoise,
+            aiStyleModelID: styleID
         )
     }
 
@@ -434,6 +443,10 @@ public struct HandoffPhotoGrade: Codable, Equatable, Sendable {
         }
         if let syncedDenoise = aiDenoise {
             settings.aiDenoise = syncedDenoise
+        }
+        if let styleID = aiStyleModelID, !styleID.isEmpty {
+            settings.activePresetID = "personal-ai:\(styleID)"
+            settings.presetIntensity = 1.0
         }
         return settings
     }

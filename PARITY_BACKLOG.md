@@ -3,9 +3,9 @@
 > **同步原则**：算法与数据模型严格对齐 macOS（确保 Mac ↔ iPhone 局域网同步不丢参数），交互按 iPhone 竖屏单手触屏重新设计。对于手机算力能跑但小屏暂时放不下的功能，归入「暂缓 / 小屏待收纳」，优先对齐数据模型，后期再考虑折叠进二级菜单、长按菜单或浮层入口。
 
 - **macOS 基准路径**: `../veyo`
-- **上次已扫描 macOS Commit**: `680ce2b`
-- **上次扫描日期**: `2026-12-23`
-- **当前同步轮次**: `Round 2（已完成全量对齐至 macOS 680ce2b）`
+- **上次已扫描 macOS Commit**: `HEAD (P7–P9)`
+- **上次扫描日期**: `2026-12-29`
+- **当前同步轮次**: `Round 3（P7–P9 跨端风格模型互通、批量 AI 修图闭环与 LAN Sync v3+ 已双端齐平）`
 
 ---
 
@@ -24,6 +24,11 @@ _当前队列为空。_
 ---
 
 ## 3. 已同步（Synced）
+### Round 3（2026-12-29，P7–P9 双端齐平 + Windows 协议预留）
+- [x] **[P7] 跨端参数与个人风格权重互通（`VeyoHandoffPack` v3 + `.veyomodel.json` v2）** — 双端升级 `VeyoHandoffPack` 至 v3（兼容 v1/v2），`HandoffPhotoGrade` 新增 `aiStyleModelID` 并在 iOS `activePresetID = "personal-ai:<id>"` 与 macOS `EditSettings.aiStyleModelID` 之间无损双向映射；`PersonalStyleWeightPack` 升级至 v2（新增 `sourcePlatform` / `featureSchemaVersion`，兼容 v1），补齐确定性合并 `PersonalStyleModel.mergePersonalModels(local:incoming:)` 与 `PersonalStyleModelStore.mergeAndSave(remote:)`。
+- [x] **[P8] Imagen 风格批量 AI 修图闭环（Screening → 批量个人 AI 修图 → 批量 RAW 导出）** — 双端在 Screening 选片批量操作栏新增「AI修图 / 批量 AI 修图」入口与参数面板（自动匹配或指定个人风格模型、强度滑块、保留裁切与旋转、可选美颜美体偏好）、缩略图「AI已修 / AI」角标，以及完成后一键跳转批量导出（iOS 衔接高速 RAW 导出队列，macOS 衔接批量导出或进入精修微调）。
+- [x] **[P9] LAN Sync v3+ 个人风格模型自动/手动跨端同步** — 双端 `VeyoLANSyncProtocol` 新增 `"personalModels"` 能力声明、`.syncPersonalModels` 帧类型与 `personalModels: [PersonalStyleModel]?` 载荷；`LANSyncManager` 握手后自动静默合并个人风格模型，并在 `LANSyncSheetView` / `LANSyncSheet` 新增手动「同步风格模型」按钮。
+
 ### Round 2（2026-12-23，对齐至 macOS `680ce2b`）
 - [x] **[P-005] GPU Metal 非破坏性液化引擎 + 512 高分辨率合照网格 + AI 美颜曲线对齐 + 聚焦跟随切换** — Mobile `232882e` → `fe36918` → `b3149cd`（对齐 macOS `26a3798` / `87a5d07` / `ba85f12` / `680ce2b`；两端采用同一套 `LiquifyMetalUniforms`、自适应 `512×512` 小人脸网格与新版美颜力度曲线，确保局域网同步参数后出图 1:1 一致，并支持聚焦微调时切换人物自动跟随）
 - [x] **[P-006] 局域网同步协议 VSP v3（持久化流 + UDP 信标 + 分块传输）** — Mobile `77dd356`（对齐 macOS `d744528`）

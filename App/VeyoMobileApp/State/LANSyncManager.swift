@@ -48,6 +48,7 @@ final class MobileLANSyncManager: ObservableObject {
 
     var onProjectsDidUpdate: (() -> Void)?
     var onPresetsDidUpdate: (() -> Void)?
+    var onPersonalModelsDidUpdate: (() -> Void)?
 
     private static let rememberedPeersKey = "com.veyo.mobile.lansync.rememberedPeers.v3"
 
@@ -62,6 +63,7 @@ final class MobileLANSyncManager: ObservableObject {
     private var presenceTask: Task<Void, Never>?
     private var suppressAutoPushUntil: Date = .distantPast
     private var presetSyncedPeerIDs: Set<String> = []
+    private var personalModelSyncedPeerIDs: Set<String> = []
     private var activeMediaTransferCount: Int = 0
 
     private var activeSessions: [String: LANSyncV3Session] = [:]
@@ -386,6 +388,7 @@ final class MobileLANSyncManager: ObservableObject {
             let removedSet = Set(removedIDs)
             discoveredPeers.removeAll { removedSet.contains($0.id) }
             presetSyncedPeerIDs.subtract(removedSet)
+            personalModelSyncedPeerIDs.subtract(removedSet)
             for id in removedIDs {
                 if let session = activeSessions.removeValue(forKey: id) {
                     Task { await session.close() }
@@ -830,6 +833,43 @@ final class MobileLANSyncManager: ObservableObject {
                         )
                         try await LANSyncFramer.send(header: reply, over: connection)
 
+                    case .syncPersonalModels:
+                        do {
+                            let incoming = header.personalModels ?? []
+                            let store = PersonalStyleModelStore()
+                            let result = try store.mergeAndSave(remote: incoming)
+                            self.onPersonalModelsDidUpdate?()
+                            let msg = "风格模型已合并：共 \(result.mergedModels.count) 个（新增 \(result.addedCount)、更新 \(result.updatedCount)）"
+                            if result.addedCount > 0 || result.updatedCount > 0 {
+                                self.statusMessage = msg
+                            }
+                            let reply = LANSyncFrameHeader(
+                                version: negotiatedVersion,
+                                kind: .syncPersonalModels,
+                                deviceID: self.deviceID,
+                                deviceName: self.deviceName,
+                                platform: .iOS,
+                                personalModels: result.mergedModels,
+                                message: msg,
+                                requestID: header.requestID,
+                                sessionID: header.sessionID ?? activeSessionID
+                            )
+                            try await LANSyncFramer.send(header: reply, over: connection)
+                        } catch {
+                            let err = LANSyncFrameHeader(
+                                version: negotiatedVersion,
+                                kind: .error,
+                                deviceID: self.deviceID,
+                                deviceName: self.deviceName,
+                                platform: .iOS,
+                                message: "iPhone 保存个人风格模型失败：\(error.localizedDescription)",
+                                requestID: header.requestID,
+                                sessionID: header.sessionID ?? activeSessionID,
+                                errorCode: LANSyncErrorCode.ioError.rawValue
+                            )
+                            try await LANSyncFramer.send(header: err, over: connection)
+                        }
+
                     default:
                         if negotiatedVersion < VeyoLANSyncConstants.maxProtocolVersion {
                             break
@@ -837,7 +877,7 @@ final class MobileLANSyncManager: ObservableObject {
                     }
 
                     if negotiatedVersion < VeyoLANSyncConstants.maxProtocolVersion,
-                       header.kind != .hello && header.kind != .requestProjectPack && header.kind != .requestMediaFile && header.kind != .requestPreviewImage && header.kind != .projectPack && header.kind != .syncPresets {
+                       header.kind != .hello && header.kind != .requestProjectPack && header.kind != .requestMediaFile && header.kind != .requestPreviewImage && header.kind != .projectPack && header.kind != .syncPresets && header.kind != .syncPersonalModels {
                         break
                     }
                 }
@@ -951,6 +991,10 @@ final class MobileLANSyncManager: ObservableObject {
             if !presetSyncedPeerIDs.contains(peer.id) {
                 presetSyncedPeerIDs.insert(peer.id)
                 Task { await self.syncPresetsWithPeer(peer, silent: true) }
+            }
+            if !personalModelSyncedPeerIDs.contains(peer.id) {
+                personalModelSyncedPeerIDs.insert(peer.id)
+                Task { await self.syncPersonalModelsWithPeer(peer, silent: true) }
             }
         } catch {
             // Peer probe ignored
@@ -1815,6 +1859,50 @@ final class MobileLANSyncManager: ObservableObject {
         } catch {
             if !silent {
                 errorMessage = "预设同步失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func syncPersonalModelsWithPeer(_ peer: MobileLANSyncPeer, silent: Bool = false) async {
+        if !silent {
+            isSyncing = true
+            errorMessage = nil
+            statusMessage = "正在与 \(peer.name) 同步个人风格模型…"
+        }
+        defer {
+            if !silent { isSyncing = false }
+        }
+
+        do {
+            let store = PersonalStyleModelStore()
+            let localModels = store.loadAll()
+            let request = LANSyncFrameHeader(
+                version: peer.protocolVersion,
+                kind: .syncPersonalModels,
+                deviceID: deviceID,
+                deviceName: deviceName,
+                platform: .iOS,
+                personalModels: localModels,
+                requestID: UUID().uuidString
+            )
+            let (reply, _) = try await sendFrameExpectingSingleReply(request, to: peer)
+            if reply.kind == .syncPersonalModels {
+                let result = try store.mergeAndSave(remote: reply.personalModels ?? [])
+                onPersonalModelsDidUpdate?()
+                let hasChanges = result.addedCount > 0 || result.updatedCount > 0
+                if hasChanges || !silent {
+                    statusMessage = hasChanges
+                        ? "风格模型同步完成：共 \(result.mergedModels.count) 个（新增 \(result.addedCount)、更新 \(result.updatedCount)）"
+                        : "风格模型已是最新（共 \(result.mergedModels.count) 个）"
+                }
+            } else if reply.kind == .ack, !silent {
+                statusMessage = reply.message ?? "已完成风格模型同步"
+            } else if !silent {
+                errorMessage = reply.message ?? "对端暂不支持风格模型同步"
+            }
+        } catch {
+            if !silent {
+                errorMessage = "风格模型同步失败：\(error.localizedDescription)"
             }
         }
     }

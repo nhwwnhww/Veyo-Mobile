@@ -28,7 +28,8 @@ public enum VeyoLANSyncConstants {
         "chunkedMedia",
         "previewFallback",
         "resumeOffset",
-        "heartbeat"
+        "heartbeat",
+        "personalModels"
     ]
 
     public static func makeBonjourTXTRecord() -> NWTXTRecord {
@@ -213,6 +214,7 @@ public enum LANSyncFrameKind: String, Codable, Sendable {
     case requestPreviewImage
     case previewImageData
     case syncPresets
+    case syncPersonalModels
 }
 
 public struct LANSyncPhotoPreset: Codable, Identifiable, Equatable, Sendable {
@@ -255,6 +257,7 @@ public struct LANSyncFrameHeader: Codable, Sendable {
     public var filename: String?
     public var handoffPack: VeyoHandoffPack?
     public var presets: [LANSyncPhotoPreset]? = nil
+    public var personalModels: [PersonalStyleModel]? = nil
     public var message: String?
     public var payloadByteCount: Int
 
@@ -284,6 +287,7 @@ public struct LANSyncFrameHeader: Codable, Sendable {
         filename: String? = nil,
         handoffPack: VeyoHandoffPack? = nil,
         presets: [LANSyncPhotoPreset]? = nil,
+        personalModels: [PersonalStyleModel]? = nil,
         message: String? = nil,
         payloadByteCount: Int = 0,
         requestID: String? = nil,
@@ -310,6 +314,7 @@ public struct LANSyncFrameHeader: Codable, Sendable {
         self.filename = filename
         self.handoffPack = handoffPack
         self.presets = presets
+        self.personalModels = personalModels
         self.message = message
         self.payloadByteCount = payloadByteCount
         self.requestID = requestID

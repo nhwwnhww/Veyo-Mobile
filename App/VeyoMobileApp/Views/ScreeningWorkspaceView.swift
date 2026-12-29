@@ -168,6 +168,7 @@ private struct PhotoScreeningDeckView: View {
     @State private var selectedBatchIDs: Set<UUID> = []
     @State private var isGridMultiSelectActive: Bool = false
     @State private var isShowingBatchDeleteDialog: Bool = false
+    @State private var isShowingBatchAIRetouchSheet: Bool = false
 
     private var displayedItems: [MediaBinItem] {
         onlyRatedFilter ? items.filter { $0.rating > 0 } : items
@@ -334,19 +335,33 @@ private struct PhotoScreeningDeckView: View {
                                             }
                                         }
 
-                                        if item.rating > 0 {
-                                            HStack(spacing: 2) {
-                                                Image(systemName: "star.fill")
-                                                    .font(.system(size: 8))
-                                                Text("\(item.rating)")
-                                                    .font(.system(size: 9, weight: .bold).monospacedDigit())
+                                        HStack(spacing: 4) {
+                                            if viewModel.isPhotoAIRetouched(id: item.id) {
+                                                HStack(spacing: 2) {
+                                                    Image(systemName: "sparkles")
+                                                        .font(.system(size: 8, weight: .semibold))
+                                                    Text("AI已修")
+                                                        .font(.system(size: 8.5, weight: .bold))
+                                                }
+                                                .foregroundStyle(VeyoTheme.onAccent)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 2)
+                                                .background(VeyoTheme.accent.opacity(0.92), in: Capsule())
                                             }
-                                            .foregroundStyle(VeyoTheme.ratingStar)
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 2)
-                                            .background(Color.black.opacity(0.68), in: Capsule())
-                                            .padding(5)
+                                            if item.rating > 0 {
+                                                HStack(spacing: 2) {
+                                                    Image(systemName: "star.fill")
+                                                        .font(.system(size: 8))
+                                                    Text("\(item.rating)")
+                                                        .font(.system(size: 9, weight: .bold).monospacedDigit())
+                                                }
+                                                .foregroundStyle(VeyoTheme.ratingStar)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 2)
+                                                .background(Color.black.opacity(0.68), in: Capsule())
+                                            }
                                         }
+                                        .padding(5)
                                     }
                                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                     .overlay(
@@ -583,6 +598,21 @@ private struct PhotoScreeningDeckView: View {
         } message: {
             Text("将对已选择的 \(selectedBatchIDs.count) 张照片执行批量移除或彻底删除原文件。")
         }
+        .sheet(isPresented: $isShowingBatchAIRetouchSheet) {
+            BatchAIRetouchSheetView(
+                viewModel: viewModel,
+                targetItemIDs: selectedBatchIDs,
+                onGoToBatchExport: {
+                    isShowingBatchAIRetouchSheet = false
+                    selectedBatchIDs.removeAll()
+                    isGridMultiSelectActive = false
+                    viewModel.dismissBatchAIRetouchSummary()
+                    viewModel.switchTab(to: .export)
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
     }
 
     private func toggleBatchSelection(for id: UUID) {
@@ -659,11 +689,26 @@ private struct PhotoScreeningDeckView: View {
                 Label("保留", systemImage: "checkmark.circle.fill")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(VeyoTheme.onAccent)
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 6)
                     .background(VeyoTheme.accent, in: Capsule())
             }
             .buttonStyle(.plain)
+
+            // P8 Batch Personal Style AI Retouch
+            Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                isShowingBatchAIRetouchSheet = true
+            } label: {
+                Label("AI修图", systemImage: "sparkles")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(Color.purple.opacity(0.88), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(viewModel.isBatchAIRetouching)
 
             // Batch Delete (2-tier confirmation)
             Button {
@@ -1887,5 +1932,227 @@ private struct VideoScreeningDeckView: View {
         let mins = Int(safe) / 60
         let rem = safe - Double(mins * 60)
         return String(format: "%02d:%04.1f", mins, rem)
+    }
+}
+
+// MARK: - P8 Batch AI Retouching Sheet (iOS)
+
+private struct BatchAIRetouchSheetView: View {
+    @Bindable var viewModel: DarkroomViewModel
+    let targetItemIDs: Set<UUID>
+    let onGoToBatchExport: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedModelID: UUID? = nil // nil = 自动匹配最佳个人风格
+    @State private var intensity: Double = 1.0
+    @State private var preserveGeometry: Bool = true
+    @State private var applyBeautyBody: Bool = false
+
+    private var models: [PersonalStyleModel] {
+        viewModel.aiGovernance.personalModels
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "sparkles")
+                            .font(.title3)
+                            .foregroundStyle(Color.purple)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("批量个人 AI 修图（\(targetItemIDs.count) 张照片）")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(VeyoTheme.textPrimary)
+                            Text("结合端侧个人风格模型对选片结果批量初修，完成后可一键进入批量 RAW 出图。")
+                                .font(.caption2)
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12))
+
+                    if models.isEmpty {
+                        VStack(spacing: 10) {
+                            Image(systemName: "wand.and.stars")
+                                .font(.title2)
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                            Text("暂无已训练的个人风格模型")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(VeyoTheme.textPrimary)
+                            Text("请先在「AI 风格中心」用你的修图记录训练模型，或通过局域网同步从 Mac 拉取风格权重。")
+                                .font(.caption)
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                                .multilineTextAlignment(.center)
+                            Button {
+                                dismiss()
+                                viewModel.isPersonalStyleSheetPresented = true
+                            } label: {
+                                Label("前往 AI 风格中心", systemImage: "sparkles.rectangle.stack")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(VeyoTheme.accent)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(20)
+                        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12))
+                    } else {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("选择风格模型")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(VeyoTheme.textSecondary)
+
+                            modelOptionRow(
+                                title: "自动匹配最佳个人风格",
+                                subtitle: "根据每张照片的曝光、时段与场景自动选择最契合的个人模型",
+                                isSelected: selectedModelID == nil
+                            ) {
+                                selectedModelID = nil
+                            }
+
+                            ForEach(models) { model in
+                                modelOptionRow(
+                                    title: model.name,
+                                    subtitle: "v\(model.version) · \(model.sampleCount) 样本 · \(model.origin.displayName)",
+                                    isSelected: selectedModelID == model.id
+                                ) {
+                                    selectedModelID = model.id
+                                }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text("风格强度")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(VeyoTheme.textPrimary)
+                                Spacer()
+                                Text("\(Int((intensity * 100).rounded()))%")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(VeyoTheme.accent)
+                            }
+                            Slider(value: $intensity, in: 0.2...1.0, step: 0.05)
+                                .tint(VeyoTheme.accent)
+
+                            Toggle("保留已有裁切与旋转", isOn: $preserveGeometry)
+                                .font(.caption)
+                                .tint(VeyoTheme.accent)
+
+                            Toggle("同步应用人像美颜 / 美体偏好", isOn: $applyBeautyBody)
+                                .font(.caption)
+                                .tint(VeyoTheme.accent)
+                        }
+                        .padding(12)
+                        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12))
+
+                        if viewModel.isBatchAIRetouching {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text(viewModel.batchAIRetouchStatusText)
+                                        .font(.caption)
+                                        .foregroundStyle(VeyoTheme.textPrimary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text("\(viewModel.batchAIRetouchCurrentIndex)/\(viewModel.batchAIRetouchTotalCount)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(VeyoTheme.accent)
+                                }
+                                ProgressView(value: viewModel.batchAIRetouchOverallProgress)
+                                    .tint(Color.purple)
+                            }
+                            .padding(12)
+                            .background(Color.purple.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                        } else if let summary = viewModel.batchAIRetouchCompletedSummary {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(.green)
+                                    Text(summary)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(VeyoTheme.textPrimary)
+                                }
+                                Button {
+                                    onGoToBatchExport()
+                                } label: {
+                                    Label("去批量导出（RAW 高速出图）", systemImage: "square.and.arrow.up.on.square.fill")
+                                        .font(.subheadline.weight(.semibold))
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.green)
+                            }
+                            .padding(12)
+                            .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                        }
+
+                        HStack(spacing: 10) {
+                            if viewModel.isBatchAIRetouching {
+                                Button("取消", role: .destructive) {
+                                    viewModel.cancelBatchAIRetouch()
+                                }
+                                .buttonStyle(.bordered)
+                                .frame(maxWidth: .infinity)
+                            } else {
+                                Button {
+                                    viewModel.runBatchPersonalStyleRetouch(
+                                        itemIDs: targetItemIDs,
+                                        modelID: selectedModelID,
+                                        intensity: intensity,
+                                        preserveGeometry: preserveGeometry,
+                                        applyBeautyBody: applyBeautyBody
+                                    )
+                                } label: {
+                                    Label("开始批量 AI 修图", systemImage: "sparkles")
+                                        .font(.subheadline.weight(.semibold))
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(Color.purple)
+                            }
+                        }
+                    }
+                }
+                .padding(16)
+            }
+            .background(VeyoTheme.canvas.ignoresSafeArea())
+            .navigationTitle("批量 AI 修图")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func modelOptionRow(title: String, subtitle: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(isSelected ? Color.purple : VeyoTheme.textMuted)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                        .lineLimit(2)
+                }
+                Spacer()
+            }
+            .padding(10)
+            .background(isSelected ? Color.purple.opacity(0.14) : VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(isSelected ? Color.purple.opacity(0.6) : VeyoTheme.border, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
     }
 }

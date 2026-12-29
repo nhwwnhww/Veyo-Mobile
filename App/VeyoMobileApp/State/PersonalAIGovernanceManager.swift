@@ -653,6 +653,17 @@ public final class PersonalAIGovernanceManager {
         return imported
     }
 
+    public func reloadPersonalModels() {
+        personalModels = modelStore.loadAll()
+    }
+
+    @discardableResult
+    public func mergePersonalModelsFromLAN(remote: [PersonalStyleModel]) throws -> PersonalStyleModelMergeResult {
+        let result = try modelStore.mergeAndSave(remote: remote)
+        personalModels = result.mergedModels
+        return result
+    }
+
     public func uploadWeightPackToConfiguredEndpoint(modelID: UUID, asBaseModel: Bool) async -> String {
         guard policy.canUpload(scope: .cloudWeightSync) else {
             return "未开启「个人模型权重云端同步」授权，已阻止上传。"

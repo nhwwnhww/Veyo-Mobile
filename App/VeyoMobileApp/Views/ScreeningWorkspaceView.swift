@@ -2056,7 +2056,7 @@ private struct BatchAIRetouchSheetView: View {
             ForEach(models) { model in
                 modelOptionRow(
                     title: model.name,
-                    subtitle: "v\(model.version) · \(model.sampleCount) 样本 · \(model.origin.displayName)",
+                    subtitle: "v\(model.version) · \(model.sampleCount) 样本 · \(model.origin.displayBadge)",
                     isSelected: selectedModelID == model.id
                 ) {
                     selectedModelID = model.id

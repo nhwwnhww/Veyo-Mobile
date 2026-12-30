@@ -47,6 +47,12 @@ private struct AlbumSendableImageBox: @unchecked Sendable {
     let image: UIImage?
 }
 
+private struct LocalPreviewSession: Identifiable {
+    let id = UUID()
+    let items: [AlbumPreviewItem]
+    let initialIndex: Int
+}
+
 /// `@MainActor` Observable store so `PHCachingImageManager` callbacks stay 100% Swift 6 strict-concurrency safe.
 @Observable
 @MainActor
@@ -141,7 +147,7 @@ struct DJIMediaAlbumView: View {
     @State private var isPasswordVisible: Bool = false
     @State private var isImportingLocal: Bool = false
     @State private var localStore = LocalPhotosAlbumStore()
-    @State private var quickTrimSource: QuickVideoTrimSource?
+    @State private var localPreviewSession: LocalPreviewSession?
 
     private let gridColumns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
 
@@ -192,12 +198,16 @@ struct DJIMediaAlbumView: View {
                 Task { await localStore.loadLibrary() }
             }
         }
-        .fullScreenCover(item: $quickTrimSource) { source in
-            QuickVideoHighlightTrimSheet(source: source, viewModel: viewModel) { didMutate in
-                if didMutate {
+        .fullScreenCover(item: $localPreviewSession) { session in
+            AlbumMediaPreviewSheet(
+                items: session.items,
+                initialIndex: session.initialIndex,
+                selectedIDs: $selectedLocalIDs,
+                viewModel: viewModel,
+                onLibraryMutated: {
                     Task { await localStore.loadLibrary() }
                 }
-            }
+            )
         }
     }
 
@@ -538,97 +548,109 @@ struct DJIMediaAlbumView: View {
         let isSelected = selectedDeviceIDs.contains(item.id)
         let thumb = wifi.thumbnailCache[item.id]
 
-        return Button {
-            if !isSelectionMode {
-                isSelectionMode = true
-            }
-            if isSelected {
-                selectedDeviceIDs.remove(item.id)
-            } else {
-                selectedDeviceIDs.insert(item.id)
-            }
-        } label: {
-            Color.white.opacity(0.06)
-                .aspectRatio(1, contentMode: .fit)
-                .overlay {
-                    if let thumb {
-                        Image(uiImage: thumb)
-                            .resizable()
-                            .scaledToFill()
-                    } else {
-                        VStack(spacing: 4) {
-                            Image(systemName: item.mediaType == .video ? "video.fill" : "camera.fill")
-                                .font(.title3)
-                                .foregroundStyle(VeyoTheme.textMuted)
-                            Text(item.filename)
-                                .font(.system(size: 8))
-                                .foregroundStyle(VeyoTheme.textMuted)
-                                .lineLimit(1)
-                                .padding(.horizontal, 4)
-                        }
-                    }
-                }
-                .overlay(alignment: .bottomLeading) {
-                    LinearGradient(
-                        colors: [.clear, .black.opacity(0.68)],
-                        startPoint: .center,
-                        endPoint: .bottom
-                    )
-                    .allowsHitTesting(false)
-                    HStack(spacing: 4) {
+        return Color.white.opacity(0.06)
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                if let thumb {
+                    Image(uiImage: thumb)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    VStack(spacing: 4) {
                         Image(systemName: item.mediaType == .video ? "video.fill" : "camera.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                        if let dur = item.formattedDuration {
-                            Text(dur)
-                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                        } else if item.mediaType == .dngRaw {
-                            Text("DNG")
-                                .font(.system(size: 10, weight: .bold))
-                        }
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.bottom, 5)
-                }
-                .overlay(alignment: .topLeading) {
-                    HStack(spacing: 3) {
-                        if let colorBadge = item.colorProfileHint.badgeLabel {
-                            Text(colorBadge)
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Color.black.opacity(0.55), in: Capsule())
-                        }
-                        if !item.highlightTimestamps.isEmpty {
-                            Text("★\(item.highlightTimestamps.count)")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(VeyoTheme.ratingStar)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Color.black.opacity(0.55), in: Capsule())
-                        }
-                    }
-                    .padding(5)
-                }
-                .overlay(alignment: .topTrailing) {
-                    if isSelectionMode || isSelected {
-                        selectionBadge(isSelected: isSelected)
-                            .padding(6)
+                            .font(.title3)
+                            .foregroundStyle(VeyoTheme.textMuted)
+                        Text(item.filename)
+                            .font(.system(size: 8))
+                            .foregroundStyle(VeyoTheme.textMuted)
+                            .lineLimit(1)
+                            .padding(.horizontal, 4)
                     }
                 }
-                .clipped()
-                .overlay {
+            }
+            .overlay {
+                LinearGradient(
+                    colors: [.clear, .black.opacity(0.68)],
+                    startPoint: .center,
+                    endPoint: .bottom
+                )
+                .allowsHitTesting(false)
+            }
+            .overlay(alignment: .bottomLeading) {
+                HStack(spacing: 4) {
+                    Image(systemName: item.mediaType == .video ? "video.fill" : "camera.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                    if let dur = item.formattedDuration {
+                        Text(dur)
+                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    } else if item.mediaType == .dngRaw {
+                        Text("DNG")
+                            .font(.system(size: 10, weight: .bold))
+                    }
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 6)
+                .padding(.bottom, 5)
+            }
+            .overlay(alignment: .topLeading) {
+                HStack(spacing: 3) {
+                    if let colorBadge = item.colorProfileHint.badgeLabel {
+                        Text(colorBadge)
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.black.opacity(0.55), in: Capsule())
+                    }
+                    if !item.highlightTimestamps.isEmpty {
+                        Text("★\(item.highlightTimestamps.count)")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(VeyoTheme.ratingStar)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.black.opacity(0.55), in: Capsule())
+                    }
+                }
+                .padding(5)
+            }
+            .overlay(alignment: .topTrailing) {
+                if isSelectionMode || isSelected {
+                    selectionBadge(isSelected: isSelected)
+                        .padding(6)
+                }
+            }
+            .clipped()
+            .overlay {
+                if isSelected {
+                    Rectangle()
+                        .stroke(VeyoTheme.accent, lineWidth: 2.5)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if isSelectionMode {
                     if isSelected {
-                        Rectangle()
-                            .stroke(VeyoTheme.accent, lineWidth: 2.5)
+                        selectedDeviceIDs.remove(item.id)
+                    } else {
+                        selectedDeviceIDs.insert(item.id)
+                    }
+                } else {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        isSelectionMode = true
+                        selectedDeviceIDs.insert(item.id)
                     }
                 }
-        }
-        .buttonStyle(.plain)
-        .onAppear {
-            wifi.loadThumbnailIfNeeded(for: item)
-        }
+            }
+            .onLongPressGesture(minimumDuration: 0.35, maximumDistance: 16) {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isSelectionMode = true
+                    selectedDeviceIDs.insert(item.id)
+                }
+            }
+            .onAppear {
+                wifi.loadThumbnailIfNeeded(for: item)
+            }
     }
 
     // MARK: - Local Photos Library 3-Column Date-Grouped Grid
@@ -720,81 +742,100 @@ struct DJIMediaAlbumView: View {
         let isSelected = selectedLocalIDs.contains(item.id)
         let thumb = localStore.thumbnails[item.id]
 
-        return Button {
-            if !isSelectionMode && item.isVideo {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                quickTrimSource = .photoLibrary(localIdentifier: item.id, filename: nil)
-                return
-            }
-            if !isSelectionMode {
-                isSelectionMode = true
-            }
-            if isSelected {
-                selectedLocalIDs.remove(item.id)
-            } else {
-                selectedLocalIDs.insert(item.id)
-            }
-        } label: {
-            Color.white.opacity(0.06)
-                .aspectRatio(1, contentMode: .fit)
-                .overlay {
-                    if let thumb {
-                        Image(uiImage: thumb)
-                            .resizable()
-                            .scaledToFill()
-                    } else {
-                        Image(systemName: item.isVideo ? "video.fill" : "camera.fill")
-                            .font(.body)
-                            .foregroundStyle(VeyoTheme.textMuted)
-                    }
+        return Color.white.opacity(0.06)
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                if let thumb {
+                    Image(uiImage: thumb)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Image(systemName: item.isVideo ? "video.fill" : "camera.fill")
+                        .font(.body)
+                        .foregroundStyle(VeyoTheme.textMuted)
                 }
-                .overlay(alignment: .bottomLeading) {
-                    LinearGradient(
-                        colors: [.clear, .black.opacity(0.62)],
-                        startPoint: .center,
-                        endPoint: .bottom
-                    )
-                    .allowsHitTesting(false)
-                    HStack(spacing: 4) {
-                        Image(systemName: item.isVideo ? "video.fill" : "camera.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                        if let dur = item.formattedDuration {
-                            Text(dur)
-                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                        } else if item.isRAW {
-                            Text("RAW")
-                                .font(.system(size: 10, weight: .bold))
-                        }
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.bottom, 5)
-                }
-                .overlay(alignment: .topTrailing) {
-                    if isSelectionMode || isSelected {
-                        selectionBadge(isSelected: isSelected)
-                            .padding(6)
-                    } else if item.isVideo {
-                        Image(systemName: "scissors")
+            }
+            .overlay {
+                LinearGradient(
+                    colors: [.clear, .black.opacity(0.62)],
+                    startPoint: .center,
+                    endPoint: .bottom
+                )
+                .allowsHitTesting(false)
+            }
+            .overlay(alignment: .bottomLeading) {
+                HStack(spacing: 4) {
+                    Image(systemName: item.isVideo ? "video.fill" : "camera.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                    if let dur = item.formattedDuration {
+                        Text(dur)
+                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    } else if item.isRAW {
+                        Text("RAW")
                             .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(5)
-                            .background(Color.black.opacity(0.55), in: Circle())
-                            .padding(5)
                     }
                 }
-                .clipped()
-                .overlay {
+                .foregroundStyle(.white)
+                .padding(.horizontal, 6)
+                .padding(.bottom, 5)
+            }
+            .overlay(alignment: .topTrailing) {
+                if isSelectionMode || isSelected {
+                    selectionBadge(isSelected: isSelected)
+                        .padding(6)
+                } else if item.isVideo {
+                    Image(systemName: "scissors")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(5)
+                        .background(Color.black.opacity(0.55), in: Circle())
+                        .padding(5)
+                }
+            }
+            .clipped()
+            .overlay {
+                if isSelected {
+                    Rectangle()
+                        .stroke(VeyoTheme.accent, lineWidth: 2.5)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if isSelectionMode {
                     if isSelected {
-                        Rectangle()
-                            .stroke(VeyoTheme.accent, lineWidth: 2.5)
+                        selectedLocalIDs.remove(item.id)
+                    } else {
+                        selectedLocalIDs.insert(item.id)
                     }
+                } else {
+                    openLocalPreview(for: item)
                 }
+            }
+            .onLongPressGesture(minimumDuration: 0.35, maximumDistance: 16) {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isSelectionMode = true
+                    selectedLocalIDs.insert(item.id)
+                }
+            }
+            .onAppear {
+                localStore.requestThumbnailIfNeeded(for: item.id)
+            }
+    }
+
+    private func openLocalPreview(for tappedItem: LocalAlbumAssetItem) {
+        let ordered = localSections.flatMap(\.items)
+        let previewItems = ordered.map {
+            AlbumPreviewItem(
+                id: $0.id,
+                isVideo: $0.isVideo,
+                durationSeconds: $0.durationSeconds,
+                captureDate: $0.captureDate,
+                filename: nil
+            )
         }
-        .buttonStyle(.plain)
-        .onAppear {
-            localStore.requestThumbnailIfNeeded(for: item.id)
-        }
+        let idx = previewItems.firstIndex(where: { $0.id == tappedItem.id }) ?? 0
+        localPreviewSession = LocalPreviewSession(items: previewItems, initialIndex: idx)
     }
 
     // MARK: - Shared Mimo Chrome (Floating White Date Capsule + Selection Badge + Bottom Bar)

@@ -560,7 +560,23 @@ struct DarkroomRootView: View {
 
     @ViewBuilder
     private func developWorkspace(isLandscape: Bool, containerWidth: CGFloat) -> some View {
-        if isLandscape {
+        if viewModel.developExperienceMode == .beginner {
+            VStack(spacing: 8) {
+                beginnerVideoHeader
+                    .padding(.horizontal, 14)
+
+                viewportArea
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.horizontal, 12)
+
+                BeginnerVideoPlaybackBar(viewModel: viewModel)
+                    .padding(.horizontal, 12)
+
+                BeginnerVideoDevelopDeckView(viewModel: viewModel)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 6)
+            }
+        } else if isLandscape {
             DevelopLandscapeStudioShell(
                 containerWidth: containerWidth,
                 activeToolID: videoLandscapeDeckMode.rawValue,
@@ -608,6 +624,53 @@ struct DarkroomRootView: View {
                 videoGradingControlsDeck(forceExpanded: false, isLandscapeInspector: false)
                     .padding(.horizontal, 12)
                     .padding(.bottom, 6)
+            }
+        }
+    }
+
+    private var beginnerVideoHeader: some View {
+        HStack(spacing: 8) {
+            Button {
+                viewModel.switchTab(to: .mediaBin)
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(VeyoTheme.textSecondary)
+                    .frame(width: 28, height: 28)
+                    .background(VeyoTheme.controlSurface, in: Circle())
+            }
+            .buttonStyle(.plain)
+
+            DevelopModeSwitchPill(
+                mode: viewModel.developExperienceMode,
+                isCompact: true
+            ) { mode in
+                viewModel.setDevelopExperienceMode(mode)
+            }
+
+            Spacer(minLength: 4)
+
+            if let posText = viewModel.currentMediaPositionText {
+                Text(posText)
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(VeyoTheme.textSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(VeyoTheme.controlSurface, in: Capsule())
+            }
+
+            if viewModel.canExport {
+                Button {
+                    viewModel.prepareExportSheet()
+                } label: {
+                    Text("导出")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(VeyoTheme.onAccent)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(VeyoTheme.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
             }
         }
     }
@@ -739,6 +802,13 @@ struct DarkroomRootView: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(VeyoTheme.controlSurface, in: Capsule())
+            }
+
+            DevelopModeSwitchPill(
+                mode: viewModel.developExperienceMode,
+                isCompact: true
+            ) { mode in
+                viewModel.setDevelopExperienceMode(mode)
             }
 
             Text(meta.filename)
@@ -973,7 +1043,7 @@ struct DarkroomRootView: View {
                     .allowsHitTesting(false)
                 }
 
-                if viewModel.isVideoHistogramVisible {
+                if viewModel.developExperienceMode != .beginner && viewModel.isVideoHistogramVisible {
                     FloatingPhotoHistogramOverlay(
                         histogram: viewModel.activeVideoRGBHistogram,
                         showShadowClipping: false,
@@ -988,30 +1058,32 @@ struct DarkroomRootView: View {
                     Spacer()
                     HStack(spacing: 8) {
                         Spacer()
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                viewModel.toggleVideoHistogram()
-                            }
-                        } label: {
-                            Image(systemName: "chart.bar.xaxis")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(viewModel.isVideoHistogramVisible ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
-                                .frame(width: 32, height: 32)
-                                .background(
-                                    viewModel.isVideoHistogramVisible
-                                        ? VeyoTheme.accent
-                                        : VeyoTheme.surface.opacity(0.88),
-                                    in: Circle()
-                                )
-                                .overlay(
-                                    Circle().stroke(
-                                        viewModel.isVideoHistogramVisible ? VeyoTheme.accent : VeyoTheme.border,
-                                        lineWidth: 1
+                        if viewModel.developExperienceMode != .beginner {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    viewModel.toggleVideoHistogram()
+                                }
+                            } label: {
+                                Image(systemName: "chart.bar.xaxis")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(viewModel.isVideoHistogramVisible ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                                    .frame(width: 32, height: 32)
+                                    .background(
+                                        viewModel.isVideoHistogramVisible
+                                            ? VeyoTheme.accent
+                                            : VeyoTheme.surface.opacity(0.88),
+                                        in: Circle()
                                     )
-                                )
+                                    .overlay(
+                                        Circle().stroke(
+                                            viewModel.isVideoHistogramVisible ? VeyoTheme.accent : VeyoTheme.border,
+                                            lineWidth: 1
+                                        )
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(viewModel.isVideoHistogramVisible ? "隐藏直方图" : "显示直方图")
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(viewModel.isVideoHistogramVisible ? "隐藏直方图" : "显示直方图")
 
                         Button {
                             viewModel.toggleBeforeAfter()

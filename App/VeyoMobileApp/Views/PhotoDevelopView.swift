@@ -67,10 +67,38 @@ struct PhotoDevelopView: View {
 
     var body: some View {
         let isEditingAvailable = viewModel.activeClipAvailability == .available && viewModel.activePhotoProxy != nil
+        let isBeginnerMode = viewModel.developExperienceMode == .beginner
         GeometryReader { geo in
             let isLandscape = geo.size.width > geo.size.height
             Group {
-                if isLandscape {
+                if isBeginnerMode {
+                    VStack(spacing: 8) {
+                        beginnerPhotoHeader
+                            .padding(.horizontal, 14)
+
+                        photoCanvas(isLandscape: false, isBeginnerMode: true)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .padding(.horizontal, 12)
+
+                        BeginnerPhotoDevelopDeckView(
+                            viewModel: viewModel,
+                            isEditingAvailable: isEditingAvailable,
+                            onOpenLiquify: { isShowingLiquifyStudio = true },
+                            onEnterCrop: {
+                                zoomScale = 1.0
+                                lastZoomScale = 1.0
+                                panOffset = .zero
+                                lastPanOffset = .zero
+                                viewModel.togglePhotoCropMode(true)
+                            },
+                            onLeaveCrop: {
+                                viewModel.togglePhotoCropMode(false)
+                            }
+                        )
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 6)
+                    }
+                } else if isLandscape {
                     DevelopLandscapeStudioShell(
                         containerWidth: geo.size.width,
                         activeToolID: activeDeckMode.rawValue,
@@ -159,7 +187,7 @@ struct PhotoDevelopView: View {
             boxSelectCurrentPoint = nil
         }
         .task(id: presetThumbTaskKey) {
-            guard activeDeckMode == .presets else { return }
+            guard activeDeckMode == .presets || viewModel.developExperienceMode == .beginner else { return }
             await viewModel.generatePresetThumbnailsForCurrentPhoto()
         }
         .alert("存为自定义预设", isPresented: $isShowingSavePresetAlert) {
@@ -199,6 +227,53 @@ struct PhotoDevelopView: View {
 
     // MARK: - Header
 
+    private var beginnerPhotoHeader: some View {
+        HStack(spacing: 8) {
+            Button {
+                viewModel.switchTab(to: .mediaBin)
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(VeyoTheme.textSecondary)
+                    .frame(width: 28, height: 28)
+                    .background(VeyoTheme.controlSurface, in: Circle())
+            }
+            .buttonStyle(.plain)
+
+            DevelopModeSwitchPill(
+                mode: viewModel.developExperienceMode,
+                isCompact: true
+            ) { mode in
+                viewModel.setDevelopExperienceMode(mode)
+            }
+
+            Spacer(minLength: 4)
+
+            if let posText = viewModel.currentMediaPositionText {
+                Text(posText)
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(VeyoTheme.textSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(VeyoTheme.controlSurface, in: Capsule())
+            }
+
+            if viewModel.canExport {
+                Button {
+                    viewModel.prepareExportSheet()
+                } label: {
+                    Text("导出")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(VeyoTheme.onAccent)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(VeyoTheme.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
     private func photoHeader(isLandscape: Bool) -> some View {
         HStack(spacing: 8) {
             Button {
@@ -211,6 +286,13 @@ struct PhotoDevelopView: View {
                     .background(VeyoTheme.controlSurface, in: Circle())
             }
             .buttonStyle(.plain)
+
+            DevelopModeSwitchPill(
+                mode: viewModel.developExperienceMode,
+                isCompact: true
+            ) { mode in
+                viewModel.setDevelopExperienceMode(mode)
+            }
 
             Text(viewModel.selectedMediaItem?.filename ?? "照片")
                 .font(.caption.weight(.medium))
@@ -416,7 +498,7 @@ struct PhotoDevelopView: View {
 
     // MARK: - Canvas (Zoom/Pan/Before-After + Interactive Rule-of-Thirds Crop)
 
-    private func photoCanvas(isLandscape: Bool) -> some View {
+    private func photoCanvas(isLandscape: Bool, isBeginnerMode: Bool = false) -> some View {
         ZStack {
             RoundedRectangle(cornerRadius: isLandscape ? 12 : 14, style: .continuous)
                 .fill(VeyoTheme.canvas)
@@ -692,28 +774,30 @@ struct PhotoDevelopView: View {
 
                             Spacer()
 
-                            Button {
-                                viewModel.togglePhotoHistogram()
-                            } label: {
-                                Image(systemName: "chart.bar.xaxis")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(viewModel.isPhotoHistogramVisible ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
-                                    .frame(width: 32, height: 32)
-                                    .background(
-                                        viewModel.isPhotoHistogramVisible
-                                            ? VeyoTheme.accent
-                                            : VeyoTheme.surface.opacity(0.88),
-                                        in: Circle()
-                                    )
-                                    .overlay(
-                                        Circle().stroke(
-                                            viewModel.isPhotoHistogramVisible ? VeyoTheme.accent : VeyoTheme.border,
-                                            lineWidth: 1
+                            if !isBeginnerMode {
+                                Button {
+                                    viewModel.togglePhotoHistogram()
+                                } label: {
+                                    Image(systemName: "chart.bar.xaxis")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(viewModel.isPhotoHistogramVisible ? VeyoTheme.onAccent : VeyoTheme.textPrimary)
+                                        .frame(width: 32, height: 32)
+                                        .background(
+                                            viewModel.isPhotoHistogramVisible
+                                                ? VeyoTheme.accent
+                                                : VeyoTheme.surface.opacity(0.88),
+                                            in: Circle()
                                         )
-                                    )
+                                        .overlay(
+                                            Circle().stroke(
+                                                viewModel.isPhotoHistogramVisible ? VeyoTheme.accent : VeyoTheme.border,
+                                                lineWidth: 1
+                                            )
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(viewModel.isPhotoHistogramVisible ? "隐藏直方图" : "显示直方图")
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(viewModel.isPhotoHistogramVisible ? "隐藏直方图" : "显示直方图")
 
                             Button {
                                 viewModel.toggleBeforeAfter()
@@ -754,7 +838,7 @@ struct PhotoDevelopView: View {
                     }
                     .padding(10)
 
-                    if viewModel.isPhotoHistogramVisible {
+                    if !isBeginnerMode && viewModel.isPhotoHistogramVisible {
                         FloatingPhotoHistogramOverlay(
                             histogram: viewModel.activePhotoRGBHistogram,
                             showShadowClipping: viewModel.showShadowClippingWarning,
@@ -1265,7 +1349,8 @@ struct PhotoDevelopView: View {
         let proxyKey = viewModel.activePhotoProxyClipID?.uuidString ?? "loading"
         let crop = viewModel.photoGrade.crop
         let userIDs = viewModel.activeUserPresets.map(\.id).joined(separator: ",")
-        return "\(activeDeckMode == .presets)|\(clipKey)|\(proxyKey)|\(viewModel.photoGrade.rotationQuarterTurns)|\(crop.x)|\(crop.y)|\(crop.width)|\(crop.height)|\(userIDs)"
+        let needsThumbs = activeDeckMode == .presets || viewModel.developExperienceMode == .beginner
+        return "\(needsThumbs)|\(clipKey)|\(proxyKey)|\(viewModel.photoGrade.rotationQuarterTurns)|\(crop.x)|\(crop.y)|\(crop.width)|\(crop.height)|\(userIDs)"
     }
 
     private func presetsToolbar(isLandscape: Bool) -> some View {

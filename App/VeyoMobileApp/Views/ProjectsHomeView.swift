@@ -534,6 +534,13 @@ struct ProjectsHomeView: View {
                 Text("微影")
                     .font(.title3.weight(.bold))
                     .foregroundStyle(VeyoTheme.textPrimary)
+
+                DevelopModeSwitchPill(
+                    mode: viewModel.developExperienceMode,
+                    isCompact: true
+                ) { mode in
+                    viewModel.setDevelopExperienceMode(mode)
+                }
             }
 
             Spacer(minLength: 4)

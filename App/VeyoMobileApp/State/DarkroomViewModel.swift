@@ -181,6 +181,13 @@ public final class DarkroomViewModel {
     public var whiteBalanceBoundaryWarning: PhotoWhiteBalanceBoundaryWarning? = nil
     public var activePhotoHistogram: [Float] = []
     public var isPhotoHistogramVisible: Bool = UserDefaults.standard.bool(forKey: "veyo.photo.histogramVisible")
+    public var developExperienceMode: DevelopExperienceMode = {
+        if let raw = UserDefaults.standard.string(forKey: DevelopExperienceMode.userDefaultsKey),
+           let mode = DevelopExperienceMode(rawValue: raw) {
+            return mode
+        }
+        return .colorist
+    }()
     public var activePhotoRGBHistogram: PhotoRGBHistogram = .empty
     public var showShadowClippingWarning: Bool = false
     public var showHighlightClippingWarning: Bool = false
@@ -3189,16 +3196,17 @@ public final class DarkroomViewModel {
             let nextGrade = gradesByClipID[item.id]
                 ?? MobileGradeConfiguration(inputProfile: opened.decoder.metadata.logProfileHint.suggestedInputProfile)
             grade = nextGrade
-            selectedVideoPointColorID = nextGrade.pointColor.swatches.first?.id
+            applyBeginnerAutoLogRestoreIfNeeded(showToastWhenRestored: true)
+            selectedVideoPointColorID = grade.pointColor.swatches.first?.id
             isSamplingVideoPointColor = false
             isVisualizingVideoPointColorRange = false
             videoSamplingPreviewImage = nil
             isBeforeAfterHeld = false
             resetVideoMaskInteractionState(clearTextures: true)
-            selectedVideoMaskID = nextGrade.masks.first?.id
+            selectedVideoMaskID = grade.masks.first?.id
 
             renderer?.updateOrientation(opened.decoder.orientation)
-            renderer?.updateGrade(nextGrade)
+            renderer?.updateGrade(grade)
             renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
             renderer?.updateVideoMaskOverlay(enabled: false, selectedMaskID: selectedVideoMaskID)
             renderer?.updateBypassGrading(false)
@@ -3292,16 +3300,17 @@ public final class DarkroomViewModel {
                     nextGrade = MobileGradeConfiguration(inputProfile: suggestedProfile)
                 }
                 grade = nextGrade
-                selectedVideoPointColorID = nextGrade.pointColor.swatches.first?.id
+                applyBeginnerAutoLogRestoreIfNeeded(showToastWhenRestored: true)
+                selectedVideoPointColorID = grade.pointColor.swatches.first?.id
                 isSamplingVideoPointColor = false
                 isVisualizingVideoPointColorRange = false
                 videoSamplingPreviewImage = nil
                 isBeforeAfterHeld = false
                 resetVideoMaskInteractionState(clearTextures: true)
-                selectedVideoMaskID = nextGrade.masks.first?.id
+                selectedVideoMaskID = grade.masks.first?.id
 
                 renderer?.updateOrientation(decoder.orientation)
-                renderer?.updateGrade(nextGrade)
+                renderer?.updateGrade(grade)
                 renderer?.updatePointColorVisualization(enabled: false, selectedIndex: -1)
                 renderer?.updateVideoMaskOverlay(enabled: false, selectedMaskID: selectedVideoMaskID)
                 renderer?.updateBypassGrading(false)
@@ -3854,6 +3863,81 @@ public final class DarkroomViewModel {
     public func commitVideoEffects() {
         if let selectedClipID { gradesByClipID[selectedClipID] = grade }
         persistActiveProject()
+    }
+
+    // MARK: - Dual Develop Experience Mode (调色师 / 萌新)
+
+    public func setDevelopExperienceMode(_ mode: DevelopExperienceMode) {
+        guard developExperienceMode != mode else { return }
+        developExperienceMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: DevelopExperienceMode.userDefaultsKey)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+
+        if mode == .beginner {
+            if isSamplingPointColor { setSamplingPointColor(false) }
+            if isSamplingWhiteBalance { cancelWhiteBalanceEyedropper(restoreSnapshot: true) }
+            if isVisualizingPointColorRange { toggleVisualizePointColorRange() }
+            if isEditingPhotoMasks { setPhotoMaskEditing(false) }
+            if isSamplingVideoPointColor { setSamplingVideoPointColor(false) }
+            if isDrawingVideoMaskBox { setDrawingVideoMaskBox(false) }
+            if isPaintingVideoMaskBrush { setPaintingVideoMaskBrush(false) }
+            applyBeginnerAutoLogRestoreIfNeeded(showToastWhenRestored: false)
+        }
+
+        showToast("已切换至「\(mode.fullTitle)」")
+    }
+
+    public func toggleDevelopExperienceMode() {
+        setDevelopExperienceMode(developExperienceMode.toggled)
+    }
+
+    /// In Beginner mode, automatically restores detected Log / HLG footage to Rec.709
+    /// when `inputProfile == .off` so beginners never face flat grey Log footage.
+    public func applyBeginnerAutoLogRestoreIfNeeded(showToastWhenRestored: Bool = true) {
+        guard developExperienceMode == .beginner,
+              activeAssetType == .video,
+              grade.inputProfile == .off,
+              let suggested = metadata?.logProfileHint.suggestedInputProfile,
+              suggested != .off else {
+            return
+        }
+        grade.inputProfile = suggested
+        if let selectedClipID {
+            gradesByClipID[selectedClipID] = grade
+        }
+        renderer?.updateGrade(grade)
+        schedulePersistActiveProject()
+        if showToastWhenRestored {
+            showToast("已自动还原 \(suggested.shortLabel) 色彩")
+        }
+    }
+
+    public func updateBeginnerVideoGrade(_ mutate: (inout MobileGradeConfiguration) -> Void) {
+        mutate(&grade)
+        if let selectedClipID {
+            gradesByClipID[selectedClipID] = grade
+        }
+        renderer?.updateGrade(grade)
+        schedulePersistActiveProject()
+    }
+
+    public func commitBeginnerVideoGrade() {
+        if let selectedClipID {
+            gradesByClipID[selectedClipID] = grade
+        }
+        persistActiveProject()
+    }
+
+    public func resetBeginnerVideoAdjustments() {
+        grade.basic.reset()
+        grade.effects.bloom = 0
+        grade.effects.grain = 0
+        if let selectedClipID {
+            gradesByClipID[selectedClipID] = grade
+        }
+        renderer?.updateGrade(grade)
+        persistActiveProject()
+        showToast("已重置画面微调")
     }
 
     public var videoAIDenoiseCoreMLSlotStatus: AIDenoiseCoreMLSlotStatus {
@@ -5221,6 +5305,26 @@ public final class DarkroomViewModel {
         }
         refreshPhotoPreview()
         schedulePersistActiveProject()
+    }
+
+    public func updateBeginnerPhotoGrade(_ mutate: (inout PhotoGradeSettings) -> Void) {
+        mutate(&photoGrade)
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+    }
+
+    public func resetBeginnerPhotoAdjustments() {
+        photoGrade.resetBasic()
+        photoGrade.bloom = 0
+        photoGrade.grain = 0
+        if let selectedClipID {
+            photoGradesByClipID[selectedClipID] = photoGrade
+        }
+        refreshPhotoPreview()
+        schedulePersistActiveProject()
+        showToast("已重置画面微调")
     }
 
     // MARK: - White Balance Eyedropper & Camera Presets

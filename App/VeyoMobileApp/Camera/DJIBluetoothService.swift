@@ -19,7 +19,9 @@ public struct DJIDiscoveredPeripheral: Identifiable, Equatable, Sendable {
 public final class DJIBluetoothService: NSObject {
     public var bluetoothState: CBManagerState = .unknown
     public var isScanning: Bool = false
+    public var isPassiveProximityWatchActive: Bool = false
     public var discoveredDevices: [DJIDiscoveredPeripheral] = []
+    public var proximityDetectedDevice: DJIDiscoveredPeripheral?
     public var pairingState: DJIPairingState = .disconnected
     public var connectedDeviceName: String?
     public var connectedModel: DJICameraModel = .osmoAction5Pro
@@ -44,6 +46,8 @@ public final class DJIBluetoothService: NSObject {
     private var parser = DJIRSDKStreamParser()
     private var nextSequence: UInt16 = 1
     private var cameraDeviceID: UInt32 = 0x0000FF44
+    private var proximityDismissedUntilByID: [UUID: Date] = [:]
+    private var shouldStartPassiveWatchOnPowerOn: Bool = false
 
     private var locationManager: CLLocationManager?
     private var lastGPSPushDate: Date = .distantPast
@@ -60,6 +64,15 @@ public final class DJIBluetoothService: NSObject {
     public var isPaired: Bool {
         if case .paired = pairingState { return true }
         return false
+    }
+
+    public var isConnecting: Bool {
+        switch pairingState {
+        case .connecting, .awaitingCameraConfirmation:
+            return true
+        default:
+            return false
+        }
     }
 
     public var pairedPeripheralIDs: Set<String> {
@@ -86,6 +99,42 @@ public final class DJIBluetoothService: NSObject {
         }
     }
 
+    /// Starts low-power passive BLE proximity watch if the user has previously paired a DJI Action camera.
+    /// When the paired camera powers on nearby, `proximityDetectedDevice` is populated to trigger the AirPods-style popup.
+    public func startPassiveProximityWatch() {
+        guard !pairedPeripheralIDs.isEmpty else { return }
+        guard pairingState == .disconnected else { return }
+        shouldStartPassiveWatchOnPowerOn = true
+        ensureInitialized()
+        guard let central = centralManager, central.state == .poweredOn else { return }
+        guard !isScanning && !isPassiveProximityWatchActive else { return }
+        isPassiveProximityWatchActive = true
+        central.scanForPeripherals(
+            withServices: nil,
+            options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
+        )
+    }
+
+    public func stopPassiveProximityWatch() {
+        shouldStartPassiveWatchOnPowerOn = false
+        if isPassiveProximityWatchActive {
+            centralManager?.stopScan()
+            isPassiveProximityWatchActive = false
+        }
+    }
+
+    public func dismissProximityPopup(cooldownSeconds: TimeInterval = 90) {
+        if let dev = proximityDetectedDevice {
+            proximityDismissedUntilByID[dev.id] = Date().addingTimeInterval(cooldownSeconds)
+        }
+        proximityDetectedDevice = nil
+    }
+
+    public func connectFromProximityPopup() {
+        guard let device = proximityDetectedDevice else { return }
+        connect(to: device)
+    }
+
     public func startScan() {
         ensureInitialized()
         guard let central = centralManager else { return }
@@ -93,6 +142,7 @@ public final class DJIBluetoothService: NSObject {
             appendLog("蓝牙未开启，请先打开系统蓝牙")
             return
         }
+        isPassiveProximityWatchActive = false
         discoveredDevices.removeAll()
         peripheralsByID.removeAll()
         isScanning = true
@@ -106,6 +156,7 @@ public final class DJIBluetoothService: NSObject {
     public func stopScan() {
         centralManager?.stopScan()
         isScanning = false
+        isPassiveProximityWatchActive = false
     }
 
     public func connect(to device: DJIDiscoveredPeripheral) {
@@ -273,7 +324,6 @@ public final class DJIBluetoothService: NSObject {
                 appendLog("← 握手失败 ret=\(retCode)")
             }
         } else {
-            // Camera's own Connection Request (verify_mode == 2): reply with Connection Response so session settles!
             let reply = DJIRSDKCodec.buildConnectionResponse(returnCode: 0x00, seq: frame.sequence)
             sendRSDKFrame(reply, label: "确认相机配对应答 (0x00/0x19)")
             let allowByte: UInt8 = frame.payload.count >= 28 ? frame.payload[frame.payload.startIndex + 27] : 0
@@ -305,6 +355,9 @@ public final class DJIBluetoothService: NSObject {
         parser.reset()
         pairingState = .disconnected
         appendLog(reason)
+        if !pairedPeripheralIDs.isEmpty {
+            startPassiveProximityWatch()
+        }
     }
 
     public func appendLog(_ message: String) {
@@ -332,7 +385,11 @@ extension DJIBluetoothService: CBCentralManagerDelegate {
     nonisolated public func centralManagerDidUpdateState(_ central: CBCentralManager) {
         let state = central.state
         Task { @MainActor [weak self] in
-            self?.bluetoothState = state
+            guard let self else { return }
+            self.bluetoothState = state
+            if state == .poweredOn && self.shouldStartPassiveWatchOnPowerOn {
+                self.startPassiveProximityWatch()
+            }
         }
     }
 
@@ -352,18 +409,32 @@ extension DJIBluetoothService: CBCentralManagerDelegate {
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.peripheralsByID[id] = peripheral
+            let isPreviouslyPaired = self.pairedPeripheralIDs.contains(id.uuidString)
             let item = DJIDiscoveredPeripheral(
                 id: id,
                 name: name,
                 model: DJICameraModel.infer(fromAdvertisedName: name),
                 rssi: rssiVal,
-                isPreviouslyPaired: self.pairedPeripheralIDs.contains(id.uuidString)
+                isPreviouslyPaired: isPreviouslyPaired
             )
             if let idx = self.discoveredDevices.firstIndex(where: { $0.id == id }) {
                 self.discoveredDevices[idx] = item
             } else {
                 self.discoveredDevices.append(item)
                 self.appendLog("发现设备：\(name) (\(rssiVal) dBm)")
+            }
+
+            // Trigger AirPods-style auto popup when a previously paired Action 5 Pro powers on nearby
+            if isPreviouslyPaired,
+               self.pairingState == .disconnected,
+               self.proximityDetectedDevice == nil,
+               rssiVal >= -88,
+               rssiVal != 127 {
+                let cooldownUntil = self.proximityDismissedUntilByID[id] ?? .distantPast
+                if Date() >= cooldownUntil {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    self.proximityDetectedDevice = item
+                }
             }
         }
     }

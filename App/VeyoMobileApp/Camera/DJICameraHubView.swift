@@ -14,12 +14,13 @@ struct DJICameraHubView: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var viewModel: DarkroomViewModel
 
-    @State private var ble = DJIBluetoothService()
-    @State private var wifi = DJIWiFiMediaService()
+    private var ble: DJIBluetoothService { viewModel.djiBluetooth }
+    private var wifi: DJIWiFiMediaService { viewModel.djiWiFi }
     @State private var activeTab: DJICameraHubTab = .remote
     @State private var selectedRemoteIDs: Set<String> = []
     @State private var deleteFromCameraAfterDownload = false
     @State private var isShowingLogs = false
+    @State private var isPasswordVisible = false
 
     var body: some View {
         NavigationStack {
@@ -56,6 +57,11 @@ struct DJICameraHubView: View {
             }
             .onAppear {
                 ble.ensureInitialized()
+                ble.proximityDetectedDevice = nil
+                if (wifi.ssid.isEmpty || wifi.ssid == "OsmoAction5Pro-"),
+                   let name = ble.connectedDeviceName, !name.isEmpty {
+                    wifi.ssid = name
+                }
             }
         }
         .preferredColorScheme(.dark)
@@ -396,20 +402,43 @@ struct DJICameraHubView: View {
     // MARK: - D2: Wi-Fi 6 Wireless Offload
 
     private var wifiMediaContent: some View {
-        VStack(spacing: 12) {
+        let ssidBinding = Binding<String>(get: { wifi.ssid }, set: { wifi.ssid = $0 })
+        let passwordBinding = Binding<String>(get: { wifi.password }, set: { wifi.password = $0 })
+        return VStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
-                    TextField("相机 Wi-Fi SSID (如 OsmoAction5Pro-...)", text: $wifi.ssid)
+                    TextField("相机 Wi-Fi SSID (如 OsmoAction5Pro-...)", text: ssidBinding)
                         .textFieldStyle(.plain)
                         .font(.caption)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                         .padding(9)
                         .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    SecureField("密码", text: $wifi.password)
+                    HStack(spacing: 4) {
+                        Group {
+                            if isPasswordVisible {
+                                TextField("默认 12345678", text: passwordBinding)
+                            } else {
+                                SecureField("默认 12345678", text: passwordBinding)
+                            }
+                        }
                         .textFieldStyle(.plain)
                         .font(.caption)
-                        .frame(width: 104)
-                        .padding(9)
-                        .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                        Button {
+                            isPasswordVisible.toggle()
+                        } label: {
+                            Image(systemName: isPasswordVisible ? "eye.slash" : "eye")
+                                .font(.caption2)
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .frame(width: 128)
+                    .padding(9)
+                    .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
 
                 HStack(spacing: 8) {
@@ -439,6 +468,21 @@ struct DJICameraHubView: View {
                     .buttonStyle(.plain)
                     .disabled(wifi.isLoadingMediaList)
                 }
+
+                Button {
+                    wifi.openSystemWiFiSettings()
+                } label: {
+                    Label("复制密码并去系统设置连 Wi-Fi", systemImage: "gearshape.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(wifi.needsManualWiFiSettingsFallback ? VeyoTheme.onAccent : VeyoTheme.accent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(
+                            wifi.needsManualWiFiSettingsFallback ? VeyoTheme.accent : VeyoTheme.accent.opacity(0.14),
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
 
                 Text(wifi.statusMessage)
                     .font(.caption2)

@@ -96,6 +96,27 @@ struct DarkroomRootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: viewModel.toastMessage)
+        .overlay(alignment: .bottom) {
+            if let detectedDevice = viewModel.djiBluetooth.proximityDetectedDevice,
+               !viewModel.isShowingDJICameraHub {
+                DJIProximityPopupCardView(
+                    ble: viewModel.djiBluetooth,
+                    device: detectedDevice,
+                    onOpenHub: {
+                        viewModel.djiBluetooth.proximityDetectedDevice = nil
+                        viewModel.isShowingDJICameraHub = true
+                    },
+                    onDismiss: {
+                        viewModel.djiBluetooth.dismissProximityPopup()
+                    }
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(
+            .spring(response: 0.42, dampingFraction: 0.84),
+            value: viewModel.djiBluetooth.proximityDetectedDevice?.id
+        )
         .onChange(of: scenePhase) { _, newPhase in
             viewModel.handleScenePhaseChange(newPhase)
         }
@@ -198,6 +219,9 @@ struct DarkroomRootView: View {
         }
         .fullScreenCover(isPresented: $isShowingSmartFilter) {
             PhotoSmartFilterView(viewModel: viewModel)
+        }
+        .fullScreenCover(isPresented: $viewModel.isShowingDJICameraHub) {
+            DJICameraHubView(viewModel: viewModel)
         }
         .alert("提示", isPresented: Binding(
             get: { viewModel.importErrorMessage != nil || viewModel.engineStartupError != nil },

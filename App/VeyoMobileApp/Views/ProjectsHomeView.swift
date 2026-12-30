@@ -115,7 +115,6 @@ struct ProjectsHomeView: View {
     @State private var activeSafariBookmark: InspirationBookmark?
     @State private var isShowingCamera = false
     @State private var isShowingCanonMonitor = false
-    @State private var isShowingDJICameraHub = false
     @State private var isShowingAIGovernanceSheet = false
     @ObservedObject private var lanSync: MobileLANSyncManager
     @Namespace private var filterPillNamespace
@@ -199,9 +198,6 @@ struct ProjectsHomeView: View {
         }
         .fullScreenCover(isPresented: $isShowingCanonMonitor) {
             CanonMonitorView(viewModel: viewModel)
-        }
-        .fullScreenCover(isPresented: $isShowingDJICameraHub) {
-            DJICameraHubView(viewModel: viewModel)
         }
         .onAppear {
             lanSync.start()
@@ -551,7 +547,7 @@ struct ProjectsHomeView: View {
                 }
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    isShowingDJICameraHub = true
+                    viewModel.isShowingDJICameraHub = true
                 } label: {
                     Label("DJI Action 5 Pro 遥控与导片", systemImage: "camera.metering.center.weighted")
                 }

@@ -397,6 +397,9 @@ public final class DarkroomViewModel {
     private var toastDismissTask: Task<Void, Never>?
     @ObservationIgnored let lanSync = MobileLANSyncManager()
     public let aiGovernance = PersonalAIGovernanceManager()
+    public let djiBluetooth = DJIBluetoothService()
+    public let djiWiFi = DJIWiFiMediaService()
+    public var isShowingDJICameraHub: Bool = false
     @ObservationIgnored private var isApplyingRemoteSync: Bool = false
 
     public init() {
@@ -426,6 +429,7 @@ public final class DarkroomViewModel {
             self?.aiGovernance.reloadPersonalModels()
         }
         lanSync.start()
+        djiBluetooth.startPassiveProximityWatch()
         memoryWarningObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
@@ -2634,10 +2638,17 @@ public final class DarkroomViewModel {
     public func handleScenePhaseChange(_ phase: ScenePhase) {
         if phase == .background || phase == .inactive {
             flushPendingPersist()
+            if phase == .background {
+                djiBluetooth.stopPassiveProximityWatch()
+            }
             return
         }
         guard phase == .active else { return }
         lanSync.handleAppDidBecomeActive()
+        djiBluetooth.startPassiveProximityWatch()
+        Task {
+            await djiWiFi.handleAppBecameActive()
+        }
         guard activeProject != nil else { return }
         Task {
             await checkMediaAvailability(attemptAutoReconnect: true)

@@ -1,5 +1,5 @@
-import CoreBluetooth
-import CoreLocation
+@preconcurrency import CoreBluetooth
+@preconcurrency import CoreLocation
 import Foundation
 import Observation
 import UIKit
@@ -49,9 +49,9 @@ public final class DJIBluetoothService: NSObject {
     private var lastGPSPushDate: Date = .distantPast
 
     private static let pairedIDsKey = "veyo.dji.pairedPeripheralIDs"
-    nonisolated private static let serviceCBUUID = CBUUID(string: DJIBLEConstants.serviceUUID)
-    nonisolated private static let notifyCBUUID = CBUUID(string: DJIBLEConstants.notifyCharacteristicUUID)
-    nonisolated private static let writeCBUUID = CBUUID(string: DJIBLEConstants.writeCharacteristicUUID)
+    nonisolated private static var serviceCBUUID: CBUUID { CBUUID(string: DJIBLEConstants.serviceUUID) }
+    nonisolated private static var notifyCBUUID: CBUUID { CBUUID(string: DJIBLEConstants.notifyCharacteristicUUID) }
+    nonisolated private static var writeCBUUID: CBUUID { CBUUID(string: DJIBLEConstants.writeCharacteristicUUID) }
 
     public override init() {
         super.init()

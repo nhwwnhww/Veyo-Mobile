@@ -227,6 +227,23 @@ public final class DJIBluetoothService: NSObject {
         sendRSDKFrame(frame, label: "请求相机休眠 (0x00/0x1A)")
     }
 
+    /// Sends DUML `SetPairingPIN` (`0x07/0x45`) + `ConnectToWiFi` (`0x07/0x47`) over BLE GATT `FFF5`
+    /// to wake the Osmo Action 5 Pro 5.8 GHz SoftAP before joining Wi-Fi 6.
+    public func wakeCameraWiFiAP(ssid: String, password: String) {
+        guard isPaired else {
+            appendLog("BLE 未连接，无法通过蓝牙唤醒相机 Wi-Fi")
+            return
+        }
+        let trimmedSSID = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPass = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pinFrame = DJIDUMLCodec.buildSetPairingPIN(identifier: "veyo", pin: "osmo", seq: consumeSequence())
+        sendRSDKFrame(pinFrame, label: "唤醒 Wi-Fi 握手 (DUML 0x07/0x45)")
+        if !trimmedSSID.isEmpty && trimmedPass.count >= 8 {
+            let wifiFrame = DJIDUMLCodec.buildConnectToWiFi(ssid: trimmedSSID, password: trimmedPass, seq: consumeSequence())
+            sendRSDKFrame(wifiFrame, label: "激活相机 Wi-Fi 6 热点 (DUML 0x07/0x47)")
+        }
+    }
+
     // MARK: - Live GPS Push (`0x00/0x17`)
 
     public func setGPSStreaming(enabled: Bool) {

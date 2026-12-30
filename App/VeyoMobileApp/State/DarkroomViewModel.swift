@@ -2163,6 +2163,77 @@ public final class DarkroomViewModel {
         }
     }
 
+    /// Zero-copy import of selected Photos library assets (videos or photos) directly from the Mimo-style local album grid.
+    public func importPhotosLibraryAssets(localIdentifiers: [String]) async {
+        guard !localIdentifiers.isEmpty else { return }
+        if activeProject == nil {
+            let f = DateFormatter()
+            f.dateFormat = "MMdd-HHmm"
+            createAndOpenProject(name: "DJI Action 5 Pro \(f.string(from: Date()))", workflowMode: .video)
+        }
+        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        guard status == .authorized || status == .limited else {
+            showToast("需要系统相册权限才能零拷贝导入本地素材")
+            return
+        }
+        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: localIdentifiers, options: nil)
+        var fetchedAssets: [PHAsset] = []
+        fetchResult.enumerateObjects { asset, _, _ in
+            if asset.mediaType == .video || asset.mediaType == .image {
+                fetchedAssets.append(asset)
+            }
+        }
+        guard !fetchedAssets.isEmpty else { return }
+
+        var addedIDs: [UUID] = []
+        for phAsset in fetchedAssets {
+            if let existingIdx = mediaItems.firstIndex(where: { $0.photoLocalIdentifier == phAsset.localIdentifier }) {
+                mediaItems[existingIdx].availability = .available
+                addedIDs.append(mediaItems[existingIdx].id)
+                continue
+            }
+            let isPhoto = phAsset.mediaType == .image
+            let resources = PHAssetResource.assetResources(for: phAsset)
+            let primaryResource: PHAssetResource? = isPhoto
+                ? (resources.first(where: { $0.type == .fullSizePhoto || $0.type == .photo }) ?? resources.first)
+                : (resources.first(where: { $0.type == .video }) ?? resources.first)
+            let defaultExt = isPhoto ? "JPG" : "MP4"
+            let filename = primaryResource?.originalFilename ?? "DJI_\(phAsset.localIdentifier.prefix(8)).\(defaultExt)"
+            let fileSize = (primaryResource?.value(forKey: "fileSize") as? NSNumber)?.int64Value
+            let virtualURL = URL(fileURLWithPath: "/photos/\(phAsset.localIdentifier)/\(filename)")
+            let formatBadge = isPhoto
+                ? PhotoSupportedFormats.formatBadge(forFileExtension: (filename as NSString).pathExtension)
+                : nil
+
+            let item = MediaBinItem(
+                url: virtualURL,
+                filename: filename,
+                containerKind: .standardVideo,
+                assetType: isPhoto ? .photo : .video,
+                captureDate: phAsset.creationDate ?? Date(),
+                importedDate: Date(),
+                rating: 0,
+                metadata: nil,
+                fileSizeBytes: fileSize,
+                isTemporaryCopy: false,
+                scopeRootID: nil,
+                availability: .available,
+                relativePath: nil,
+                bookmarkData: nil,
+                folderBookmarkKey: nil,
+                photoLocalIdentifier: phAsset.localIdentifier,
+                photoFormatBadge: formatBadge
+            )
+            mediaItems.append(item)
+            addedIDs.append(item.id)
+        }
+
+        persistActiveProject()
+        enqueueMetadataAndThumbnails(for: addedIDs)
+        activeTab = .mediaBin
+        showToast("已导入 \(addedIDs.count) 个本地素材到微影相册")
+    }
+
     public func importFromFilePicker(urls: [URL]) {
         guard activeProject != nil, !urls.isEmpty else { return }
         isScanningFolder = true

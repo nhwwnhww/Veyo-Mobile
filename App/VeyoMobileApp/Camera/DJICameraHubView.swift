@@ -4,12 +4,12 @@ import VeyoMobileCore
 
 enum DJICameraHubTab: String, CaseIterable, Identifiable {
     case remote = "蓝牙遥控"
-    case wifiMedia = "Wi-Fi 导片"
+    case wifiMedia = "相册导片"
 
     var id: String { rawValue }
 }
 
-/// Unified DJI Osmo Action 5 Pro (R-SDK BLE Remote + GPS Push + Wi-Fi 6 Wireless Offload) hub.
+/// Unified DJI Osmo Action 5 Pro (R-SDK BLE Remote + GPS Push + Mimo-Style Album Offload) hub.
 struct DJICameraHubView: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var viewModel: DarkroomViewModel
@@ -17,10 +17,7 @@ struct DJICameraHubView: View {
     private var ble: DJIBluetoothService { viewModel.djiBluetooth }
     private var wifi: DJIWiFiMediaService { viewModel.djiWiFi }
     @State private var activeTab: DJICameraHubTab = .remote
-    @State private var selectedRemoteIDs: Set<String> = []
-    @State private var deleteFromCameraAfterDownload = false
     @State private var isShowingLogs = false
-    @State private var isPasswordVisible = false
 
     var body: some View {
         NavigationStack {
@@ -31,7 +28,9 @@ struct DJICameraHubView: View {
                 if activeTab == .remote {
                     bleRemoteContent
                 } else {
-                    wifiMediaContent
+                    DJIMediaAlbumView(viewModel: viewModel) {
+                        dismiss()
+                    }
                 }
             }
             .background(VeyoTheme.canvas.ignoresSafeArea())
@@ -397,195 +396,6 @@ struct DJICameraHubView: View {
         .padding(14)
         .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(VeyoTheme.border, lineWidth: 1))
-    }
-
-    // MARK: - D2: Wi-Fi 6 Wireless Offload
-
-    private var wifiMediaContent: some View {
-        let ssidBinding = Binding<String>(get: { wifi.ssid }, set: { wifi.ssid = $0 })
-        let passwordBinding = Binding<String>(get: { wifi.password }, set: { wifi.password = $0 })
-        return VStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    TextField("相机 Wi-Fi SSID (如 OsmoAction5Pro-...)", text: ssidBinding)
-                        .textFieldStyle(.plain)
-                        .font(.caption)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .padding(9)
-                        .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    HStack(spacing: 4) {
-                        Group {
-                            if isPasswordVisible {
-                                TextField("默认 12345678", text: passwordBinding)
-                            } else {
-                                SecureField("默认 12345678", text: passwordBinding)
-                            }
-                        }
-                        .textFieldStyle(.plain)
-                        .font(.caption)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                        Button {
-                            isPasswordVisible.toggle()
-                        } label: {
-                            Image(systemName: isPasswordVisible ? "eye.slash" : "eye")
-                                .font(.caption2)
-                                .foregroundStyle(VeyoTheme.textSecondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .frame(width: 128)
-                    .padding(9)
-                    .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-
-                HStack(spacing: 8) {
-                    Button {
-                        Task { await wifi.joinCameraWiFi() }
-                    } label: {
-                        Label(wifi.isJoiningWiFi ? "正在加入…" : "连接 Wi-Fi 6", systemImage: "wifi")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(VeyoTheme.onAccent)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .background(VeyoTheme.accent, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(wifi.isJoiningWiFi)
-
-                    Button {
-                        Task { await wifi.refreshRemoteMediaList() }
-                    } label: {
-                        Label("刷新列表", systemImage: "arrow.clockwise")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(VeyoTheme.textPrimary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(VeyoTheme.controlSurface, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(wifi.isLoadingMediaList)
-                }
-
-                Button {
-                    wifi.openSystemWiFiSettings()
-                } label: {
-                    Label("复制密码并去系统设置连 Wi-Fi", systemImage: "gearshape.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(wifi.needsManualWiFiSettingsFallback ? VeyoTheme.onAccent : VeyoTheme.accent)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(
-                            wifi.needsManualWiFiSettingsFallback ? VeyoTheme.accent : VeyoTheme.accent.opacity(0.14),
-                            in: Capsule()
-                        )
-                }
-                .buttonStyle(.plain)
-
-                Text(wifi.statusMessage)
-                    .font(.caption2)
-                    .foregroundStyle(VeyoTheme.textSecondary)
-            }
-            .padding(14)
-            .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(VeyoTheme.border, lineWidth: 1))
-            .padding(.horizontal, 16)
-
-            if wifi.remoteItems.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "wifi.router")
-                        .font(.largeTitle)
-                        .foregroundStyle(VeyoTheme.textMuted)
-                    Text("连入 Action 5 Pro 热点（192.168.2.1）后，可免 Mimo 直接浏览并导入 10-bit D-Log M / HLG 视频与 DNG 照片。")
-                        .font(.caption)
-                        .foregroundStyle(VeyoTheme.textSecondary)
-                        .multilineTextAlignment(.center)
-                }
-                .padding(32)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List(wifi.remoteItems) { item in
-                    let isSelected = selectedRemoteIDs.contains(item.id)
-                    Button {
-                        if isSelected {
-                            selectedRemoteIDs.remove(item.id)
-                        } else {
-                            selectedRemoteIDs.insert(item.id)
-                        }
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(isSelected ? VeyoTheme.accent : VeyoTheme.textMuted)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.filename)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(VeyoTheme.textPrimary)
-                                HStack(spacing: 6) {
-                                    Text(item.mediaType.badgeLabel)
-                                        .font(.system(size: 9, weight: .bold))
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 2)
-                                        .background(VeyoTheme.controlSurface, in: Capsule())
-                                    if let badge = item.colorProfileHint.badgeLabel {
-                                        Text(badge)
-                                            .font(.system(size: 9, weight: .bold))
-                                            .foregroundStyle(VeyoTheme.accent)
-                                    }
-                                    if !item.highlightTimestamps.isEmpty {
-                                        Text("★ \(item.highlightTimestamps.count) 高光")
-                                            .font(.system(size: 9, weight: .bold))
-                                            .foregroundStyle(VeyoTheme.ratingStar)
-                                    }
-                                }
-                            }
-                            Spacer()
-                            if let dur = item.formattedDuration {
-                                Text(dur)
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(VeyoTheme.textSecondary)
-                            }
-                        }
-                    }
-                    .listRowBackground(VeyoTheme.surface)
-                }
-                .listStyle(.plain)
-
-                VStack(spacing: 8) {
-                    Toggle("下载后删除机内原片", isOn: $deleteFromCameraAfterDownload)
-                        .font(.caption)
-                        .tint(VeyoTheme.destructive)
-                    Button {
-                        let chosen = wifi.remoteItems.filter { selectedRemoteIDs.contains($0.id) }
-                        wifi.downloadItems(chosen, deleteFromCameraAfterDownload: deleteFromCameraAfterDownload) { urls, highlights, failed in
-                            Task {
-                                await viewModel.importDJIDownloadedMedia(
-                                    fileURLs: urls,
-                                    highlightsByFilename: highlights,
-                                    sessionHighlightsFallback: ble.sessionHighlightTimestamps,
-                                    failedCount: failed
-                                )
-                                dismiss()
-                            }
-                        }
-                    } label: {
-                        Text(wifi.isDownloading
-                             ? "正在下载 \(wifi.downloadCurrentIndex)/\(wifi.downloadTotalCount)：\(wifi.downloadCurrentFilename)"
-                             : "导入所选 \(selectedRemoteIDs.count) 个素材到微影")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(VeyoTheme.onAccent)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(selectedRemoteIDs.isEmpty ? VeyoTheme.accent.opacity(0.3) : VeyoTheme.accent, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(selectedRemoteIDs.isEmpty || wifi.isDownloading)
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 12)
-            }
-        }
     }
 
     private var pairingStatusLabel: String {

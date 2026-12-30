@@ -127,7 +127,7 @@ public enum DJIDUMLCodec {
 
     /// Builds a DUML media list page query (`0x00/0x26`) for Osmo Action 5 Pro / Pocket 3.
     public static func buildMediaListRequest(startIndex: UInt32 = 1, count: UInt16 = 30, seq: UInt16) -> Data {
-        var payload = Data(capacity: 8)
+        var payload = Data(capacity: 14)
         payload.append(0x01) // media list subtype
         payload.append(0x00)
         payload.append(UInt8(startIndex & 0xFF))
@@ -137,6 +137,128 @@ public enum DJIDUMLCodec {
         payload.append(UInt8(count & 0xFF))
         payload.append(UInt8((count >> 8) & 0xFF))
         return encode(DJIDUMLFrame(sequence: seq, cmdSet: 0x00, cmdID: 0x26, payload: payload))
+    }
+
+    /// Length-prefixed UTF-8 string helper used by DJI DUML Wi-Fi / pairing payloads.
+    public static func packString(_ value: String) -> Data {
+        let utf8 = Data(value.utf8)
+        var out = Data(capacity: 1 + utf8.count)
+        out.append(UInt8(min(utf8.count, 255)))
+        out.append(utf8.prefix(255))
+        return out
+    }
+
+    /// Builds DUML `SetPairingPIN` (`0x07/0x45`) used for BLE Wi-Fi wake & TCP `:7001` poke.
+    public static func buildSetPairingPIN(identifier: String = "veyo", pin: String = "osmo", seq: UInt16) -> Data {
+        var payload = Data()
+        payload.append(packString(identifier))
+        payload.append(packString(pin))
+        return encode(DJIDUMLFrame(sender: 0x02, receiver: 0x07, sequence: seq, cmdType: 0x40, cmdSet: 0x07, cmdID: 0x45, payload: payload))
+    }
+
+    /// Builds DUML `ConnectToWiFi` (`0x07/0x47`) over BLE GATT `FFF5` to activate the Action 5 Pro 5.8 GHz SoftAP.
+    public static func buildConnectToWiFi(ssid: String, password: String, seq: UInt16) -> Data {
+        var payload = Data()
+        payload.append(packString(ssid))
+        payload.append(packString(password))
+        return encode(DJIDUMLFrame(sender: 0x02, receiver: 0x07, sequence: seq, cmdType: 0x40, cmdSet: 0x07, cmdID: 0x47, payload: payload))
+    }
+
+    /// Builds DUML app registration (`0x00/0x88`) for UDP `9004` datalink keepalive.
+    public static func buildAppRegister(seq: UInt16) -> Data {
+        let payload = Data([0x1A, 0x00, 0x00, 0x00, 0x00])
+        return encode(DJIDUMLFrame(sender: 0x02, receiver: 0x01, sequence: seq, cmdType: 0x40, cmdSet: 0x00, cmdID: 0x88, payload: payload))
+    }
+
+    /// Builds DUML device-info registration (`0x00/0x81`) for UDP `9004` datalink.
+    public static func buildDeviceInfoRegister(seq: UInt16) -> Data {
+        let payload = Data("VeyoMobile".utf8)
+        return encode(DJIDUMLFrame(sender: 0x02, receiver: 0x01, sequence: seq, cmdType: 0x40, cmdSet: 0x00, cmdID: 0x81, payload: payload))
+    }
+
+    /// Scans an arbitrary TCP/UDP datagram buffer for CRC-valid `0x55` DUML frames (sidestepping transport wrapping headers).
+    public static func scanFrames(in data: Data) -> [DJIDUMLFrame] {
+        guard data.count >= DJIDUMLFrame.minimumLength else { return [] }
+        var frames: [DJIDUMLFrame] = []
+        let bytes = [UInt8](data)
+        var i = 0
+        while i + DJIDUMLFrame.minimumLength <= bytes.count {
+            if bytes[i] == DJIDUMLFrame.sof {
+                let slice = Data(bytes[i..<bytes.count])
+                if let frame = decode(slice) {
+                    frames.append(frame)
+                    i += DJIDUMLFrame.minimumLength + frame.payload.count
+                    continue
+                }
+            }
+            i += 1
+        }
+        return frames
+    }
+
+    /// Parses DJI filename timestamps like `DJI_20260511142530_0012_D.MP4` or `CAM_20260511142530_0012_D.JPG`.
+    public static func parseCaptureDate(fromFilename filename: String) -> Date? {
+        guard let regex = try? NSRegularExpression(pattern: #"(?:DJI|CAM|ORG)_(\d{14})"#),
+              let match = regex.firstMatch(in: filename, range: NSRange(filename.startIndex..<filename.endIndex, in: filename)),
+              let range = Range(match.range(at: 1), in: filename) else {
+            return nil
+        }
+        let stamp = String(filename[range])
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyyMMddHHmmss"
+        return f.date(from: stamp)
+    }
+
+    /// Extracts DJI media paths (`DCIM/.../*.MP4|MOV|JPG|JPEG|DNG`) from reassembled `0x00/0x27` DUML payloads
+    /// and builds Action 5 Pro `/v2?storage={0|1}&path=...` download and thumbnail URLs.
+    public static func extractMediaItems(fromPayload data: Data, host: String, storage: Int) -> [DJIRemoteMediaItem] {
+        guard let ascii = String(bytes: data.map { ($0 >= 0x20 && $0 <= 0x7E) ? $0 : 0x20 }, encoding: .ascii),
+              let regex = try? NSRegularExpression(
+                pattern: #"(?:DCIM/[A-Za-z0-9_]+/)?[A-Za-z0-9_]+\.(?:MP4|MOV|JPG|JPEG|DNG)"#,
+                options: [.caseInsensitive]
+              ) else {
+            return []
+        }
+        let range = NSRange(ascii.startIndex..<ascii.endIndex, in: ascii)
+        let matches = regex.matches(in: ascii, range: range)
+        var seen: Set<String> = []
+        var items: [DJIRemoteMediaItem] = []
+
+        for match in matches {
+            guard let r = Range(match.range, in: ascii) else { continue }
+            let rawPath = String(ascii[r])
+            let normalizedPath = rawPath.hasPrefix("DCIM/") ? rawPath : "DCIM/DJI_001/\(rawPath)"
+            guard seen.insert(normalizedPath).inserted else { continue }
+
+            let filename = URL(fileURLWithPath: normalizedPath).lastPathComponent
+            let ext = URL(fileURLWithPath: filename).pathExtension.lowercased()
+            let mediaType: DJIRemoteMediaType = (ext == "dng") ? .dngRaw : ((ext == "jpg" || ext == "jpeg") ? .photo : .video)
+            let encodedPath = normalizedPath.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? normalizedPath
+            let downloadURL = "http://\(host)/v2?storage=\(storage)&path=\(encodedPath)"
+
+            let thumbPath = normalizedPath
+                .replacingOccurrences(of: "DCIM/", with: "MISC/THM/")
+                .replacingOccurrences(of: ".\(URL(fileURLWithPath: filename).pathExtension)", with: ".THM")
+            let encodedThumb = thumbPath.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? thumbPath
+            let thumbURL = mediaType == .photo
+                ? downloadURL
+                : "http://\(host)/v2?storage=\(storage)&path=\(encodedThumb)"
+
+            items.append(DJIRemoteMediaItem(
+                fileIndex: UInt32(items.count + 1),
+                filename: filename,
+                mediaType: mediaType,
+                fileSizeBytes: 0,
+                durationSeconds: 0,
+                captureDate: parseCaptureDate(fromFilename: filename) ?? Date(),
+                colorProfileHint: mediaType == .video ? .djiDLogMProbable : .none,
+                downloadURLString: downloadURL,
+                thumbnailURLString: thumbURL
+            ))
+        }
+        return items
     }
 }
 

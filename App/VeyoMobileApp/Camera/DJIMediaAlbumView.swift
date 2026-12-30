@@ -325,6 +325,8 @@ struct DJIMediaAlbumView: View {
                     TextField("相机 Wi-Fi SSID (如 OsmoAction5Pro-...)", text: ssidBinding)
                         .textFieldStyle(.plain)
                         .font(.caption)
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                        .tint(VeyoTheme.accent)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .padding(8)
@@ -340,6 +342,8 @@ struct DJIMediaAlbumView: View {
                         }
                         .textFieldStyle(.plain)
                         .font(.caption)
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                        .tint(VeyoTheme.accent)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
 

@@ -23,12 +23,20 @@ public enum DJICameraStorageSlot: Int, CaseIterable, Identifiable, Sendable {
 public struct DJIWiFiDiagnostics: Equatable, Sendable {
     public var localWiFiIP: String?
     public var isOnCameraSubnet: Bool = false
+    public var isPersonalHotspotActive: Bool = false
     public var tcp7001Ready: Bool = false
     public var udp9004PacketsReceived: Int = 0
     public var http80Reachable: Bool = false
 
     public var summaryText: String {
-        let ipText = localWiFiIP ?? "未连相机网段"
+        let ipText: String
+        if let localWiFiIP {
+            ipText = localWiFiIP
+        } else if isPersonalHotspotActive {
+            ipText = "个人热点占用"
+        } else {
+            ipText = "未连相机网段"
+        }
         let tcp = tcp7001Ready ? "7001✓" : "7001–"
         let udp = udp9004PacketsReceived > 0 ? "9004✓(\(udp9004PacketsReceived))" : "9004–"
         let http = http80Reachable ? "HTTP✓" : "HTTP–"
@@ -206,17 +214,20 @@ public final class DJIWiFiMediaService {
         self.urlSession = URLSession(configuration: config)
     }
 
-    /// Inspects `en0` IPv4 address via `getifaddrs` to confirm whether iPhone has joined the camera SoftAP (`192.168.2.x`).
+    /// Inspects `en0` (Wi-Fi) and `bridge100` (Personal Hotspot) IPv4 addresses via `getifaddrs`
+    /// to confirm whether iPhone has joined the camera SoftAP (`192.168.2.x`) or is blocked by Personal Hotspot.
     public func refreshLocalWiFiInterfaceStatus() -> String? {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else {
             diagnostics.localWiFiIP = nil
             diagnostics.isOnCameraSubnet = false
+            diagnostics.isPersonalHotspotActive = false
             return nil
         }
         defer { freeifaddrs(ifaddr) }
 
         var en0IP: String?
+        var hotspotActive = false
         var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
         while let current = ptr {
             let interface = current.pointee
@@ -238,7 +249,11 @@ public final class DJIWiFiMediaService {
                     let ip = String(decoding: hostname[..<nulIdx].map { UInt8(bitPattern: $0) }, as: UTF8.self)
                     if !ip.isEmpty && !ip.hasPrefix("169.254.") {
                         en0IP = ip
-                        break
+                    }
+                } else if name == "bridge100" {
+                    let flags = Int32(interface.ifa_flags)
+                    if (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0 {
+                        hotspotActive = true
                     }
                 }
             }
@@ -247,6 +262,7 @@ public final class DJIWiFiMediaService {
 
         diagnostics.localWiFiIP = en0IP
         diagnostics.isOnCameraSubnet = (en0IP?.hasPrefix("192.168.2.") == true)
+        diagnostics.isPersonalHotspotActive = hotspotActive
         return en0IP
     }
 
@@ -297,6 +313,12 @@ public final class DJIWiFiMediaService {
             return
         }
 
+        if diagnostics.isPersonalHotspotActive && diagnostics.localWiFiIP == nil {
+            needsManualWiFiSettingsFallback = true
+            statusMessage = "检测到 iPhone 正在开启「个人热点」（灵动岛绿色双环），iOS 无法同时加入相机 Wi-Fi。请先关闭个人热点再点连接。"
+            return
+        }
+
         guard !trimmedSSID.isEmpty else {
             statusMessage = "请先填写相机 Wi-Fi 名称（相机下滑 → 设置 → 无线连接 → 无线信息）"
             return
@@ -312,6 +334,10 @@ public final class DJIWiFiMediaService {
             ble.wakeCameraWiFiAP(ssid: trimmedSSID, password: trimmedPass)
             try? await Task.sleep(for: .milliseconds(1200))
         }
+
+        // 3. Clear any stale cached NEHotspotConfiguration profile so iOS re-triggers real Wi-Fi association
+        NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: trimmedSSID)
+        try? await Task.sleep(for: .milliseconds(180))
 
         statusMessage = "正在加入 \(trimmedSSID)…"
         let config = NEHotspotConfiguration(ssid: trimmedSSID, passphrase: trimmedPass, isWEP: false)
@@ -345,7 +371,7 @@ public final class DJIWiFiMediaService {
                 case .internal:
                     UIPasteboard.general.string = trimmedPass
                     needsManualWiFiSettingsFallback = true
-                    statusMessage = "系统加网返回 internal error（已复制密码）。请点下方「去系统设置连 Wi-Fi」连入 \(trimmedSSID)。"
+                    statusMessage = "系统加网返回 internal error（已复制密码）。请点下方「去系统设置」手动连入 \(trimmedSSID)。"
                     return
                 default:
                     break
@@ -353,7 +379,7 @@ public final class DJIWiFiMediaService {
             }
             UIPasteboard.general.string = trimmedPass
             needsManualWiFiSettingsFallback = true
-            statusMessage = "加入 \(trimmedSSID) 失败：请确认相机 Wi-Fi 热点已开启，或点下方去系统设置连入（已复制密码）。"
+            statusMessage = "加入 \(trimmedSSID) 失败（code \(nsError.code)：\(nsError.localizedDescription)）。请确认关闭个人热点、相机 Wi-Fi 已开且密码正确，或点「去系统设置」手动连入（已复制密码）。"
         }
     }
 
@@ -371,6 +397,9 @@ public final class DJIWiFiMediaService {
         if diagnostics.isOnCameraSubnet {
             statusMessage = "已连入 \(ssid)（\(diagnostics.localWiFiIP ?? "")），正在通过 DUML 9004 读取相册…"
             await refreshRemoteMediaList()
+        } else if diagnostics.isPersonalHotspotActive {
+            statusMessage = "检测到 iPhone 正在开「个人热点」，Wi-Fi 被热点占用无法连入相机。请先关闭个人热点，再点「唤醒并连 Wi-Fi 6」。"
+            needsManualWiFiSettingsFallback = true
         } else {
             statusMessage = "iPhone 当前仍走蜂窝/原网络（en0: \(diagnostics.localWiFiIP ?? "无")），未拿到相机 192.168.2.x 地址。请在相机屏幕确认无线热点已开，或去系统 Wi-Fi 手动选中 \(ssid)。"
             needsManualWiFiSettingsFallback = true

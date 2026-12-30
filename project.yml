@@ -30,6 +30,11 @@ targets:
       - path: App/VeyoMobileApp
         excludes:
           - Info.plist
+          - VeyoMobile.entitlements
+    entitlements:
+      path: App/VeyoMobileApp/VeyoMobile.entitlements
+      properties:
+        com.apple.developer.networking.HotspotConfiguration: true
     settings:
       base:
         IPHONEOS_DEPLOYMENT_TARGET: "18.0"

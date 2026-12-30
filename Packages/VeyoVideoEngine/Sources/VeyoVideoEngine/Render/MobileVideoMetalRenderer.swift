@@ -71,6 +71,8 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
         public static let hasPrevFrame               = GradingFlags(rawValue: 1 << 16)
         public static let hasVideoMask               = GradingFlags(rawValue: 1 << 17)
         public static let visualizeVideoMask         = GradingFlags(rawValue: 1 << 18)
+        public static let inputIsDJIDLogM            = GradingFlags(rawValue: 1 << 19)
+        public static let inputIsDJIHLG              = GradingFlags(rawValue: 1 << 20)
     }
 
     private typealias Float4x8Tuple = (
@@ -1343,6 +1345,10 @@ public final class MobileVideoMetalRenderer: NSObject, MTKViewDelegate, @uncheck
             flags.insert(.inputIsCLog2)
         case .appleLogToRec709:
             flags.insert(.inputIsAppleLog)
+        case .djiDLogMToRec709:
+            flags.insert(.inputIsDJIDLogM)
+        case .djiHLGToRec709:
+            flags.insert(.inputIsDJIHLG)
         case .off:
             break
         }

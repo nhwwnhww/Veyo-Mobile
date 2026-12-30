@@ -688,17 +688,36 @@ public final class AVFoundationFrameDecoder: VideoFrameDecoder {
         transferFunction: String?
     ) -> LogProfileHint {
         let transferLower = transferFunction?.lowercased() ?? ""
-        if transferLower.contains("hlg") ||
-            transferLower.contains("2100") ||
+        let allTextLower = ([cameraMake, cameraModel].compactMap { $0 } + metadataStrings)
+            .joined(separator: " ")
+            .lowercased()
+        let isDJICamera = allTextLower.contains("dji")
+            || allTextLower.contains("osmo")
+            || allTextLower.contains("action 5")
+            || allTextLower.contains("action 4")
+            || allTextLower.contains("pocket 3")
+            || isDJIFilename(filename)
+
+        let isHLGTransfer = transferLower.contains("hlg")
+            || transferLower.contains("2100")
+            || transferLower.contains("arib_std_b67")
+
+        if isDJICamera && isHLGTransfer {
+            return .djiHLGProbable
+        }
+
+        if isHLGTransfer ||
             transferLower.contains("2084") ||
-            transferLower.contains("arib_std_b67") ||
             transferLower.contains("pq") {
             return .none
         }
 
-        let allTextLower = ([cameraMake, cameraModel].compactMap { $0 } + metadataStrings)
-            .joined(separator: " ")
-            .lowercased()
+        if allTextLower.contains("d-log m") ||
+            allTextLower.contains("dlog-m") ||
+            allTextLower.contains("dlogm") ||
+            allTextLower.contains("d_log_m") {
+            return .djiDLogMProbable
+        }
 
         if transferLower.contains("applelog") ||
             transferLower.contains("apple_log") ||
@@ -724,12 +743,21 @@ public final class AVFoundationFrameDecoder: VideoFrameDecoder {
             return .canonLog3Probable
         }
 
+        if isDJICamera && (bitDepth ?? 0) >= 10 {
+            return .djiDLogMProbable
+        }
+
         let isCanonCamera = allTextLower.contains("canon") || isCanonFilename(filename)
         guard isCanonCamera, (bitDepth ?? 0) >= 10, chromaSubsampling == .yuv422 else {
             return .none
         }
         let transferAllowsLog = transferFunction == nil || transferLower.isEmpty || transferLower == "linear"
         return transferAllowsLog ? .canonLog3Probable : .none
+    }
+
+    private nonisolated static func isDJIFilename(_ filename: String) -> Bool {
+        let upper = filename.uppercased()
+        return upper.hasPrefix("DJI_") || upper.hasPrefix("OSMO_")
     }
 
     private nonisolated static func isCanonFilename(_ filename: String) -> Bool {

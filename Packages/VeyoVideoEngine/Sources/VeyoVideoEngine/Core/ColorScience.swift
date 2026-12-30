@@ -321,15 +321,44 @@ public enum ColorScience {
         }
     }
 
+    /// Scene-referred inverse transfer for DJI 10-bit D-Log M (Osmo Action 5 Pro / Action 4 / Pocket 3, Rec.709 gamut).
+    public enum DJIDLogM {
+        public static func decode(_ encoded: Double) -> Double {
+            let x = max(0.0, encoded)
+            let toe = 0.092
+            if x <= toe {
+                return (x / toe) * 0.012
+            }
+            // Smooth logarithmic expansion mapping D-Log M mid-grey (~0.40) -> 0.18 linear
+            let normalized = (x - toe) / (1.0 - toe)
+            return 0.012 + (pow(10.0, normalized * 1.95) - 1.0) / (pow(10.0, 1.95) - 1.0) * 1.45
+        }
+    }
+
+    /// ITU-R BT.2100 HLG (ARIB STD-B67) inverse OETF for DJI 10-bit HLG (Rec.2020 primaries).
+    public enum HLGTransfer {
+        private static let a = 0.17883277
+        private static let b = 0.28466892
+        private static let c = 0.55991073
+
+        public static func inverseOETF(_ encoded: Double) -> Double {
+            let e = max(0.0, encoded)
+            if e <= 0.5 {
+                return (e * e) / 3.0
+            }
+            return (exp((e - c) / a) + b) / 12.0
+        }
+    }
+
     // MARK: - CPU Reference Grading & CST
 
     public static func inputPrimaries(for profile: ColorInputProfile) -> Primaries {
         switch profile {
         case .canonLog3ToRec709, .canonLog2ToRec709:
             cinemaGamutPrimaries
-        case .appleLogToRec709:
+        case .appleLogToRec709, .djiHLGToRec709:
             rec2020Primaries
-        case .off:
+        case .djiDLogMToRec709, .off:
             rec709Primaries
         }
     }
@@ -372,6 +401,22 @@ public enum ColorScience {
                 AppleLog.decode(rgbPrime.x),
                 AppleLog.decode(rgbPrime.y),
                 AppleLog.decode(rgbPrime.z)
+            )
+            let matrix = gamutMatrix(from: rec2020Primaries, to: rec709Primaries)
+            linear = clampNonNegative(matrix * raw)
+
+        case .djiDLogMToRec709:
+            linear = clampNonNegative(SIMD3(
+                DJIDLogM.decode(rgbPrime.x),
+                DJIDLogM.decode(rgbPrime.y),
+                DJIDLogM.decode(rgbPrime.z)
+            ))
+
+        case .djiHLGToRec709:
+            let raw = SIMD3(
+                HLGTransfer.inverseOETF(rgbPrime.x),
+                HLGTransfer.inverseOETF(rgbPrime.y),
+                HLGTransfer.inverseOETF(rgbPrime.z)
             )
             let matrix = gamutMatrix(from: rec2020Primaries, to: rec709Primaries)
             linear = clampNonNegative(matrix * raw)

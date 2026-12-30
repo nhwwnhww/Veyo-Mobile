@@ -820,4 +820,90 @@ final class VeyoMobileCoreTests: XCTestCase {
         )
         XCTAssertEqual(savings, 0.80, accuracy: 0.001)
     }
+
+    func testDJIRSDKFrameRoundTripAndStreamReassembly() {
+        let cmd = DJIRSDKCodec.buildRecordControl(deviceID: 0x0000FF44, start: true, seq: 42)
+        let decoded = DJIRSDKCodec.decodeSingleFrame(cmd)
+        XCTAssertNotNil(decoded)
+        XCTAssertEqual(decoded?.cmdSet, 0x1D)
+        XCTAssertEqual(decoded?.cmdID, 0x03)
+        XCTAssertEqual(decoded?.sequence, 42)
+        XCTAssertEqual(decoded?.payload.count, 9)
+
+        // Interleave a DUML 0x55 packet before fragmented R-SDK packets
+        let dumlNoise = DJIDUMLCodec.buildMediaListRequest(startIndex: 1, count: 20, seq: 7)
+        let highlightCmd = DJIRSDKCodec.buildKeyReport(keyCode: .highlight, seq: 43)
+        var stream = Data()
+        stream.append(dumlNoise)
+        stream.append(cmd)
+        stream.append(highlightCmd)
+
+        var parser = DJIRSDKStreamParser()
+        var recovered: [DJIRSDKFrame] = []
+        for chunk in DJIRSDKCodec.chunkForBLE(stream, maxChunkBytes: 20) {
+            recovered.append(contentsOf: parser.append(chunk))
+        }
+        XCTAssertEqual(recovered.count, 2)
+        XCTAssertEqual(recovered[0].cmdSet, 0x1D)
+        XCTAssertEqual(recovered[0].cmdID, 0x03)
+        XCTAssertEqual(recovered[1].cmdSet, 0x00)
+        XCTAssertEqual(recovered[1].cmdID, 0x11)
+    }
+
+    func testDJIRSDKTelemetryAndGPSPush() {
+        var payload = Data(repeating: 0, count: 38)
+        payload[0] = DJICameraMode.video.rawValue
+        payload[1] = DJICameraStatus.recordingOrShooting.rawValue
+        payload[5] = 0x78 // 120s
+        payload[6] = 0x00
+        payload[15] = 0x00 // 4096 MB = 4.0 GB
+        payload[16] = 0x10
+        payload[37] = 87 // 87% battery
+
+        let telemetry = DJIRSDKCodec.parseStatusPush(payload: payload)
+        XCTAssertEqual(telemetry?.mode, .video)
+        XCTAssertEqual(telemetry?.status, .recordingOrShooting)
+        XCTAssertEqual(telemetry?.recordTimeSeconds, 120)
+        XCTAssertEqual(telemetry?.freeStorageMB, 4096)
+        XCTAssertEqual(telemetry?.batteryPercent, 87)
+
+        let gpsFrame = DJIRSDKCodec.buildGPSDataPush(
+            timestamp: Date(timeIntervalSince1970: 1_767_000_000),
+            latitudeDegrees: -37.8136,
+            longitudeDegrees: 144.9631,
+            altitudeMeters: 31.5,
+            speedNorthMS: 4.2,
+            speedEastMS: -1.1,
+            seq: 99
+        )
+        let parsedGPS = DJIRSDKCodec.decodeSingleFrame(gpsFrame)
+        XCTAssertEqual(parsedGPS?.cmdSet, 0x00)
+        XCTAssertEqual(parsedGPS?.cmdID, 0x17)
+        XCTAssertEqual(parsedGPS?.payload.count, 29)
+    }
+
+    func testDJIDUMLCodecAndHighlightBridgeToLosslessSlimmer() {
+        let req = DJIDUMLCodec.buildMediaListRequest(startIndex: 1, count: 30, seq: 11)
+        let decoded = DJIDUMLCodec.decode(req)
+        XCTAssertEqual(decoded?.cmdSet, 0x00)
+        XCTAssertEqual(decoded?.cmdID, 0x26)
+        XCTAssertEqual(decoded?.sequence, 11)
+
+        let segments = DJIHighlightBridge.makeHighlightSegments(
+            fromTimestamps: [20.0, 180.0],
+            clipDuration: 300.0
+        )
+        XCTAssertEqual(segments.count, 2)
+        XCTAssertEqual(segments[0].startSeconds, 15.0, accuracy: 0.001)
+        XCTAssertEqual(segments[0].endSeconds, 25.0, accuracy: 0.001)
+
+        let slimPlan = VideoHighlightPlanner.planSlimmedSegments(
+            highlights: segments,
+            assetDuration: 300.0,
+            handleSeconds: 15.0
+        )
+        XCTAssertEqual(slimPlan.count, 2)
+        XCTAssertEqual(LogProfileHint.djiDLogMProbable.suggestedInputProfile, .djiDLogMToRec709)
+        XCTAssertEqual(LogProfileHint.djiHLGProbable.suggestedInputProfile, .djiHLGToRec709)
+    }
 }

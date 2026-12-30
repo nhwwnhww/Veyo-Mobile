@@ -30,6 +30,8 @@ public enum LogProfileHint: String, Codable, Equatable, Sendable {
     case canonLog2Probable
     case canonRAWLog
     case appleLogProbable
+    case djiDLogMProbable
+    case djiHLGProbable
 
     public var suggestedInputProfile: ColorInputProfile {
         switch self {
@@ -37,6 +39,8 @@ public enum LogProfileHint: String, Codable, Equatable, Sendable {
         case .canonLog3Probable, .canonRAWLog: .canonLog3ToRec709
         case .canonLog2Probable: .canonLog2ToRec709
         case .appleLogProbable: .appleLogToRec709
+        case .djiDLogMProbable: .djiDLogMToRec709
+        case .djiHLGProbable: .djiHLGToRec709
         }
     }
 
@@ -47,6 +51,8 @@ public enum LogProfileHint: String, Codable, Equatable, Sendable {
         case .canonLog2Probable: "C-Log2"
         case .canonRAWLog: "Cinema RAW"
         case .appleLogProbable: "Apple Log"
+        case .djiDLogMProbable: "D-Log M"
+        case .djiHLGProbable: "HLG"
         }
     }
 }

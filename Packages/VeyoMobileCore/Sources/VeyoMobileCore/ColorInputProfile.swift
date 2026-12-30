@@ -5,6 +5,8 @@ public enum ColorInputProfile: String, Codable, CaseIterable, Identifiable, Send
     case canonLog3ToRec709
     case canonLog2ToRec709
     case appleLogToRec709
+    case djiDLogMToRec709
+    case djiHLGToRec709
     case off
 
     public var id: String { rawValue }
@@ -14,6 +16,8 @@ public enum ColorInputProfile: String, Codable, CaseIterable, Identifiable, Send
         case .canonLog3ToRec709: "C-Log3 → Rec.709"
         case .canonLog2ToRec709: "C-Log2 → Rec.709"
         case .appleLogToRec709: "Apple Log → Rec.709"
+        case .djiDLogMToRec709: "DJI D-Log M → Rec.709"
+        case .djiHLGToRec709: "DJI HLG → Rec.709"
         case .off: "关闭（原片）"
         }
     }
@@ -23,6 +27,8 @@ public enum ColorInputProfile: String, Codable, CaseIterable, Identifiable, Send
         case .canonLog3ToRec709: "C-Log3"
         case .canonLog2ToRec709: "C-Log2"
         case .appleLogToRec709: "Apple Log"
+        case .djiDLogMToRec709: "D-Log M"
+        case .djiHLGToRec709: "HLG"
         case .off: "关闭"
         }
     }
@@ -32,13 +38,15 @@ public enum ColorInputProfile: String, Codable, CaseIterable, Identifiable, Send
         case .canonLog3ToRec709: "Canon Log 3 / Cinema Gamut → Rec.709"
         case .canonLog2ToRec709: "Canon Log 2 / Cinema Gamut → Rec.709"
         case .appleLogToRec709: "Apple Log / Rec.2020 → Rec.709"
+        case .djiDLogMToRec709: "DJI 10-bit D-Log M (Action 5 Pro) → Rec.709"
+        case .djiHLGToRec709: "DJI 10-bit HLG (BT.2100 / Rec.2020) → Rec.709"
         case .off: "Rec.709 原片直通"
         }
     }
 
     public var isLog: Bool {
         switch self {
-        case .canonLog3ToRec709, .canonLog2ToRec709, .appleLogToRec709: true
+        case .canonLog3ToRec709, .canonLog2ToRec709, .appleLogToRec709, .djiDLogMToRec709, .djiHLGToRec709: true
         case .off: false
         }
     }

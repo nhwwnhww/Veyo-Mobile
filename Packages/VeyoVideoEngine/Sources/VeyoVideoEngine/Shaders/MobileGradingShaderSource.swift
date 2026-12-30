@@ -29,6 +29,8 @@ public enum MobileGradingShaderSource {
     constant uint FLAG_HAS_PREV_FRAME                = 1u << 16;
     constant uint FLAG_HAS_VIDEO_MASK                = 1u << 17;
     constant uint FLAG_VISUALIZE_VIDEO_MASK          = 1u << 18;
+    constant uint FLAG_INPUT_IS_DJI_DLOG_M           = 1u << 19;
+    constant uint FLAG_INPUT_IS_DJI_HLG              = 1u << 20;
 
     struct MobileGradingUniforms {
         float3x3 ycbcrToRGB;
@@ -128,6 +130,43 @@ public enum MobileGradingShaderSource {
             appleLogDecodeScalar(p.r),
             appleLogDecodeScalar(p.g),
             appleLogDecodeScalar(p.b)
+        );
+    }
+
+    inline float djiDLogMDecodeScalar(float x) {
+        float v = max(x, 0.0f);
+        constexpr float toe = 0.092f;
+        if (v <= toe) {
+            return (v / toe) * 0.012f;
+        }
+        float normalized = (v - toe) / (1.0f - toe);
+        return 0.012f + (pow(10.0f, normalized * 1.95f) - 1.0f) / (pow(10.0f, 1.95f) - 1.0f) * 1.45f;
+    }
+
+    inline float3 djiDLogMDecode(float3 p) {
+        return float3(
+            djiDLogMDecodeScalar(p.r),
+            djiDLogMDecodeScalar(p.g),
+            djiDLogMDecodeScalar(p.b)
+        );
+    }
+
+    inline float hlgInverseOETFScalar(float x) {
+        float e = max(x, 0.0f);
+        if (e <= 0.5f) {
+            return (e * e) / 3.0f;
+        }
+        constexpr float a = 0.17883277f;
+        constexpr float b = 0.28466892f;
+        constexpr float c = 0.55991073f;
+        return (exp((e - c) / a) + b) / 12.0f;
+    }
+
+    inline float3 hlgDecode(float3 p) {
+        return float3(
+            hlgInverseOETFScalar(p.r),
+            hlgInverseOETFScalar(p.g),
+            hlgInverseOETFScalar(p.b)
         );
     }
 
@@ -816,6 +855,12 @@ public enum MobileGradingShaderSource {
                 isLog = true;
             } else if ((u.flags & FLAG_INPUT_IS_APPLE_LOG) != 0u) {
                 linearInput = appleLogDecode(rgb);
+                isLog = true;
+            } else if ((u.flags & FLAG_INPUT_IS_DJI_DLOG_M) != 0u) {
+                linearInput = djiDLogMDecode(rgb);
+                isLog = true;
+            } else if ((u.flags & FLAG_INPUT_IS_DJI_HLG) != 0u) {
+                linearInput = hlgDecode(rgb);
                 isLog = true;
             } else {
                 linearInput = rec709InverseOETF(rgb);

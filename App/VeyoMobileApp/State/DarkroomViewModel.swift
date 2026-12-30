@@ -2114,6 +2114,43 @@ public final class DarkroomViewModel {
 
     // MARK: - Zero-Copy Importing (Files / USB-C Folders & PHAsset localIdentifier)
 
+    public func importDJIDownloadedMedia(
+        fileURLs: [URL],
+        highlightsByFilename: [String: [Double]],
+        sessionHighlightsFallback: [Double] = []
+    ) async {
+        guard !fileURLs.isEmpty else { return }
+        if activeProject == nil {
+            let f = DateFormatter()
+            f.dateFormat = "MMdd-HHmm"
+            createAndOpenProject(name: "DJI Action 5 Pro \(f.string(from: Date()))", workflowMode: .video)
+        }
+        importFromFilePicker(urls: fileURLs)
+        // Wait briefly for file scan to append items, then bridge DJI Highlight timestamps into Screening highlights.
+        try? await Task.sleep(for: .milliseconds(450))
+        let targetNames = Set(fileURLs.map(\.lastPathComponent))
+        var bridgedCount = 0
+        for item in mediaItems where item.assetType == .video && targetNames.contains(item.filename) {
+            let timestamps = highlightsByFilename[item.filename] ?? sessionHighlightsFallback
+            guard !timestamps.isEmpty else { continue }
+            let duration = max(item.metadata?.durationSeconds ?? 0, (timestamps.max() ?? 0) + 15.0)
+            let segments = DJIHighlightBridge.makeHighlightSegments(
+                fromTimestamps: timestamps,
+                clipDuration: duration
+            )
+            if !segments.isEmpty {
+                videoHighlightsByClipID[item.id] = segments
+                bridgedCount += segments.count
+            }
+        }
+        if bridgedCount > 0 {
+            scheduleProjectPersist()
+            showToast("已导入 \(fileURLs.count) 个 DJI 素材并自动同步 \(bridgedCount) 处 Highlight 高光标记")
+        } else {
+            showToast("已导入 \(fileURLs.count) 个 DJI Action 5 Pro 素材")
+        }
+    }
+
     public func importFromFilePicker(urls: [URL]) {
         guard activeProject != nil, !urls.isEmpty else { return }
         isScanningFolder = true

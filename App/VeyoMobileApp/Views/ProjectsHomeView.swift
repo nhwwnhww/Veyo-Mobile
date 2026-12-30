@@ -115,6 +115,7 @@ struct ProjectsHomeView: View {
     @State private var activeSafariBookmark: InspirationBookmark?
     @State private var isShowingCamera = false
     @State private var isShowingCanonMonitor = false
+    @State private var isShowingDJICameraHub = false
     @State private var isShowingAIGovernanceSheet = false
     @ObservedObject private var lanSync: MobileLANSyncManager
     @Namespace private var filterPillNamespace
@@ -198,6 +199,9 @@ struct ProjectsHomeView: View {
         }
         .fullScreenCover(isPresented: $isShowingCanonMonitor) {
             CanonMonitorView(viewModel: viewModel)
+        }
+        .fullScreenCover(isPresented: $isShowingDJICameraHub) {
+            DJICameraHubView(viewModel: viewModel)
         }
         .onAppear {
             lanSync.start()
@@ -538,15 +542,25 @@ struct ProjectsHomeView: View {
 
             Spacer(minLength: 4)
 
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                isShowingCanonMonitor = true
+            Menu {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    isShowingCanonMonitor = true
+                } label: {
+                    Label("佳能无线监看与遥控", systemImage: "video.badge.waveform")
+                }
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    isShowingDJICameraHub = true
+                } label: {
+                    Label("DJI Action 5 Pro 遥控与导片", systemImage: "camera.metering.center.weighted")
+                }
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "video.badge.waveform")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(VeyoTheme.accent)
-                    Text("监看")
+                    Text("相机")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(VeyoTheme.textPrimary)
                 }

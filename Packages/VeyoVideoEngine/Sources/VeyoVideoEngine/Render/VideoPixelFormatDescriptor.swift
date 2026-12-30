@@ -171,9 +171,9 @@ public struct VideoPixelFormatDescriptor: Equatable, Sendable {
             }
         }
         switch inputProfile {
-        case .appleLogToRec709:
+        case .appleLogToRec709, .djiHLGToRec709:
             return ColorScience.rec2020Luma
-        case .canonLog3ToRec709, .canonLog2ToRec709, .off:
+        case .canonLog3ToRec709, .canonLog2ToRec709, .djiDLogMToRec709, .off:
             return ColorScience.rec709Luma
         }
     }

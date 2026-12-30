@@ -234,7 +234,8 @@ public final class DJIWiFiMediaService {
                         0,
                         NI_NUMERICHOST
                     )
-                    let ip = String(cString: hostname)
+                    let nulIdx = hostname.firstIndex(of: 0) ?? hostname.endIndex
+                    let ip = String(decoding: hostname[..<nulIdx].map { UInt8(bitPattern: $0) }, as: UTF8.self)
                     if !ip.isEmpty && !ip.hasPrefix("169.254.") {
                         en0IP = ip
                         break
@@ -253,7 +254,13 @@ public final class DJIWiFiMediaService {
     public func handleAppBecameActive() async {
         _ = refreshLocalWiFiInterfaceStatus()
         guard needsManualWiFiSettingsFallback || isConnectedToCameraWiFi || diagnostics.isOnCameraSubnet else { return }
-        if diagnostics.isOnCameraSubnet || (await probeCameraHTTPReachable()) {
+        let reachable: Bool
+        if diagnostics.isOnCameraSubnet {
+            reachable = true
+        } else {
+            reachable = await probeCameraHTTPReachable()
+        }
+        if reachable {
             needsManualWiFiSettingsFallback = false
             isConnectedToCameraWiFi = true
             await refreshRemoteMediaList()

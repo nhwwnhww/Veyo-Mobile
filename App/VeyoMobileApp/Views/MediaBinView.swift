@@ -30,6 +30,7 @@ struct MediaBinView: View {
     @State private var isShowingBatchDeleteDialog = false
     @State private var isShowingBatchDownloadDialog = false
     @State private var isPerformingBatchDelete = false
+    @State private var quickTrimSource: QuickVideoTrimSource?
 
     private static let dateFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -114,7 +115,13 @@ struct MediaBinView: View {
                                 },
                                 onSetRating: { newRating in
                                     viewModel.setRating(newRating, for: item.id)
-                                }
+                                },
+                                onQuickTrim: (item.assetType == .video && item.availability == .available && item.containerKind != .canonCRM)
+                                    ? {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        quickTrimSource = .projectItem(item)
+                                    }
+                                    : nil
                             )
                         }
                     }
@@ -178,6 +185,9 @@ struct MediaBinView: View {
             if validIDs.isEmpty && isSelectionMode {
                 exitSelectionMode()
             }
+        }
+        .fullScreenCover(item: $quickTrimSource) { source in
+            QuickVideoHighlightTrimSheet(source: source, viewModel: viewModel) { _ in }
         }
     }
 
@@ -750,6 +760,7 @@ private struct MediaBinCardView: View {
     let onTap: () -> Void
     let onLongPress: () -> Void
     let onSetRating: (Int) -> Void
+    let onQuickTrim: (() -> Void)?
 
     var body: some View {
         Group {
@@ -870,6 +881,17 @@ private struct MediaBinCardView: View {
                         }
                         Spacer()
                         HStack {
+                            if !isSelectionMode, let onQuickTrim {
+                                Button(action: onQuickTrim) {
+                                    Label("快剪", systemImage: "scissors")
+                                        .font(.system(size: isLarge ? 10 : 9, weight: .bold))
+                                        .foregroundStyle(VeyoTheme.onAccent)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(VeyoTheme.accent.opacity(0.92), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
                             Spacer()
                             if let dur = item.metadata?.durationSeconds, dur > 0 {
                                 Text(VideoClipMetadata.formatDuration(dur))

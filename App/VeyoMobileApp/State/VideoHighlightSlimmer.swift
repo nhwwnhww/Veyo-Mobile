@@ -1,5 +1,7 @@
 import AVFoundation
+@preconcurrency import CoreLocation
 import Foundation
+@preconcurrency import Photos
 import VeyoMobileCore
 
 /// Output descriptor for one verified slimmed physical video file on disk.
@@ -8,6 +10,36 @@ public struct SlimmedHighlightFileResult: Sendable {
     public let outputURL: URL
     public let fileSizeBytes: Int64
     public let actualDurationSeconds: Double
+}
+
+/// Summary returned after Step 1 ("Save as New Clip") completes and every output file is verified,
+/// before asking the user for explicit consent to delete the bloated original video.
+public struct SavedHighlightClipsSummary: Equatable, Sendable {
+    public let clipCount: Int
+    public let totalOutputBytes: Int64
+    public let originalFileBytes: Int64
+    public let savedToPhotosCount: Int
+    public let retainedDurationSeconds: Double
+    public let originalDurationSeconds: Double
+    public let handleSeconds: Double
+
+    public var estimatedFreedBytes: Int64 {
+        max(0, originalFileBytes - totalOutputBytes)
+    }
+
+    public var estimatedSavingsPercent: Int {
+        if originalFileBytes > 0 {
+            let ratio = max(0, min(1, Double(originalFileBytes - totalOutputBytes) / Double(originalFileBytes)))
+            return Int((ratio * 100).rounded())
+        }
+        guard originalDurationSeconds > 0 else { return 0 }
+        let ratio = max(0, min(1, (originalDurationSeconds - retainedDurationSeconds) / originalDurationSeconds))
+        return Int((ratio * 100).rounded())
+    }
+}
+
+private struct SendableLocationBox: @unchecked Sendable {
+    let location: CLLocation?
 }
 
 public enum VideoHighlightSlimmerError: Error, LocalizedError, Sendable {
@@ -39,6 +71,7 @@ public enum VideoHighlightSlimmer {
         projectID: UUID,
         baseFilename: String,
         mergedRanges: [VideoHighlightMergedRange],
+        destinationDirectory: URL? = nil,
         onProgress: (@Sendable (Int, Int) -> Void)? = nil
     ) async throws -> [SlimmedHighlightFileResult] {
         guard !mergedRanges.isEmpty else {
@@ -46,12 +79,17 @@ public enum VideoHighlightSlimmer {
         }
 
         let fm = FileManager.default
-        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? fm.temporaryDirectory
-        let outputDir = appSupport
-            .appendingPathComponent("VeyoMobile", isDirectory: true)
-            .appendingPathComponent("SlimmedHighlights", isDirectory: true)
-            .appendingPathComponent(projectID.uuidString, isDirectory: true)
+        let outputDir: URL
+        if let destinationDirectory {
+            outputDir = destinationDirectory
+        } else {
+            let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? fm.temporaryDirectory
+            outputDir = appSupport
+                .appendingPathComponent("VeyoMobile", isDirectory: true)
+                .appendingPathComponent("SlimmedHighlights", isDirectory: true)
+                .appendingPathComponent(projectID.uuidString, isDirectory: true)
+        }
         try fm.createDirectory(at: outputDir, withIntermediateDirectories: true)
 
         let asset = AVURLAsset(url: sourceURL)
@@ -163,5 +201,32 @@ public enum VideoHighlightSlimmer {
             throw VideoHighlightSlimmerError.exportFailed(lastError.localizedDescription)
         }
         throw VideoHighlightSlimmerError.exportSessionCreationFailed
+    }
+
+    /// Saves a verified slimmed video file as a new clip in iOS Photos Library ("Save as New Clip" semantics),
+    /// preserving original capture date and GPS location when available.
+    public static func saveVideoToPhotosLibrary(
+        fileURL: URL,
+        creationDate: Date?,
+        location: CLLocation?
+    ) async throws {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        guard status == .authorized || status == .limited else {
+            throw VideoHighlightSlimmerError.exportFailed("未获得系统「照片」写入权限")
+        }
+        let locBox = SendableLocationBox(location: location)
+        try await PHPhotoLibrary.shared().performChanges {
+            let request = PHAssetCreationRequest.forAsset()
+            let options = PHAssetResourceCreationOptions()
+            options.originalFilename = fileURL.lastPathComponent
+            options.shouldMoveFile = false
+            request.addResource(with: .video, fileURL: fileURL, options: options)
+            if let creationDate {
+                request.creationDate = creationDate
+            }
+            if let loc = locBox.location {
+                request.location = loc
+            }
+        }
     }
 }

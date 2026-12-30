@@ -1821,6 +1821,146 @@ public final class DarkroomViewModel {
         }
     }
 
+    /// Step 1 of two-step "Save as New Clip" quick-trim workflow for project videos.
+    /// Losslessly saves marked highlights (+±handleSeconds safety buffers) as new verified clips
+    /// and optionally saves them to iOS Photos Library when the source originated from Photos.
+    /// Does NOT delete the original video; the caller presents a confirmation with space savings
+    /// and calls `removeItemsFromProject(ids: [clipID], deleteOriginalFiles: true)` only if the user agrees.
+    public func saveProjectVideoHighlightsAsNewClips(
+        clipID: UUID,
+        highlights: [VideoHighlightSegment],
+        handleSeconds: Double = VideoHighlightPlanner.defaultHandleSeconds,
+        alsoSaveToPhotosLibrary: Bool = true,
+        onProgress: (@MainActor (String) -> Void)? = nil
+    ) async throws -> SavedHighlightClipsSummary {
+        guard let projectID = activeProject?.id,
+              let originalItem = mediaItems.first(where: { $0.id == clipID && $0.assetType == .video }) else {
+            throw VideoHighlightSlimmerError.exportFailed("未找到对应的项目视频")
+        }
+        guard !highlights.isEmpty else {
+            throw VideoHighlightSlimmerError.noHighlightsPlanned
+        }
+        guard !isSlimmingVideoHighlights else {
+            throw VideoHighlightSlimmerError.exportFailed("已有高光拆切任务正在进行")
+        }
+
+        isSlimmingVideoHighlights = true
+        videoSlimmingProgressText = "正在准备无损存为新片段…"
+        defer {
+            isSlimmingVideoHighlights = false
+            videoSlimmingProgressText = nil
+        }
+
+        guard let playableURL = await resolvePlayableVideoURL(for: originalItem) else {
+            throw VideoHighlightSlimmerError.exportFailed("无法读取原视频文件")
+        }
+
+        let scoped = playableURL.startAccessingSecurityScopedResource()
+        defer { if scoped { playableURL.stopAccessingSecurityScopedResource() } }
+
+        let asset = AVURLAsset(url: playableURL)
+        let duration = (try? await asset.load(.duration).seconds) ?? originalItem.metadata?.durationSeconds ?? 0
+        let mergedRanges = VideoHighlightPlanner.planSlimmedSegments(
+            highlights: highlights,
+            assetDuration: duration,
+            handleSeconds: handleSeconds
+        )
+        guard !mergedRanges.isEmpty else {
+            throw VideoHighlightSlimmerError.noHighlightsPlanned
+        }
+
+        let originalBytes: Int64 = {
+            if let known = originalItem.fileSizeBytes, known > 0 { return known }
+            let attrs = try? FileManager.default.attributesOfItem(atPath: playableURL.path)
+            return (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        }()
+
+        let extractedFiles = try await VideoHighlightSlimmer.extractSlimmedFiles(
+            sourceURL: playableURL,
+            projectID: projectID,
+            baseFilename: originalItem.filename,
+            mergedRanges: mergedRanges
+        ) { current, total in
+            Task { @MainActor [weak self] in
+                let text = "正在无损存为新片段 (\(current)/\(total))…"
+                self?.videoSlimmingProgressText = text
+                onProgress?(text)
+            }
+        }
+
+        var savedToPhotosCount = 0
+        if alsoSaveToPhotosLibrary, let localID = originalItem.photoLocalIdentifier {
+            let phAsset = PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: nil).firstObject
+            for (idx, fileResult) in extractedFiles.enumerated() {
+                onProgress?("正在写入系统相册 (\(idx + 1)/\(extractedFiles.count))…")
+                try await VideoHighlightSlimmer.saveVideoToPhotosLibrary(
+                    fileURL: fileResult.outputURL,
+                    creationDate: phAsset?.creationDate ?? originalItem.captureDate,
+                    location: phAsset?.location
+                )
+                savedToPhotosCount += 1
+            }
+        }
+
+        var addedIDs: [UUID] = []
+        let baseGrade = gradesByClipID[clipID] ?? .default
+        let insertIndex = mediaItems.firstIndex(where: { $0.id == clipID }) ?? mediaItems.count
+        var nextInsert = insertIndex
+        var highlightOrdinal = 1
+        let stem = (originalItem.filename as NSString).deletingPathExtension
+
+        for fileResult in extractedFiles {
+            for mapping in fileResult.mergedRange.mappings {
+                let newID = UUID()
+                let displayName = "\(stem)_高光\(highlightOrdinal).\(fileResult.outputURL.pathExtension)"
+                highlightOrdinal += 1
+                let newItem = MediaBinItem(
+                    id: newID,
+                    url: fileResult.outputURL,
+                    filename: displayName,
+                    containerKind: .standardVideo,
+                    assetType: .video,
+                    captureDate: originalItem.captureDate,
+                    importedDate: Date(),
+                    rating: max(originalItem.rating, 3),
+                    metadata: nil,
+                    fileSizeBytes: fileResult.fileSizeBytes,
+                    isTemporaryCopy: false,
+                    scopeRootID: nil,
+                    availability: .available,
+                    relativePath: nil,
+                    bookmarkData: nil,
+                    folderBookmarkKey: nil,
+                    photoLocalIdentifier: nil,
+                    photoFormatBadge: nil
+                )
+                mediaItems.insert(newItem, at: min(nextInsert, mediaItems.count))
+                nextInsert += 1
+                var clippedGrade = baseGrade
+                clippedGrade.trimRange = mapping.localTrimRange
+                gradesByClipID[newID] = clippedGrade
+                addedIDs.append(newID)
+            }
+        }
+
+        videoHighlightsByClipID.removeValue(forKey: clipID)
+        persistActiveProject()
+        enqueueMetadataAndThumbnails(for: addedIDs)
+
+        let totalOutputBytes = extractedFiles.reduce(Int64(0)) { $0 + $1.fileSizeBytes }
+        let retainedDuration = extractedFiles.reduce(0.0) { $0 + $1.actualDurationSeconds }
+
+        return SavedHighlightClipsSummary(
+            clipCount: extractedFiles.count,
+            totalOutputBytes: totalOutputBytes,
+            originalFileBytes: originalBytes,
+            savedToPhotosCount: savedToPhotosCount,
+            retainedDurationSeconds: retainedDuration,
+            originalDurationSeconds: duration,
+            handleSeconds: handleSeconds
+        )
+    }
+
     private func removeDiskFileSafely(for item: MediaBinItem) -> Bool {
         if item.isTemporaryCopy {
             do {
@@ -3001,6 +3141,10 @@ public final class DarkroomViewModel {
             reachabilityPollingTask?.cancel()
             reachabilityPollingTask = nil
         }
+    }
+
+    public func postToast(_ message: String) {
+        showToast(message)
     }
 
     private func showToast(_ message: String) {

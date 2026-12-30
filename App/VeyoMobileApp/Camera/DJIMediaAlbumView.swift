@@ -141,6 +141,7 @@ struct DJIMediaAlbumView: View {
     @State private var isPasswordVisible: Bool = false
     @State private var isImportingLocal: Bool = false
     @State private var localStore = LocalPhotosAlbumStore()
+    @State private var quickTrimSource: QuickVideoTrimSource?
 
     private let gridColumns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
 
@@ -189,6 +190,13 @@ struct DJIMediaAlbumView: View {
         .onChange(of: sourceTab) { _, newTab in
             if newTab == .local && localStore.items.isEmpty {
                 Task { await localStore.loadLibrary() }
+            }
+        }
+        .fullScreenCover(item: $quickTrimSource) { source in
+            QuickVideoHighlightTrimSheet(source: source, viewModel: viewModel) { didMutate in
+                if didMutate {
+                    Task { await localStore.loadLibrary() }
+                }
             }
         }
     }
@@ -713,6 +721,11 @@ struct DJIMediaAlbumView: View {
         let thumb = localStore.thumbnails[item.id]
 
         return Button {
+            if !isSelectionMode && item.isVideo {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                quickTrimSource = .photoLibrary(localIdentifier: item.id, filename: nil)
+                return
+            }
             if !isSelectionMode {
                 isSelectionMode = true
             }
@@ -761,6 +774,13 @@ struct DJIMediaAlbumView: View {
                     if isSelectionMode || isSelected {
                         selectionBadge(isSelected: isSelected)
                             .padding(6)
+                    } else if item.isVideo {
+                        Image(systemName: "scissors")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(5)
+                            .background(Color.black.opacity(0.55), in: Circle())
+                            .padding(5)
                     }
                 }
                 .clipped()

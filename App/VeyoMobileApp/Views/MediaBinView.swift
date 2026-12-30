@@ -28,6 +28,7 @@ struct MediaBinView: View {
     @State private var isSelectionMode = false
     @State private var selectedIDs: Set<UUID> = []
     @State private var isShowingBatchDeleteDialog = false
+    @State private var isShowingBatchDownloadDialog = false
     @State private var isPerformingBatchDelete = false
 
     private static let dateFormatter: DateFormatter = {
@@ -133,6 +134,11 @@ struct MediaBinView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .overlay {
+            if viewModel.isBatchDownloadingToPhotos {
+                batchDownloadProgressOverlay
+            }
+        }
         .confirmationDialog(
             "删除所选 \(selectedIDs.count) 个素材",
             isPresented: $isShowingBatchDeleteDialog,
@@ -147,6 +153,21 @@ struct MediaBinView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("选择「同时删除原始档案」会移除磁碟/读卡器上的文件，或在相册中移至最近删除。")
+        }
+        .confirmationDialog(
+            "将所选 \(selectedDownloadablePhotoIDs.count) 张照片存到系统「照片」",
+            isPresented: $isShowingBatchDownloadDialog,
+            titleVisibility: .visible
+        ) {
+            Button("下载到「照片」（保留原文件）") {
+                performBatchDownloadToPhotos(deleteOriginals: false)
+            }
+            Button("下载到「照片」并删除原文件", role: .destructive) {
+                performBatchDownloadToPhotos(deleteOriginals: true)
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("照片将按原图格式归入 iOS 系统「照片」。若选择下载并删除，仅在确认保存成功后才会删除原文件。")
         }
         .onChange(of: viewModel.activeProject?.id) { _, _ in
             exitSelectionMode()
@@ -242,6 +263,21 @@ struct MediaBinView: View {
                     }
                     .buttonStyle(.plain)
                 }
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        isSelectionMode = true
+                    }
+                } label: {
+                    Label("选择", systemImage: "checkmark.circle")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(VeyoTheme.controlSurface, in: Capsule())
+                }
+                .buttonStyle(.plain)
             }
 
             // Availability filter strip [ 全部 | 在線 | 離線 ] + [ 1列 | 2列 | 4列 ] density switcher
@@ -386,8 +422,10 @@ struct MediaBinView: View {
     private var multiSelectBottomActionBar: some View {
         let canBatchInsertToTimeline = viewModel.activeProjectWorkflowMode != .photo
         let timelineInsertableIDs = selectedTimelineInsertableIDs
+        let downloadablePhotoCount = selectedDownloadablePhotoIDs.count
+        let isBusy = isPerformingBatchDelete || viewModel.isBatchDownloadingToPhotos
 
-        return HStack(spacing: 8) {
+        return HStack(spacing: 6) {
             Menu {
                 ForEach((1...5).reversed(), id: \.self) { stars in
                     Button {
@@ -403,19 +441,19 @@ struct MediaBinView: View {
                     Label("清除评分 (0 星)", systemImage: "star.slash")
                 }
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     Image(systemName: "star.fill")
                         .foregroundStyle(selectedIDs.isEmpty ? VeyoTheme.textMuted : VeyoTheme.ratingStar)
-                    Text(canBatchInsertToTimeline ? "评分" : "批量评分")
+                    Text("评分")
                         .lineLimit(1)
                 }
-                .font(.subheadline.weight(.semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(selectedIDs.isEmpty ? VeyoTheme.textMuted : VeyoTheme.textPrimary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 11)
                 .background(VeyoTheme.controlSurface, in: Capsule())
             }
-            .disabled(selectedIDs.isEmpty || isPerformingBatchDelete)
+            .disabled(selectedIDs.isEmpty || isBusy)
 
             Menu {
                 if selectedIDs.count == 1, let singleID = selectedIDs.first {
@@ -432,47 +470,64 @@ struct MediaBinView: View {
                 }
                 .disabled(!viewModel.canPasteGrade(to: selectedIDs))
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     Image(systemName: "doc.on.doc")
                         .foregroundStyle(selectedIDs.isEmpty ? VeyoTheme.textMuted : VeyoTheme.accent)
                     Text("调色")
                         .lineLimit(1)
                 }
-                .font(.subheadline.weight(.semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(selectedIDs.isEmpty ? VeyoTheme.textMuted : VeyoTheme.textPrimary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 11)
                 .background(VeyoTheme.controlSurface, in: Capsule())
             }
-            .disabled(selectedIDs.isEmpty || isPerformingBatchDelete || (selectedIDs.count > 1 && !viewModel.canPasteGrade(to: selectedIDs)))
+            .disabled(selectedIDs.isEmpty || isBusy || (selectedIDs.count > 1 && !viewModel.canPasteGrade(to: selectedIDs)))
+
+            Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                isShowingBatchDownloadDialog = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "square.and.arrow.down")
+                    Text("存照片")
+                        .lineLimit(1)
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(downloadablePhotoCount == 0 ? VeyoTheme.textMuted : VeyoTheme.onAccent)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 11)
+                .background(
+                    downloadablePhotoCount == 0 ? VeyoTheme.accent.opacity(0.28) : VeyoTheme.accent,
+                    in: Capsule()
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(downloadablePhotoCount == 0 || isBusy)
 
             if canBatchInsertToTimeline {
                 Button {
                     performBatchInsertToTimeline()
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         Image(systemName: "plus.rectangle.on.rectangle")
-                        Text(timelineInsertableIDs.isEmpty ? "加入时间轴" : "时间轴 (\(timelineInsertableIDs.count))")
-                            .monospacedDigit()
+                        Text("时间轴")
                             .lineLimit(1)
                     }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(timelineInsertableIDs.isEmpty ? VeyoTheme.textMuted : VeyoTheme.onAccent)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(timelineInsertableIDs.isEmpty ? VeyoTheme.textMuted : VeyoTheme.textPrimary)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 11)
-                    .background(
-                        timelineInsertableIDs.isEmpty ? VeyoTheme.accent.opacity(0.28) : VeyoTheme.accent,
-                        in: Capsule()
-                    )
+                    .background(VeyoTheme.controlSurface, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(timelineInsertableIDs.isEmpty || isPerformingBatchDelete)
+                .disabled(timelineInsertableIDs.isEmpty || isBusy)
             }
 
             Button {
                 isShowingBatchDeleteDialog = true
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     if isPerformingBatchDelete {
                         ProgressView()
                             .tint(VeyoTheme.textPrimary)
@@ -484,7 +539,7 @@ struct MediaBinView: View {
                         .monospacedDigit()
                         .lineLimit(1)
                 }
-                .font(.subheadline.weight(.semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(selectedIDs.isEmpty ? VeyoTheme.textMuted : VeyoTheme.textPrimary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 11)
@@ -494,7 +549,7 @@ struct MediaBinView: View {
                 )
             }
             .buttonStyle(.plain)
-            .disabled(selectedIDs.isEmpty || isPerformingBatchDelete)
+            .disabled(selectedIDs.isEmpty || isBusy)
         }
         .padding(10)
         .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -502,6 +557,68 @@ struct MediaBinView: View {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .stroke(VeyoTheme.border, lineWidth: 1)
         )
+    }
+
+    private var selectedDownloadablePhotoIDs: Set<UUID> {
+        Set(viewModel.filteredAndSortedItems.compactMap { item in
+            guard selectedIDs.contains(item.id), item.assetType == .photo, item.availability == .available else {
+                return nil
+            }
+            return item.id
+        })
+    }
+
+    private func performBatchDownloadToPhotos(deleteOriginals: Bool) {
+        let targetIDs = selectedDownloadablePhotoIDs
+        guard !targetIDs.isEmpty else { return }
+        viewModel.batchDownloadPhotosToLibrary(
+            ids: targetIDs,
+            deleteOriginalsAfterDownload: deleteOriginals
+        ) {
+            exitSelectionMode()
+        }
+    }
+
+    private var batchDownloadProgressOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.45)
+                .ignoresSafeArea()
+            VStack(spacing: 12) {
+                HStack {
+                    Label("正在保存到系统「照片」", systemImage: "square.and.arrow.down")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                    Spacer()
+                    Text("\(viewModel.batchDownloadCurrentIndex) / \(viewModel.batchDownloadTotalCount)")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(VeyoTheme.accent)
+                }
+                ProgressView(value: viewModel.batchDownloadOverallProgress)
+                    .tint(VeyoTheme.accent)
+                if !viewModel.batchDownloadCurrentFilename.isEmpty {
+                    Text(viewModel.batchDownloadCurrentFilename)
+                        .font(.caption2)
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Button("取消下载") {
+                    viewModel.cancelBatchDownloadToPhotos()
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(VeyoTheme.destructive)
+                .padding(.top, 2)
+            }
+            .padding(16)
+            .frame(maxWidth: 300)
+            .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(VeyoTheme.border, lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.4), radius: 16, y: 8)
+        }
     }
 
     private var selectedTimelineInsertableIDs: [UUID] {

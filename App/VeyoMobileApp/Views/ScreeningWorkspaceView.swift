@@ -168,6 +168,7 @@ private struct PhotoScreeningDeckView: View {
     @State private var selectedBatchIDs: Set<UUID> = []
     @State private var isGridMultiSelectActive: Bool = false
     @State private var isShowingBatchDeleteDialog: Bool = false
+    @State private var isShowingBatchDownloadDialog: Bool = false
     @State private var isShowingBatchAIRetouchSheet: Bool = false
 
     private var displayedItems: [MediaBinItem] {
@@ -507,6 +508,26 @@ private struct PhotoScreeningDeckView: View {
         } message: {
             Text("将对已选择的 \(selectedBatchIDs.count) 张照片执行批量移除或彻底删除原文件。")
         }
+        .confirmationDialog(
+            "将已选的 \(selectedBatchIDs.count) 张照片存到系统「照片」",
+            isPresented: $isShowingBatchDownloadDialog,
+            titleVisibility: .visible
+        ) {
+            Button("下载到「照片」（保留原文件）") {
+                performBatchDownloadToPhotos(deleteOriginals: false)
+            }
+            Button("下载到「照片」并删除原文件", role: .destructive) {
+                performBatchDownloadToPhotos(deleteOriginals: true)
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("照片将按原图格式归入 iOS 系统「照片」。若选择下载并删除，仅在确认保存成功后才会删除原文件。")
+        }
+        .overlay {
+            if viewModel.isBatchDownloadingToPhotos {
+                screeningBatchDownloadOverlay
+            }
+        }
         .sheet(isPresented: $isShowingBatchAIRetouchSheet) {
             BatchAIRetouchSheetView(
                 viewModel: viewModel,
@@ -642,100 +663,119 @@ private struct PhotoScreeningDeckView: View {
     private var batchActionBar: some View {
         let count = selectedBatchIDs.count
         let allSelected = !displayedItems.isEmpty && displayedItems.allSatisfy { selectedBatchIDs.contains($0.id) }
-        return HStack(spacing: 8) {
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    if allSelected {
-                        selectedBatchIDs.removeAll()
-                    } else {
-                        selectedBatchIDs = Set(displayedItems.map(\.id))
-                    }
-                }
-            } label: {
-                Text(allSelected ? "取消全选" : "已选 \(count)")
-                    .font(.caption2.weight(.bold).monospacedDigit())
-                    .foregroundStyle(VeyoTheme.accent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(VeyoTheme.accent.opacity(0.16), in: Capsule())
-            }
-            .buttonStyle(.plain)
-
-            // Batch Rating Menu (1–5★ / Clear)
-            Menu {
-                ForEach([5, 4, 3, 2, 1, 0], id: \.self) { stars in
+        return HStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
                     Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            if allSelected {
+                                selectedBatchIDs.removeAll()
+                            } else {
+                                selectedBatchIDs = Set(displayedItems.map(\.id))
+                            }
+                        }
+                    } label: {
+                        Text(allSelected ? "取消全选" : "已选 \(count)")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(VeyoTheme.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(VeyoTheme.accent.opacity(0.16), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    // Batch Rating Menu (1–5★ / Clear)
+                    Menu {
+                        ForEach([5, 4, 3, 2, 1, 0], id: \.self) { stars in
+                            Button {
+                                let ids = selectedBatchIDs
+                                viewModel.setRating(stars, for: ids)
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    selectedBatchIDs.removeAll()
+                                    isGridMultiSelectActive = false
+                                }
+                            } label: {
+                                Label(
+                                    stars == 0 ? "清除评分" : "批量评为 \(stars) 星",
+                                    systemImage: stars == 0 ? "star.slash" : "star.fill"
+                                )
+                            }
+                        }
+                    } label: {
+                        Label("评分", systemImage: "star.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(VeyoTheme.ratingStar)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(VeyoTheme.controlSurface, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    // Batch Keep (marks 5★)
+                    Button {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         let ids = selectedBatchIDs
-                        viewModel.setRating(stars, for: ids)
+                        viewModel.setRating(5, for: ids)
                         withAnimation(.easeInOut(duration: 0.16)) {
                             selectedBatchIDs.removeAll()
                             isGridMultiSelectActive = false
                         }
                     } label: {
-                        Label(
-                            stars == 0 ? "清除评分" : "批量评为 \(stars) 星",
-                            systemImage: stars == 0 ? "star.slash" : "star.fill"
-                        )
+                        Label("保留", systemImage: "checkmark.circle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(VeyoTheme.onAccent)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(VeyoTheme.accent, in: Capsule())
                     }
+                    .buttonStyle(.plain)
+
+                    // Batch Download to Apple Photos (Keep or Delete Originals)
+                    Button {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        isShowingBatchDownloadDialog = true
+                    } label: {
+                        Label("存照片", systemImage: "square.and.arrow.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(Color.blue.opacity(0.88), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(viewModel.isBatchDownloadingToPhotos)
+
+                    // P8 Batch Personal Style AI Retouch
+                    Button {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        isShowingBatchAIRetouchSheet = true
+                    } label: {
+                        Label("AI修图", systemImage: "sparkles")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(Color.purple.opacity(0.88), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(viewModel.isBatchAIRetouching)
+
+                    // Batch Delete (2-tier confirmation)
+                    Button {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        isShowingBatchDeleteDialog = true
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.red.opacity(0.88), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
-            } label: {
-                Label("评分", systemImage: "star.fill")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(VeyoTheme.ratingStar)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .background(VeyoTheme.controlSurface, in: Capsule())
             }
-            .buttonStyle(.plain)
-
-            // Batch Keep (marks 5★)
-            Button {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                let ids = selectedBatchIDs
-                viewModel.setRating(5, for: ids)
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    selectedBatchIDs.removeAll()
-                    isGridMultiSelectActive = false
-                }
-            } label: {
-                Label("保留", systemImage: "checkmark.circle.fill")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(VeyoTheme.onAccent)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .background(VeyoTheme.accent, in: Capsule())
-            }
-            .buttonStyle(.plain)
-
-            // P8 Batch Personal Style AI Retouch
-            Button {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                isShowingBatchAIRetouchSheet = true
-            } label: {
-                Label("AI修图", systemImage: "sparkles")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .background(Color.purple.opacity(0.88), in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(viewModel.isBatchAIRetouching)
-
-            // Batch Delete (2-tier confirmation)
-            Button {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                isShowingBatchDeleteDialog = true
-            } label: {
-                Label("删除", systemImage: "trash")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.red.opacity(0.88), in: Capsule())
-            }
-            .buttonStyle(.plain)
 
             Button {
                 withAnimation(.easeInOut(duration: 0.16)) {
@@ -754,6 +794,66 @@ private struct PhotoScreeningDeckView: View {
         .background(.ultraThinMaterial, in: Capsule())
         .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.85))
         .shadow(color: Color.black.opacity(0.38), radius: 12, y: 4)
+        .padding(.horizontal, 10)
+    }
+
+    private func performBatchDownloadToPhotos(deleteOriginals: Bool) {
+        let ids = selectedBatchIDs
+        guard !ids.isEmpty else { return }
+        if deleteOriginals {
+            advanceSelectionBeforeRemoving(ids)
+        }
+        viewModel.batchDownloadPhotosToLibrary(
+            ids: ids,
+            deleteOriginalsAfterDownload: deleteOriginals
+        ) {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                selectedBatchIDs.removeAll()
+                isGridMultiSelectActive = false
+            }
+        }
+    }
+
+    private var screeningBatchDownloadOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.45)
+                .ignoresSafeArea()
+            VStack(spacing: 12) {
+                HStack {
+                    Label("正在保存到系统「照片」", systemImage: "square.and.arrow.down")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                    Spacer()
+                    Text("\(viewModel.batchDownloadCurrentIndex) / \(viewModel.batchDownloadTotalCount)")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(VeyoTheme.accent)
+                }
+                ProgressView(value: viewModel.batchDownloadOverallProgress)
+                    .tint(VeyoTheme.accent)
+                if !viewModel.batchDownloadCurrentFilename.isEmpty {
+                    Text(viewModel.batchDownloadCurrentFilename)
+                        .font(.caption2)
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Button("取消下载") {
+                    viewModel.cancelBatchDownloadToPhotos()
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(VeyoTheme.destructive)
+                .padding(.top, 2)
+            }
+            .padding(16)
+            .frame(maxWidth: 300)
+            .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(VeyoTheme.border, lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.4), radius: 16, y: 8)
+        }
     }
 
     private func rightFloatingThumbBar(for item: MediaBinItem, isCompactLandscape: Bool) -> some View {

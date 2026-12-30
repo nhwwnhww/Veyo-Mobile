@@ -267,6 +267,13 @@ public final class DarkroomViewModel {
     private var batchExportTask: Task<Void, Never>?
     private var batchExportTempDirectory: URL?
 
+    // Batch Download to Apple Photos state (MediaBin / Screening multi-select)
+    public var isBatchDownloadingToPhotos: Bool = false
+    public var batchDownloadCurrentIndex: Int = 0
+    public var batchDownloadTotalCount: Int = 0
+    public var batchDownloadCurrentFilename: String = ""
+    private var batchDownloadTask: Task<Void, Never>?
+
     // P8 Batch AI Retouching state (Screening -> Batch Personal Style AI -> Batch Export)
     public var isBatchAIRetouching: Bool = false
     public var batchAIRetouchCurrentIndex: Int = 0
@@ -591,6 +598,11 @@ public final class DarkroomViewModel {
         let completedBase = Double(max(0, batchExportCurrentIndex - 1))
         let frac = (completedBase + min(max(batchExportCurrentItemFraction, 0), 1)) / Double(batchExportTotalCount)
         return min(max(frac, 0), 1)
+    }
+
+    public var batchDownloadOverallProgress: Double {
+        guard batchDownloadTotalCount > 0 else { return 0 }
+        return min(max(Double(batchDownloadCurrentIndex) / Double(batchDownloadTotalCount), 0), 1)
     }
 
     public var currentMediaPositionText: String? {
@@ -988,6 +1000,12 @@ public final class DarkroomViewModel {
         batchExportSummary = nil
         isShowingBatchShareSheet = false
         cleanupBatchExportTempFiles()
+        batchDownloadTask?.cancel()
+        batchDownloadTask = nil
+        isBatchDownloadingToPhotos = false
+        batchDownloadCurrentIndex = 0
+        batchDownloadTotalCount = 0
+        batchDownloadCurrentFilename = ""
 
         pauseWorkspacePlayback()
         workspaceFilmstripTask?.cancel()
@@ -1841,6 +1859,172 @@ public final class DarkroomViewModel {
             return true
         } catch {
             return false
+        }
+    }
+
+    // MARK: - Batch Download Originals to Apple Photos
+
+    public func cancelBatchDownloadToPhotos() {
+        batchDownloadTask?.cancel()
+    }
+
+    public func batchDownloadPhotosToLibrary(
+        ids: Set<UUID>,
+        deleteOriginalsAfterDownload: Bool,
+        onComplete: (@MainActor () -> Void)? = nil
+    ) {
+        guard !isBatchDownloadingToPhotos, !isBatchExporting else {
+            showToast("当前有批量导出或下载任务正在进行，请稍候")
+            return
+        }
+
+        let targetPhotos = mediaItems.filter {
+            ids.contains($0.id) && $0.assetType == .photo && $0.availability == .available
+        }
+        guard !targetPhotos.isEmpty else {
+            showToast("所选素材中没有可下载的在线照片")
+            onComplete?()
+            return
+        }
+
+        let alreadyInPhotos = targetPhotos.filter { $0.photoLocalIdentifier != nil }
+        let externalPhotos = targetPhotos.filter { $0.photoLocalIdentifier == nil }
+
+        guard !externalPhotos.isEmpty else {
+            showToast("所选 \(alreadyInPhotos.count) 张照片已在系统「照片」中，无需重复下载")
+            onComplete?()
+            return
+        }
+
+        isBatchDownloadingToPhotos = true
+        batchDownloadCurrentIndex = 0
+        batchDownloadTotalCount = externalPhotos.count
+        batchDownloadCurrentFilename = externalPhotos.first?.filename ?? ""
+
+        batchDownloadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+
+            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            guard status == .authorized || status == .limited else {
+                self.isBatchDownloadingToPhotos = false
+                self.batchDownloadCurrentIndex = 0
+                self.batchDownloadTotalCount = 0
+                self.batchDownloadCurrentFilename = ""
+                self.batchDownloadTask = nil
+                self.showToast("未获得相册写入权限，请在系统设置中开启“微影”的照片权限")
+                onComplete?()
+                return
+            }
+
+            var succeededIDs: Set<UUID> = []
+            var failedCount = 0
+            var wasCancelled = false
+
+            for (offset, item) in externalPhotos.enumerated() {
+                if Task.isCancelled {
+                    wasCancelled = true
+                    break
+                }
+                self.batchDownloadCurrentIndex = offset + 1
+                self.batchDownloadCurrentFilename = item.filename
+
+                let saved = await self.saveDiskPhotoToPhotosLibrary(for: item)
+                if saved {
+                    succeededIDs.insert(item.id)
+                } else {
+                    failedCount += 1
+                }
+            }
+
+            if deleteOriginalsAfterDownload && !succeededIDs.isEmpty {
+                await self.removeItemsFromProject(ids: succeededIDs, deleteOriginalFiles: true)
+            }
+
+            self.isBatchDownloadingToPhotos = false
+            self.batchDownloadCurrentIndex = 0
+            self.batchDownloadTotalCount = 0
+            self.batchDownloadCurrentFilename = ""
+            self.batchDownloadTask = nil
+
+            var parts: [String] = []
+            if !succeededIDs.isEmpty {
+                if deleteOriginalsAfterDownload {
+                    parts.append("已保存 \(succeededIDs.count) 张到系统「照片」并删除原文件")
+                } else {
+                    parts.append("已保存 \(succeededIDs.count) 张到系统「照片」（保留原文件）")
+                }
+            }
+            if !alreadyInPhotos.isEmpty {
+                parts.append("跳过 \(alreadyInPhotos.count) 张已在「照片」中")
+            }
+            if failedCount > 0 {
+                parts.append("\(failedCount) 张保存失败（已保留原文件）")
+            }
+
+            let summary: String
+            if parts.isEmpty {
+                summary = wasCancelled ? "已取消下载到「照片」" : "未能保存所选照片到系统「照片」"
+            } else {
+                summary = (wasCancelled ? "已取消：" : "") + parts.joined(separator: "，")
+            }
+            self.showToast(summary)
+            onComplete?()
+        }
+    }
+
+    private func saveDiskPhotoToPhotosLibrary(for item: MediaBinItem) async -> Bool {
+        var candidateURL = item.url
+        var tempScopeResource: SecurityScopedMediaResource?
+        defer { tempScopeResource?.release() }
+
+        if let scopeID = item.scopeRootID,
+           let scope = retainedResources[scopeID],
+           scope.isReachable() {
+            // Active folder/file scope is already retained.
+        } else if let fileBookmark = item.bookmarkData ?? MediaBookmarkStore.load(forKey: "file_\(item.filename)"),
+                  let resolvedFile = SecurityScopedMediaResource.resolve(bookmarkData: fileBookmark) {
+            tempScopeResource = resolvedFile
+            candidateURL = resolvedFile.url
+        } else if let folderKey = item.folderBookmarkKey,
+                  let folderBookmark = folderBookmarksByKey[folderKey],
+                  let resolvedFolder = SecurityScopedMediaResource.resolve(bookmarkData: folderBookmark) {
+            tempScopeResource = resolvedFolder
+            if resolvedFolder.isDirectory, let rel = item.relativePath {
+                candidateURL = resolvedFolder.url.appendingPathComponent(rel)
+            }
+        }
+
+        let didStartDirectScope = candidateURL.startAccessingSecurityScopedResource()
+        defer {
+            if didStartDirectScope {
+                candidateURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        guard FileManager.default.fileExists(atPath: candidateURL.path) else {
+            return false
+        }
+
+        let fileURL = candidateURL
+        let originalFilename = item.filename
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                let request = PHAssetCreationRequest.forAsset()
+                let options = PHAssetResourceCreationOptions()
+                options.originalFilename = originalFilename
+                options.shouldMoveFile = false
+                request.addResource(with: .photo, fileURL: fileURL, options: options)
+            }
+            return true
+        } catch {
+            do {
+                try await PHPhotoLibrary.shared().performChanges {
+                    PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: fileURL)
+                }
+                return true
+            } catch {
+                return false
+            }
         }
     }
 
@@ -2704,8 +2888,8 @@ public final class DarkroomViewModel {
             await previous?.value
             for id in itemIDs {
                 if Task.isCancelled || activeProject?.id != projectID { return }
-                // Yield while user is actively developing, running Smart Enhance, or batch exporting so scanning 250+ RAWs never stalls GPU/CPU.
-                while activeTab == .develop || isSmartEnhanceSheetPresented || activeDevelopLoadTask != nil || isBatchExporting {
+                // Yield while user is actively developing, running Smart Enhance, batch exporting, or batch downloading so scanning 250+ RAWs never stalls GPU/CPU.
+                while activeTab == .develop || isSmartEnhanceSheetPresented || activeDevelopLoadTask != nil || isBatchExporting || isBatchDownloadingToPhotos {
                     if Task.isCancelled || activeProject?.id != projectID { return }
                     try? await Task.sleep(for: .milliseconds(400))
                 }

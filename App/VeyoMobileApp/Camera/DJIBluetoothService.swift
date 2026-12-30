@@ -49,9 +49,9 @@ public final class DJIBluetoothService: NSObject {
     private var lastGPSPushDate: Date = .distantPast
 
     private static let pairedIDsKey = "veyo.dji.pairedPeripheralIDs"
-    private static let serviceCBUUID = CBUUID(string: DJIBLEConstants.serviceUUID)
-    private static let notifyCBUUID = CBUUID(string: DJIBLEConstants.notifyCharacteristicUUID)
-    private static let writeCBUUID = CBUUID(string: DJIBLEConstants.writeCharacteristicUUID)
+    nonisolated private static let serviceCBUUID = CBUUID(string: DJIBLEConstants.serviceUUID)
+    nonisolated private static let notifyCBUUID = CBUUID(string: DJIBLEConstants.notifyCharacteristicUUID)
+    nonisolated private static let writeCBUUID = CBUUID(string: DJIBLEConstants.writeCharacteristicUUID)
 
     public override init() {
         super.init()
@@ -316,7 +316,7 @@ public final class DJIBluetoothService: NSObject {
         }
     }
 
-    private static func isLikelyDJIPeripheral(name: String?, advertisedServices: [CBUUID]) -> Bool {
+    nonisolated private static func isLikelyDJIPeripheral(name: String?, advertisedServices: [CBUUID]) -> Bool {
         if advertisedServices.contains(serviceCBUUID) { return true }
         guard let lower = name?.lowercased(), !lower.isEmpty else { return false }
         return lower.contains("osmo")

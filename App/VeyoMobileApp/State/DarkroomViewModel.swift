@@ -2117,9 +2117,15 @@ public final class DarkroomViewModel {
     public func importDJIDownloadedMedia(
         fileURLs: [URL],
         highlightsByFilename: [String: [Double]],
-        sessionHighlightsFallback: [Double] = []
+        sessionHighlightsFallback: [Double] = [],
+        failedCount: Int = 0
     ) async {
-        guard !fileURLs.isEmpty else { return }
+        guard !fileURLs.isEmpty else {
+            if failedCount > 0 {
+                showToast("DJI 素材下载失败（\(failedCount) 个）")
+            }
+            return
+        }
         if activeProject == nil {
             let f = DateFormatter()
             f.dateFormat = "MMdd-HHmm"
@@ -2144,10 +2150,12 @@ public final class DarkroomViewModel {
             }
         }
         if bridgedCount > 0 {
-            scheduleProjectPersist()
-            showToast("已导入 \(fileURLs.count) 个 DJI 素材并自动同步 \(bridgedCount) 处 Highlight 高光标记")
+            persistActiveProject()
+            let suffix = failedCount > 0 ? "（\(failedCount) 个下载失败）" : ""
+            showToast("已导入 \(fileURLs.count) 个 DJI 素材并自动同步 \(bridgedCount) 处 Highlight 高光标记\(suffix)")
         } else {
-            showToast("已导入 \(fileURLs.count) 个 DJI Action 5 Pro 素材")
+            let suffix = failedCount > 0 ? "，\(failedCount) 个下载失败" : ""
+            showToast("已导入 \(fileURLs.count) 个 DJI Action 5 Pro 素材\(suffix)")
         }
     }
 

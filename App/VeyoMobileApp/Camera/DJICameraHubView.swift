@@ -519,11 +519,9 @@ struct DJICameraHubView: View {
                                 await viewModel.importDJIDownloadedMedia(
                                     fileURLs: urls,
                                     highlightsByFilename: highlights,
-                                    sessionHighlightsFallback: ble.sessionHighlightTimestamps
+                                    sessionHighlightsFallback: ble.sessionHighlightTimestamps,
+                                    failedCount: failed
                                 )
-                                if failed > 0 {
-                                    viewModel.showToast("已导入 \(urls.count) 个 DJI 素材，\(failed) 个下载失败")
-                                }
                                 dismiss()
                             }
                         }

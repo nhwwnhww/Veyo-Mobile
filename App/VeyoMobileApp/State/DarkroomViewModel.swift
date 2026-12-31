@@ -712,7 +712,7 @@ public final class DarkroomViewModel {
                     nextIdx += 1
                     let phAssetBox = job.photoLocalIdentifier.flatMap { phAssetsByLocalID[$0] }
 
-                    group.addTask(priority: .userInitiated) {
+                    group.addTask(priority: .userInitiated) { [job, phAssetBox, cachingManagerBox, targetSize, engine, includeBackView] in
                         guard !Task.isCancelled else { return nil }
                         let cgImage: CGImage?
                         if let cachedCG = job.cachedThumbnail?.image?.cgImage,
@@ -2794,16 +2794,17 @@ public final class DarkroomViewModel {
             return !isDir
         }()
 
+        let immutableSourceSpecs = sourceSpecs
         let existingPathsSnapshot = Set(mediaItems.map { $0.url.standardizedFileURL.path })
 
         Task {
             defer { isScanningFolder = false }
 
             // Offload folder scanning and per-file security bookmark creation off MainActor.
-            let scanOutput = await Task.detached(priority: .userInitiated) {
+            let scanOutput = await Task.detached(priority: .userInitiated) { [immutableSourceSpecs, existingPathsSnapshot] in
                 var prepared: [PreparedFileImportEntry] = []
                 var emptyResourceIDs: [UUID] = []
-                for spec in sourceSpecs {
+                for spec in immutableSourceSpecs {
                     let scanned = MediaBinScanner.scan(urls: [spec.url])
                     if scanned.isEmpty {
                         emptyResourceIDs.append(spec.resourceID)
@@ -3719,7 +3720,7 @@ public final class DarkroomViewModel {
                     nextJobIndex += 1
                     let preloadedPHAssetBox = job.photoLocalIdentifier.flatMap { phAssetsByLocalID[$0] }
 
-                    group.addTask(priority: .utility) {
+                    group.addTask(priority: .utility) { [job, preloadedPHAssetBox, cachingManagerBox, thumbTargetSize, engine, projectID] in
                         guard !Task.isCancelled else { return nil }
                         var thumbBox: SendableUIImageBox?
                         var specBadge: String?

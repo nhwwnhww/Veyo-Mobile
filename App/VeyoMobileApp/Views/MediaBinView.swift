@@ -205,14 +205,19 @@ struct MediaBinView: View {
 
     private var portraitQuickPickBanner: some View {
         let count = viewModel.filteredAndSortedItems.count
-        return VStack(spacing: 6) {
+        let totalPhotos = viewModel.totalPhotoCount
+        let loadedPortraitThumbs = viewModel.portraitThumbnailsLoadedCount
+        let totalPortraits = viewModel.portraitQuickPickDetectedIDs.count
+        let isThumbLoading = totalPortraits > 0 && loadedPortraitThumbs < totalPortraits
+
+        return VStack(spacing: 8) {
             HStack(spacing: 7) {
                 Image(systemName: "person.crop.rectangle.stack.fill")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(VeyoTheme.accent)
 
                 if viewModel.isPortraitQuickPickScanning {
-                    Text("人像特挑中 \(viewModel.portraitQuickPickScannedCount)/\(viewModel.portraitQuickPickTotalCount) · 已挑出 \(count) 张")
+                    Text("人像特挑中 \(viewModel.portraitQuickPickScannedCount)/\(viewModel.portraitQuickPickTotalCount) · 已挑 \(count) 张")
                         .font(.caption.weight(.semibold))
                         .monospacedDigit()
                         .foregroundStyle(VeyoTheme.textPrimary)
@@ -272,13 +277,76 @@ struct MediaBinView: View {
                 .buttonStyle(.plain)
             }
 
-            if viewModel.isPortraitQuickPickScanning && viewModel.portraitQuickPickTotalCount > 0 {
-                ProgressView(
-                    value: Double(viewModel.portraitQuickPickScannedCount),
-                    total: Double(viewModel.portraitQuickPickTotalCount)
-                )
-                .tint(VeyoTheme.accent)
+            // Attached Import Strip: 已导入 + 正在导入 + 未来自动特挑导入入口
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    if viewModel.isAnyImportInProgress {
+                        HStack(spacing: 4) {
+                            ProgressView()
+                                .scaleEffect(0.6)
+                                .tint(VeyoTheme.accent)
+                            Text("正在导入…")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(VeyoTheme.accent)
+                        }
+                    } else {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(VeyoTheme.accent)
+                    }
+
+                    Text("已导入 \(totalPhotos) 张 · 新导入自动特挑")
+                        .font(.system(size: 10, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    if isThumbLoading {
+                        Text("优先出图 \(loadedPortraitThumbs)/\(totalPortraits)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(VeyoTheme.accent)
+                    }
+
+                    Button(action: onImportPhotos) {
+                        Label("相册", systemImage: "plus")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .background(VeyoTheme.controlSurface, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: onImportFolderOrFiles) {
+                        Label("读卡器", systemImage: "folder.badge.plus")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(VeyoTheme.textPrimary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .background(VeyoTheme.controlSurface, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if viewModel.isPortraitQuickPickScanning && viewModel.portraitQuickPickTotalCount > 0 {
+                    ProgressView(
+                        value: Double(viewModel.portraitQuickPickScannedCount),
+                        total: Double(viewModel.portraitQuickPickTotalCount)
+                    )
+                    .tint(VeyoTheme.accent)
+                } else if isThumbLoading {
+                    ProgressView(
+                        value: Double(loadedPortraitThumbs),
+                        total: Double(totalPortraits)
+                    )
+                    .tint(VeyoTheme.accent)
+                }
             }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .background(VeyoTheme.canvas.opacity(0.65), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)

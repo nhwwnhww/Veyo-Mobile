@@ -593,6 +593,39 @@ public final class DarkroomViewModel {
         }
     }
 
+    public var totalPhotoCount: Int {
+        mediaItems.filter { $0.assetType == .photo }.count
+    }
+
+    public var portraitThumbnailsLoadedCount: Int {
+        portraitQuickPickDetectedIDs.filter { thumbnails[$0] != nil }.count
+    }
+
+    public var isAnyImportInProgress: Bool {
+        isImporting || isScanningFolder
+    }
+
+    private func prioritizePortraitThumbnails() {
+        guard isPortraitQuickPickActive, !portraitQuickPickDetectedIDs.isEmpty else { return }
+        let portraitIDsNeedingWork = mediaItems
+            .filter { item in
+                portraitQuickPickDetectedIDs.contains(item.id)
+                    && item.availability == .available
+                    && (thumbnails[item.id] == nil || (item.photoLocalIdentifier == nil && photoSpecByClipID[item.id] == nil))
+            }
+            .map(\.id)
+        let otherIDsNeedingWork = mediaItems
+            .filter { item in
+                !portraitQuickPickDetectedIDs.contains(item.id)
+                    && item.availability == .available
+                    && (thumbnails[item.id] == nil || (item.assetType == .photo && item.photoLocalIdentifier == nil && photoSpecByClipID[item.id] == nil) || (item.assetType == .video && item.metadata == nil))
+            }
+            .map(\.id)
+        let ordered = portraitIDsNeedingWork + otherIDsNeedingWork
+        guard !ordered.isEmpty else { return }
+        enqueueMetadataAndThumbnails(for: ordered, preemptExisting: !portraitIDsNeedingWork.isEmpty)
+    }
+
     private struct PortraitQuickPickJob: Sendable {
         let id: UUID
         let url: URL
@@ -603,6 +636,7 @@ public final class DarkroomViewModel {
     private struct PortraitQuickPickOutcome: Sendable {
         let id: UUID
         let result: QuickPortraitDetectionResult
+        let previewThumbnail: SendableUIImageBox?
     }
 
     public func runPortraitQuickPickScan(forceRescan: Bool = false) {
@@ -615,7 +649,6 @@ public final class DarkroomViewModel {
             isPortraitQuickPickScanning = false
             portraitQuickPickScannedCount = 0
             portraitQuickPickTotalCount = 0
-            showToast("当前相册暂无可筛选的在线照片")
             return
         }
 
@@ -644,6 +677,10 @@ public final class DarkroomViewModel {
         let alreadyDone = photoItems.count - jobs.count
         portraitQuickPickScannedCount = alreadyDone
         portraitQuickPickTotalCount = photoItems.count
+
+        if !initialMatches.isEmpty {
+            prioritizePortraitThumbnails()
+        }
 
         if jobs.isEmpty {
             isPortraitQuickPickScanning = false
@@ -687,21 +724,26 @@ public final class DarkroomViewModel {
             let engine = PhotoFocusCullingEngine()
             let maxConcurrency = 4
             let flushBatchSize = 8
-            var pendingResults: [(UUID, QuickPortraitDetectionResult)] = []
-            pendingResults.reserveCapacity(flushBatchSize)
+            var pendingOutcomes: [PortraitQuickPickOutcome] = []
+            pendingOutcomes.reserveCapacity(flushBatchSize)
 
             @MainActor func flushBatch() {
-                guard !pendingResults.isEmpty else { return }
-                for (id, res) in pendingResults {
+                guard !pendingOutcomes.isEmpty else { return }
+                for outcome in pendingOutcomes {
+                    let id = outcome.id
+                    let res = outcome.result
                     portraitQuickPickCache[id] = res
                     if res.isPortrait && (includeBackView || res.faceCount > 0) {
                         portraitQuickPickDetectedIDs.insert(id)
+                        if let thumb = outcome.previewThumbnail?.image, thumbnails[id] == nil {
+                            thumbnails[id] = thumb
+                        }
                     } else {
                         portraitQuickPickDetectedIDs.remove(id)
                     }
                 }
-                portraitQuickPickScannedCount += pendingResults.count
-                pendingResults.removeAll(keepingCapacity: true)
+                portraitQuickPickScannedCount += pendingOutcomes.count
+                pendingOutcomes.removeAll(keepingCapacity: true)
             }
 
             var nextIdx = 0
@@ -712,7 +754,7 @@ public final class DarkroomViewModel {
                     nextIdx += 1
                     let phAssetBox = job.photoLocalIdentifier.flatMap { phAssetsByLocalID[$0] }
 
-                    group.addTask(priority: .userInitiated) { [job, phAssetBox, cachingManagerBox, targetSize, engine, includeBackView] in
+                    group.addTask(priority: .userInitiated) { [job, phAssetBox, cachingManagerBox, targetSize, engine, includeBackView, projectID] in
                         guard !Task.isCancelled else { return nil }
                         let cgImage: CGImage?
                         if let cachedCG = job.cachedThumbnail?.image?.cgImage,
@@ -731,7 +773,8 @@ public final class DarkroomViewModel {
                         guard let cgImage else {
                             return PortraitQuickPickOutcome(
                                 id: job.id,
-                                result: QuickPortraitDetectionResult(isPortrait: false, faceCount: 0, largestFaceAreaRatio: 0, hasHumanBody: false)
+                                result: QuickPortraitDetectionResult(isPortrait: false, faceCount: 0, largestFaceAreaRatio: 0, hasHumanBody: false),
+                                previewThumbnail: nil
                             )
                         }
                         let res = engine.quickDetectPortrait(
@@ -739,7 +782,14 @@ public final class DarkroomViewModel {
                             ignoreTinyPassersby: true,
                             includeBackViewHumans: includeBackView
                         )
-                        return PortraitQuickPickOutcome(id: job.id, result: res)
+                        // Immediately materialize & persist thumbnail for newly found portraits (zero duplicate decode).
+                        var thumbBox: SendableUIImageBox?
+                        if res.isPortrait && (includeBackView || res.faceCount > 0) && job.cachedThumbnail == nil {
+                            let img = UIImage(cgImage: cgImage)
+                            ProjectStore.saveThumbnail(img, projectID: projectID, entryID: job.id)
+                            thumbBox = SendableUIImageBox(image: img)
+                        }
+                        return PortraitQuickPickOutcome(id: job.id, result: res, previewThumbnail: thumbBox)
                     }
                 }
 
@@ -753,8 +803,8 @@ public final class DarkroomViewModel {
                         break
                     }
                     if let outcome {
-                        pendingResults.append((outcome.id, outcome.result))
-                        if pendingResults.count >= flushBatchSize {
+                        pendingOutcomes.append(outcome)
+                        if pendingOutcomes.count >= flushBatchSize {
                             flushBatch()
                         }
                     }
@@ -765,6 +815,7 @@ public final class DarkroomViewModel {
             flushBatch()
             guard !Task.isCancelled, activeProject?.id == projectID else { return }
             isPortraitQuickPickScanning = false
+            prioritizePortraitThumbnails()
             let count = portraitQuickPickDetectedIDs.count
             showToast(count == 0 ? "当前相册未检测到明显人像" : "人像特挑完成：共挑出 \(count) 张人像照片")
         }
@@ -2729,6 +2780,8 @@ public final class DarkroomViewModel {
     /// Zero-copy import of selected Photos library assets (videos or photos) directly from the Mimo-style local album grid.
     public func importPhotosLibraryAssets(localIdentifiers: [String]) async {
         guard !localIdentifiers.isEmpty else { return }
+        isImporting = true
+        defer { isImporting = false }
         if activeProject == nil {
             let f = DateFormatter()
             f.dateFormat = "MMdd-HHmm"
@@ -3605,18 +3658,44 @@ public final class DarkroomViewModel {
         let manager: PHCachingImageManager
     }
 
-    private func enqueueMetadataAndThumbnails(for itemIDs: [UUID]) {
+    private func enqueueMetadataAndThumbnails(for itemIDs: [UUID], preemptExisting: Bool = false) {
         guard let projectID = activeProject?.id, !itemIDs.isEmpty else { return }
         let previous = probeTask
+        if preemptExisting {
+            previous?.cancel()
+        }
+
+        // In Portrait Quick-Pick mode, prioritize picked portrait thumbnails first and auto-scan any newly imported photos.
+        let orderedItemIDs: [UUID]
+        if isPortraitQuickPickActive {
+            let portraitSet = portraitQuickPickDetectedIDs
+            let prioritized = itemIDs.filter { portraitSet.contains($0) }
+            let rest = itemIDs.filter { !portraitSet.contains($0) }
+            orderedItemIDs = prioritized + rest
+
+            let itemByID = Dictionary(uniqueKeysWithValues: mediaItems.map { ($0.id, $0) })
+            let hasUnscannedPhotos = itemIDs.contains { id in
+                guard let item = itemByID[id] else { return false }
+                return item.assetType == .photo && item.availability == .available && portraitQuickPickCache[id] == nil
+            }
+            if hasUnscannedPhotos {
+                runPortraitQuickPickScan(forceRescan: false)
+            }
+        } else {
+            orderedItemIDs = itemIDs
+        }
+
         probeTask = Task {
-            await previous?.value
+            if !preemptExisting {
+                await previous?.value
+            }
             guard !Task.isCancelled, activeProject?.id == projectID else { return }
 
             // Snapshot work queue in O(N) on MainActor.
             let itemByID: [UUID: MediaBinItem] = Dictionary(uniqueKeysWithValues: mediaItems.map { ($0.id, $0) })
             var jobs: [MediaProbeJob] = []
-            jobs.reserveCapacity(itemIDs.count)
-            for id in itemIDs {
+            jobs.reserveCapacity(orderedItemIDs.count)
+            for id in orderedItemIDs {
                 guard let item = itemByID[id], item.availability == .available else { continue }
                 let needsThumb = thumbnails[id] == nil
                 let needsSpec = item.assetType == .photo && item.photoLocalIdentifier == nil && photoSpecByClipID[id] == nil

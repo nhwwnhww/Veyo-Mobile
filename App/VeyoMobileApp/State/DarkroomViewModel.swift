@@ -3342,6 +3342,14 @@ public final class DarkroomViewModel {
         let videoMetadata: VideoClipMetadata?
     }
 
+    private struct SendablePHAssetBox: @unchecked Sendable {
+        let asset: PHAsset
+    }
+
+    private struct SendablePHCachingManagerBox: @unchecked Sendable {
+        let manager: PHCachingImageManager
+    }
+
     private func enqueueMetadataAndThumbnails(for itemIDs: [UUID]) {
         guard let projectID = activeProject?.id, !itemIDs.isEmpty else { return }
         let previous = probeTask
@@ -3375,34 +3383,33 @@ public final class DarkroomViewModel {
 
             // Pre-fetch all PhotoKit PHAssets once and warm PHCachingImageManager for fast parallel thumbnails.
             let photoIDs = jobs.compactMap(\.photoLocalIdentifier)
-            let cachingManager = PHCachingImageManager()
+            let cachingManagerBox = SendablePHCachingManagerBox(manager: PHCachingImageManager())
             let thumbTargetSize = CGSize(width: 320, height: 180)
-            let phAssetsByLocalID: [String: PHAsset]
+            let phAssetsByLocalID: [String: SendablePHAssetBox]
             if !photoIDs.isEmpty {
-                let fetched = await Task.detached(priority: .utility) {
+                phAssetsByLocalID = await Task.detached(priority: .utility) {
                     let result = PHAsset.fetchAssets(withLocalIdentifiers: photoIDs, options: nil)
-                    var map: [String: PHAsset] = [:]
+                    var map: [String: SendablePHAssetBox] = [:]
                     map.reserveCapacity(result.count)
                     var allAssets: [PHAsset] = []
                     allAssets.reserveCapacity(result.count)
                     result.enumerateObjects { asset, _, _ in
-                        map[asset.localIdentifier] = asset
+                        map[asset.localIdentifier] = SendablePHAssetBox(asset: asset)
                         allAssets.append(asset)
                     }
                     let cacheOpts = PHImageRequestOptions()
                     cacheOpts.deliveryMode = .highQualityFormat
                     cacheOpts.resizeMode = .fast
                     cacheOpts.isNetworkAccessAllowed = true
-                    cachingManager.startCachingImages(for: allAssets, targetSize: thumbTargetSize, contentMode: .aspectFill, options: cacheOpts)
+                    cachingManagerBox.manager.startCachingImages(for: allAssets, targetSize: thumbTargetSize, contentMode: .aspectFill, options: cacheOpts)
                     return map
                 }.value
-                phAssetsByLocalID = fetched
             } else {
                 phAssetsByLocalID = [:]
             }
             defer {
                 if !phAssetsByLocalID.isEmpty {
-                    cachingManager.stopCachingImagesForAllAssets()
+                    cachingManagerBox.manager.stopCachingImagesForAllAssets()
                 }
             }
 
@@ -3414,7 +3421,7 @@ public final class DarkroomViewModel {
             var pendingMetadata: [UUID: VideoClipMetadata] = [:]
             var didMutateAnyMetadata = false
 
-            func flushPendingToMainActor() {
+            @MainActor func flushPendingToMainActor() {
                 if !pendingThumbnails.isEmpty {
                     for (id, img) in pendingThumbnails {
                         thumbnails[id] = img
@@ -3445,7 +3452,7 @@ public final class DarkroomViewModel {
 
             var nextJobIndex = 0
             await withTaskGroup(of: MediaProbeOutcome?.self) { group in
-                func enqueueOne() async {
+                @MainActor func enqueueOne() async {
                     guard nextJobIndex < jobs.count else { return }
                     // Yield while user is actively developing, running Smart Enhance, batch exporting, or batch downloading.
                     while activeTab == .develop || isSmartEnhanceSheetPresented || activeDevelopLoadTask != nil || isBatchExporting || isBatchDownloadingToPhotos {
@@ -3456,7 +3463,7 @@ public final class DarkroomViewModel {
                     guard !Task.isCancelled, activeProject?.id == projectID else { return }
                     let job = jobs[nextJobIndex]
                     nextJobIndex += 1
-                    let preloadedPHAsset = job.photoLocalIdentifier.flatMap { phAssetsByLocalID[$0] }
+                    let preloadedPHAssetBox = job.photoLocalIdentifier.flatMap { phAssetsByLocalID[$0] }
 
                     group.addTask(priority: .utility) {
                         guard !Task.isCancelled else { return nil }
@@ -3464,11 +3471,11 @@ public final class DarkroomViewModel {
                         var specBadge: String?
                         var videoMeta: VideoClipMetadata?
 
-                        if let phAsset = preloadedPHAsset {
+                        if let phAssetBox = preloadedPHAssetBox {
                             if job.needsThumbnail {
                                 let img = await Self.requestCachedPhotoThumbnail(
-                                    for: phAsset,
-                                    manager: cachingManager,
+                                    for: phAssetBox.asset,
+                                    manager: cachingManagerBox.manager,
                                     targetSize: thumbTargetSize
                                 )
                                 if let img {
@@ -3477,7 +3484,7 @@ public final class DarkroomViewModel {
                                 }
                             }
                             if job.needsVideoMetadata,
-                               let avAsset = await Self.requestPhotoAVAsset(for: phAsset),
+                               let avAsset = await Self.requestPhotoAVAsset(for: phAssetBox.asset),
                                let probed = try? await AVFoundationFrameDecoder.probeMetadataAndOrientation(
                                    asset: avAsset,
                                    filename: job.filename,

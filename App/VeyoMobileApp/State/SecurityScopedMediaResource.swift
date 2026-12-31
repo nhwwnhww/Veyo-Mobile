@@ -60,7 +60,7 @@ public final class SecurityScopedMediaResource {
         }
     }
 
-    public static func makeBookmark(for url: URL) -> Data? {
+    nonisolated public static func makeBookmark(for url: URL) -> Data? {
         try? url.bookmarkData(
             options: .minimalBookmark,
             includingResourceValuesForKeys: nil,

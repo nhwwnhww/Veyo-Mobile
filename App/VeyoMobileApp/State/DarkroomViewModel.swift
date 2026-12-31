@@ -106,6 +106,8 @@ public final class DarkroomViewModel {
     public var thumbnails: [UUID: UIImage] = [:]
     public var developPreviewCache: [UUID: UIImage] = [:]
     public var filterState: MediaBinFilterState = .init()
+    public var activePersonFilterName: String? = nil
+    public var activePersonFilterAssetIDs: Set<UUID>? = nil
     public var selectedClipID: UUID?
     public var isScanningFolder: Bool = false
     public var isTransitioningVideoFrame: Bool = false
@@ -537,7 +539,23 @@ public final class DarkroomViewModel {
     }
 
     public var filteredAndSortedItems: [MediaBinItem] {
-        mediaItems.filteredAndSorted(by: filterState)
+        let base: [MediaBinItem]
+        if let allowedIDs = activePersonFilterAssetIDs {
+            base = mediaItems.filter { allowedIDs.contains($0.id) }
+        } else {
+            base = mediaItems
+        }
+        return base.filteredAndSorted(by: filterState)
+    }
+
+    public func applyPersonFilter(name: String, assetIDs: Set<UUID>) {
+        activePersonFilterName = name
+        activePersonFilterAssetIDs = assetIDs
+    }
+
+    public func clearPersonFilter() {
+        activePersonFilterName = nil
+        activePersonFilterAssetIDs = nil
     }
 
     public var currentMediaIndexInBin: Int? {
@@ -862,6 +880,8 @@ public final class DarkroomViewModel {
         activeProject = loadedProject
         activeTab = .mediaBin
         filterState = .init()
+        activePersonFilterName = nil
+        activePersonFilterAssetIDs = nil
         folderBookmarksByKey = loadedProject.folderBookmarks
 
         var restoredItems: [MediaBinItem] = []
@@ -1030,6 +1050,8 @@ public final class DarkroomViewModel {
         workspaceDecoderMediaID = nil
         workspaceTimeline = .empty
         selectedWorkspaceClipID = nil
+        activePersonFilterName = nil
+        activePersonFilterAssetIDs = nil
         workspacePlayheadSeconds = 0
         workspaceUndoStack = []
         workspaceRedoStack = []
@@ -2310,6 +2332,146 @@ public final class DarkroomViewModel {
         }
     }
 
+    private struct PreparedPhotoLibraryEntry: Sendable {
+        let localIdentifier: String
+        let isPhoto: Bool
+        let filename: String
+        let fileSizeBytes: Int64?
+        let creationDate: Date
+        let formatBadge: String?
+    }
+
+    private struct PreparedFileImportEntry: Sendable {
+        let resourceID: UUID
+        let folderKey: String?
+        let url: URL
+        let standardizedPath: String
+        let containerKind: MediaContainerKind
+        let assetType: MediaAssetType
+        let captureDate: Date
+        let fileSizeBytes: Int64?
+        let relativePath: String?
+        let fileBookmarkData: Data?
+        let formatBadge: String?
+    }
+
+    private struct FileImportSourceSpec: Sendable {
+        let resourceID: UUID
+        let url: URL
+        let folderKey: String?
+        let resourceBookmarkData: Data?
+    }
+
+    /// Off-main-thread batched PhotoKit metadata builder so importing 500+ photos never stalls UI.
+    nonisolated private static func buildPhotoLibraryEntries(
+        localIdentifiers: [String],
+        existingLocalIDs: Set<String>,
+        defaultPhotoExt: String,
+        defaultVideoExt: String,
+        fallbackPrefix: String
+    ) -> [PreparedPhotoLibraryEntry] {
+        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: localIdentifiers, options: nil)
+        var entries: [PreparedPhotoLibraryEntry] = []
+        entries.reserveCapacity(fetchResult.count)
+        let now = Date()
+
+        fetchResult.enumerateObjects { phAsset, _, _ in
+            guard phAsset.mediaType == .video || phAsset.mediaType == .image else { return }
+            let localID = phAsset.localIdentifier
+            let isPhoto = phAsset.mediaType == .image
+
+            // Skip expensive PHAssetResource IPC for assets already indexed in the project.
+            if existingLocalIDs.contains(localID) {
+                entries.append(PreparedPhotoLibraryEntry(
+                    localIdentifier: localID,
+                    isPhoto: isPhoto,
+                    filename: "",
+                    fileSizeBytes: nil,
+                    creationDate: phAsset.creationDate ?? now,
+                    formatBadge: nil
+                ))
+                return
+            }
+
+            let resources = PHAssetResource.assetResources(for: phAsset)
+            let primaryResource: PHAssetResource? = isPhoto
+                ? (resources.first(where: { $0.type == .fullSizePhoto || $0.type == .photo }) ?? resources.first)
+                : (resources.first(where: { $0.type == .video }) ?? resources.first)
+            let defaultExt = isPhoto ? defaultPhotoExt : defaultVideoExt
+            let filename = primaryResource?.originalFilename ?? "\(fallbackPrefix)_\(localID.prefix(8)).\(defaultExt)"
+            let fileSize = (primaryResource?.value(forKey: "fileSize") as? NSNumber)?.int64Value
+            let formatBadge = isPhoto
+                ? PhotoSupportedFormats.formatBadge(forFileExtension: (filename as NSString).pathExtension)
+                : nil
+
+            entries.append(PreparedPhotoLibraryEntry(
+                localIdentifier: localID,
+                isPhoto: isPhoto,
+                filename: filename,
+                fileSizeBytes: fileSize,
+                creationDate: phAsset.creationDate ?? now,
+                formatBadge: formatBadge
+            ))
+        }
+        return entries
+    }
+
+    /// Merges prepared PhotoKit entries on MainActor in O(N) with a single batched `mediaItems.append(contentsOf:)`.
+    private func mergePreparedPhotoEntries(_ entries: [PreparedPhotoLibraryEntry]) -> [UUID] {
+        var indexByLocalID: [String: Int] = Dictionary(minimumCapacity: mediaItems.count)
+        for (idx, item) in mediaItems.enumerated() {
+            if let localID = item.photoLocalIdentifier {
+                indexByLocalID[localID] = idx
+            }
+        }
+
+        let now = Date()
+        var newItems: [MediaBinItem] = []
+        newItems.reserveCapacity(entries.count)
+        var addedIDs: [UUID] = []
+        addedIDs.reserveCapacity(entries.count)
+        var seenNewLocalIDs: Set<String> = []
+        seenNewLocalIDs.reserveCapacity(entries.count)
+
+        for entry in entries {
+            if let existingIdx = indexByLocalID[entry.localIdentifier] {
+                if mediaItems[existingIdx].availability != .available {
+                    mediaItems[existingIdx].availability = .available
+                }
+                addedIDs.append(mediaItems[existingIdx].id)
+                continue
+            }
+            guard seenNewLocalIDs.insert(entry.localIdentifier).inserted else { continue }
+            let virtualURL = URL(fileURLWithPath: "/photos/\(entry.localIdentifier)/\(entry.filename)")
+            let item = MediaBinItem(
+                url: virtualURL,
+                filename: entry.filename,
+                containerKind: .standardVideo,
+                assetType: entry.isPhoto ? .photo : .video,
+                captureDate: entry.creationDate,
+                importedDate: now,
+                rating: 0,
+                metadata: nil,
+                fileSizeBytes: entry.fileSizeBytes,
+                isTemporaryCopy: false,
+                scopeRootID: nil,
+                availability: .available,
+                relativePath: nil,
+                bookmarkData: nil,
+                folderBookmarkKey: nil,
+                photoLocalIdentifier: entry.localIdentifier,
+                photoFormatBadge: entry.formatBadge
+            )
+            newItems.append(item)
+            addedIDs.append(item.id)
+        }
+
+        if !newItems.isEmpty {
+            mediaItems.append(contentsOf: newItems)
+        }
+        return addedIDs
+    }
+
     /// Zero-copy import of selected Photos library assets (videos or photos) directly from the Mimo-style local album grid.
     public func importPhotosLibraryAssets(localIdentifiers: [String]) async {
         guard !localIdentifiers.isEmpty else { return }
@@ -2323,57 +2485,21 @@ public final class DarkroomViewModel {
             showToast("需要系统相册权限才能零拷贝导入本地素材")
             return
         }
-        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: localIdentifiers, options: nil)
-        var fetchedAssets: [PHAsset] = []
-        fetchResult.enumerateObjects { asset, _, _ in
-            if asset.mediaType == .video || asset.mediaType == .image {
-                fetchedAssets.append(asset)
-            }
-        }
-        guard !fetchedAssets.isEmpty else { return }
 
-        var addedIDs: [UUID] = []
-        for phAsset in fetchedAssets {
-            if let existingIdx = mediaItems.firstIndex(where: { $0.photoLocalIdentifier == phAsset.localIdentifier }) {
-                mediaItems[existingIdx].availability = .available
-                addedIDs.append(mediaItems[existingIdx].id)
-                continue
-            }
-            let isPhoto = phAsset.mediaType == .image
-            let resources = PHAssetResource.assetResources(for: phAsset)
-            let primaryResource: PHAssetResource? = isPhoto
-                ? (resources.first(where: { $0.type == .fullSizePhoto || $0.type == .photo }) ?? resources.first)
-                : (resources.first(where: { $0.type == .video }) ?? resources.first)
-            let defaultExt = isPhoto ? "JPG" : "MP4"
-            let filename = primaryResource?.originalFilename ?? "DJI_\(phAsset.localIdentifier.prefix(8)).\(defaultExt)"
-            let fileSize = (primaryResource?.value(forKey: "fileSize") as? NSNumber)?.int64Value
-            let virtualURL = URL(fileURLWithPath: "/photos/\(phAsset.localIdentifier)/\(filename)")
-            let formatBadge = isPhoto
-                ? PhotoSupportedFormats.formatBadge(forFileExtension: (filename as NSString).pathExtension)
-                : nil
-
-            let item = MediaBinItem(
-                url: virtualURL,
-                filename: filename,
-                containerKind: .standardVideo,
-                assetType: isPhoto ? .photo : .video,
-                captureDate: phAsset.creationDate ?? Date(),
-                importedDate: Date(),
-                rating: 0,
-                metadata: nil,
-                fileSizeBytes: fileSize,
-                isTemporaryCopy: false,
-                scopeRootID: nil,
-                availability: .available,
-                relativePath: nil,
-                bookmarkData: nil,
-                folderBookmarkKey: nil,
-                photoLocalIdentifier: phAsset.localIdentifier,
-                photoFormatBadge: formatBadge
+        let existingLocalIDs = Set(mediaItems.compactMap(\.photoLocalIdentifier))
+        let entries = await Task.detached(priority: .userInitiated) {
+            Self.buildPhotoLibraryEntries(
+                localIdentifiers: localIdentifiers,
+                existingLocalIDs: existingLocalIDs,
+                defaultPhotoExt: "JPG",
+                defaultVideoExt: "MP4",
+                fallbackPrefix: "DJI"
             )
-            mediaItems.append(item)
-            addedIDs.append(item.id)
-        }
+        }.value
+        guard !entries.isEmpty else { return }
+
+        let addedIDs = mergePreparedPhotoEntries(entries)
+        guard !addedIDs.isEmpty else { return }
 
         persistActiveProject()
         enqueueMetadataAndThumbnails(for: addedIDs)
@@ -2386,7 +2512,8 @@ public final class DarkroomViewModel {
         isScanningFolder = true
         importErrorMessage = nil
 
-        var newResources: [(resource: SecurityScopedMediaResource, folderKey: String?)] = []
+        var sourceSpecs: [FileImportSourceSpec] = []
+        sourceSpecs.reserveCapacity(urls.count)
         for url in urls {
             let resource = SecurityScopedMediaResource(url: url, requiresSecurityScope: true, deleteOnRelease: false)
             retainedResources[resource.id] = resource
@@ -2399,7 +2526,12 @@ public final class DarkroomViewModel {
             } else if let bookmark = resource.bookmarkData {
                 MediaBookmarkStore.save(bookmark, forKey: "file_\(url.lastPathComponent)")
             }
-            newResources.append((resource, folderKey))
+            sourceSpecs.append(FileImportSourceSpec(
+                resourceID: resource.id,
+                url: resource.url,
+                folderKey: folderKey,
+                resourceBookmarkData: resource.bookmarkData
+            ))
         }
 
         let isSingleDirectFile: Bool = {
@@ -2408,58 +2540,110 @@ public final class DarkroomViewModel {
             return !isDir
         }()
 
+        let existingPathsSnapshot = Set(mediaItems.map { $0.url.standardizedFileURL.path })
+
         Task {
             defer { isScanningFolder = false }
 
-            var addedItems: [MediaBinItem] = []
-            for entry in newResources {
-                let resource = entry.resource
-                let scanned = MediaBinScanner.scan(urls: [resource.url])
-                if scanned.isEmpty {
-                    if let key = entry.folderKey {
-                        folderBookmarksByKey.removeValue(forKey: key)
-                    }
-                    scopeRootKeyByID.removeValue(forKey: resource.id)
-                    retainedResources.removeValue(forKey: resource.id)?.release()
-                    continue
-                }
-                for file in scanned {
-                    let path = file.url.standardizedFileURL.path
-                    if let existingIdx = mediaItems.firstIndex(where: { $0.url.standardizedFileURL.path == path }) {
-                        mediaItems[existingIdx].availability = .available
-                        mediaItems[existingIdx].scopeRootID = resource.id
-                        mediaItems[existingIdx].folderBookmarkKey = entry.folderKey ?? mediaItems[existingIdx].folderBookmarkKey
-                        if addedItems.isEmpty && isSingleDirectFile {
-                            addedItems.append(mediaItems[existingIdx])
-                        }
+            // Offload folder scanning and per-file security bookmark creation off MainActor.
+            let scanOutput = await Task.detached(priority: .userInitiated) {
+                var prepared: [PreparedFileImportEntry] = []
+                var emptyResourceIDs: [UUID] = []
+                for spec in sourceSpecs {
+                    let scanned = MediaBinScanner.scan(urls: [spec.url])
+                    if scanned.isEmpty {
+                        emptyResourceIDs.append(spec.resourceID)
                         continue
                     }
-                    let fileBookmark = SecurityScopedMediaResource.makeBookmark(for: file.url) ?? resource.bookmarkData
-                    let formatBadge = file.assetType == .photo
-                        ? PhotoSupportedFormats.formatBadge(forFileExtension: file.url.pathExtension)
-                        : nil
-                    let item = MediaBinItem(
-                        url: file.url,
-                        filename: file.url.lastPathComponent,
-                        containerKind: file.containerKind,
-                        assetType: file.assetType,
-                        captureDate: file.captureDate,
-                        importedDate: Date(),
-                        rating: 0,
-                        metadata: nil,
-                        fileSizeBytes: file.fileSizeBytes,
-                        isTemporaryCopy: false,
-                        scopeRootID: resource.id,
-                        availability: .available,
-                        relativePath: file.relativePath,
-                        bookmarkData: fileBookmark,
-                        folderBookmarkKey: entry.folderKey,
-                        photoLocalIdentifier: nil,
-                        photoFormatBadge: formatBadge
-                    )
-                    mediaItems.append(item)
-                    addedItems.append(item)
+                    prepared.reserveCapacity(prepared.count + scanned.count)
+                    for file in scanned {
+                        let stdPath = file.url.standardizedFileURL.path
+                        let bookmarkData: Data?
+                        if existingPathsSnapshot.contains(stdPath) {
+                            bookmarkData = nil
+                        } else if spec.folderKey != nil {
+                            // Folder-scoped imports already hold the parent folder bookmark; avoid redundant per-file IPC.
+                            bookmarkData = spec.resourceBookmarkData
+                        } else {
+                            bookmarkData = SecurityScopedMediaResource.makeBookmark(for: file.url) ?? spec.resourceBookmarkData
+                        }
+                        let formatBadge = file.assetType == .photo
+                            ? PhotoSupportedFormats.formatBadge(forFileExtension: file.url.pathExtension)
+                            : nil
+                        prepared.append(PreparedFileImportEntry(
+                            resourceID: spec.resourceID,
+                            folderKey: spec.folderKey,
+                            url: file.url,
+                            standardizedPath: stdPath,
+                            containerKind: file.containerKind,
+                            assetType: file.assetType,
+                            captureDate: file.captureDate,
+                            fileSizeBytes: file.fileSizeBytes,
+                            relativePath: file.relativePath,
+                            fileBookmarkData: bookmarkData,
+                            formatBadge: formatBadge
+                        ))
+                    }
                 }
+                return (prepared: prepared, emptyResourceIDs: emptyResourceIDs)
+            }.value
+
+            for emptyID in scanOutput.emptyResourceIDs {
+                if let key = scopeRootKeyByID.removeValue(forKey: emptyID) {
+                    folderBookmarksByKey.removeValue(forKey: key)
+                }
+                retainedResources.removeValue(forKey: emptyID)?.release()
+            }
+
+            var indexByPath: [String: Int] = Dictionary(minimumCapacity: mediaItems.count)
+            for (idx, item) in mediaItems.enumerated() {
+                indexByPath[item.url.standardizedFileURL.path] = idx
+            }
+
+            let now = Date()
+            var newItems: [MediaBinItem] = []
+            newItems.reserveCapacity(scanOutput.prepared.count)
+            var addedItems: [MediaBinItem] = []
+            addedItems.reserveCapacity(scanOutput.prepared.count)
+            var seenNewPaths: Set<String> = []
+            seenNewPaths.reserveCapacity(scanOutput.prepared.count)
+
+            for entry in scanOutput.prepared {
+                if let existingIdx = indexByPath[entry.standardizedPath] {
+                    mediaItems[existingIdx].availability = .available
+                    mediaItems[existingIdx].scopeRootID = entry.resourceID
+                    mediaItems[existingIdx].folderBookmarkKey = entry.folderKey ?? mediaItems[existingIdx].folderBookmarkKey
+                    if addedItems.isEmpty && isSingleDirectFile {
+                        addedItems.append(mediaItems[existingIdx])
+                    }
+                    continue
+                }
+                guard seenNewPaths.insert(entry.standardizedPath).inserted else { continue }
+                let item = MediaBinItem(
+                    url: entry.url,
+                    filename: entry.url.lastPathComponent,
+                    containerKind: entry.containerKind,
+                    assetType: entry.assetType,
+                    captureDate: entry.captureDate,
+                    importedDate: now,
+                    rating: 0,
+                    metadata: nil,
+                    fileSizeBytes: entry.fileSizeBytes,
+                    isTemporaryCopy: false,
+                    scopeRootID: entry.resourceID,
+                    availability: .available,
+                    relativePath: entry.relativePath,
+                    bookmarkData: entry.fileBookmarkData,
+                    folderBookmarkKey: entry.folderKey,
+                    photoLocalIdentifier: nil,
+                    photoFormatBadge: entry.formatBadge
+                )
+                newItems.append(item)
+                addedItems.append(item)
+            }
+
+            if !newItems.isEmpty {
+                mediaItems.append(contentsOf: newItems)
             }
 
             guard !addedItems.isEmpty else {
@@ -2499,61 +2683,24 @@ public final class DarkroomViewModel {
                 return
             }
 
-            let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil)
-            var fetchedAssets: [PHAsset] = []
-            fetchResult.enumerateObjects { asset, _, _ in
-                if asset.mediaType == .video || asset.mediaType == .image {
-                    fetchedAssets.append(asset)
-                }
-            }
+            let existingLocalIDs = Set(mediaItems.compactMap(\.photoLocalIdentifier))
+            let entries = await Task.detached(priority: .userInitiated) {
+                Self.buildPhotoLibraryEntries(
+                    localIdentifiers: identifiers,
+                    existingLocalIDs: existingLocalIDs,
+                    defaultPhotoExt: "HEIC",
+                    defaultVideoExt: "MOV",
+                    fallbackPrefix: "IMG"
+                )
+            }.value
 
-            guard !fetchedAssets.isEmpty else {
+            guard !entries.isEmpty else {
                 importErrorMessage = "所选相册项目中未包含可编辑的照片或视频。"
                 return
             }
 
-            var addedIDs: [UUID] = []
-            for phAsset in fetchedAssets {
-                if let existingIdx = mediaItems.firstIndex(where: { $0.photoLocalIdentifier == phAsset.localIdentifier }) {
-                    mediaItems[existingIdx].availability = .available
-                    addedIDs.append(mediaItems[existingIdx].id)
-                    continue
-                }
-                let isPhoto = phAsset.mediaType == .image
-                let resources = PHAssetResource.assetResources(for: phAsset)
-                let primaryResource: PHAssetResource? = isPhoto
-                    ? (resources.first(where: { $0.type == .fullSizePhoto || $0.type == .photo }) ?? resources.first)
-                    : (resources.first(where: { $0.type == .video }) ?? resources.first)
-                let defaultExt = isPhoto ? "HEIC" : "MOV"
-                let filename = primaryResource?.originalFilename ?? "IMG_\(phAsset.localIdentifier.prefix(8)).\(defaultExt)"
-                let fileSize = (primaryResource?.value(forKey: "fileSize") as? NSNumber)?.int64Value
-                let virtualURL = URL(fileURLWithPath: "/photos/\(phAsset.localIdentifier)/\(filename)")
-                let formatBadge = isPhoto
-                    ? PhotoSupportedFormats.formatBadge(forFileExtension: (filename as NSString).pathExtension)
-                    : nil
-
-                let item = MediaBinItem(
-                    url: virtualURL,
-                    filename: filename,
-                    containerKind: .standardVideo,
-                    assetType: isPhoto ? .photo : .video,
-                    captureDate: phAsset.creationDate ?? Date(),
-                    importedDate: Date(),
-                    rating: 0,
-                    metadata: nil,
-                    fileSizeBytes: fileSize,
-                    isTemporaryCopy: false,
-                    scopeRootID: nil,
-                    availability: .available,
-                    relativePath: nil,
-                    bookmarkData: nil,
-                    folderBookmarkKey: nil,
-                    photoLocalIdentifier: phAsset.localIdentifier,
-                    photoFormatBadge: formatBadge
-                )
-                mediaItems.append(item)
-                addedIDs.append(item.id)
-            }
+            let addedIDs = mergePreparedPhotoEntries(entries)
+            guard !addedIDs.isEmpty else { return }
 
             persistActiveProject()
             enqueueMetadataAndThumbnails(for: addedIDs)
@@ -2878,10 +3025,27 @@ public final class DarkroomViewModel {
         var didReconnectActiveClip = false
         var didUpdateBindings = false
 
+        // Batch-verify all PhotoKit localIdentifiers in a single IPC off MainActor instead of N per-item fetches.
+        let photoLocalIDs = mediaItems.compactMap(\.photoLocalIdentifier)
+        let existingPhotoIDs: Set<String>
+        if !photoLocalIDs.isEmpty {
+            existingPhotoIDs = await Task.detached(priority: .userInitiated) {
+                let result = PHAsset.fetchAssets(withLocalIdentifiers: photoLocalIDs, options: nil)
+                var found: Set<String> = []
+                found.reserveCapacity(result.count)
+                result.enumerateObjects { asset, _, _ in
+                    found.insert(asset.localIdentifier)
+                }
+                return found
+            }.value
+        } else {
+            existingPhotoIDs = []
+        }
+
         for idx in mediaItems.indices {
             var item = mediaItems[idx]
             if let localID = item.photoLocalIdentifier {
-                let exists = PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: nil).count > 0
+                let exists = existingPhotoIDs.contains(localID)
                 let previous = item.availability
                 let next: MediaAvailability = exists ? .available : .missing
                 mediaItems[idx].availability = next
@@ -3159,82 +3323,265 @@ public final class DarkroomViewModel {
 
     // MARK: - Media Opening, PhotoKit Zero-Copy & Thumbnail Cache
 
+    private struct MediaProbeJob: Sendable {
+        let id: UUID
+        let url: URL
+        let filename: String
+        let fileSizeBytes: Int64?
+        let assetType: MediaAssetType
+        let photoLocalIdentifier: String?
+        let needsThumbnail: Bool
+        let needsSpec: Bool
+        let needsVideoMetadata: Bool
+    }
+
+    private struct MediaProbeOutcome: Sendable {
+        let id: UUID
+        let thumbnail: SendableUIImageBox?
+        let specBadge: String?
+        let videoMetadata: VideoClipMetadata?
+    }
+
     private func enqueueMetadataAndThumbnails(for itemIDs: [UUID]) {
-        guard let projectID = activeProject?.id else { return }
+        guard let projectID = activeProject?.id, !itemIDs.isEmpty else { return }
         let previous = probeTask
         probeTask = Task {
             await previous?.value
+            guard !Task.isCancelled, activeProject?.id == projectID else { return }
+
+            // Snapshot work queue in O(N) on MainActor.
+            let itemByID: [UUID: MediaBinItem] = Dictionary(uniqueKeysWithValues: mediaItems.map { ($0.id, $0) })
+            var jobs: [MediaProbeJob] = []
+            jobs.reserveCapacity(itemIDs.count)
             for id in itemIDs {
-                if Task.isCancelled || activeProject?.id != projectID { return }
-                // Yield while user is actively developing, running Smart Enhance, batch exporting, or batch downloading so scanning 250+ RAWs never stalls GPU/CPU.
-                while activeTab == .develop || isSmartEnhanceSheetPresented || activeDevelopLoadTask != nil || isBatchExporting || isBatchDownloadingToPhotos {
-                    if Task.isCancelled || activeProject?.id != projectID { return }
-                    try? await Task.sleep(for: .milliseconds(400))
-                }
-                guard let idx = mediaItems.firstIndex(where: { $0.id == id }) else { continue }
-                let item = mediaItems[idx]
-                guard item.availability == .available else { continue }
+                guard let item = itemByID[id], item.availability == .available else { continue }
+                let needsThumb = thumbnails[id] == nil
+                let needsSpec = item.assetType == .photo && item.photoLocalIdentifier == nil && photoSpecByClipID[id] == nil
+                let needsVideoMeta = item.assetType == .video && item.metadata == nil
+                guard needsThumb || needsSpec || needsVideoMeta else { continue }
+                jobs.append(MediaProbeJob(
+                    id: id,
+                    url: item.url,
+                    filename: item.filename,
+                    fileSizeBytes: item.fileSizeBytes,
+                    assetType: item.assetType,
+                    photoLocalIdentifier: item.photoLocalIdentifier,
+                    needsThumbnail: needsThumb,
+                    needsSpec: needsSpec,
+                    needsVideoMetadata: needsVideoMeta
+                ))
+            }
+            guard !jobs.isEmpty else { return }
 
-                if let localID = item.photoLocalIdentifier {
-                    if thumbnails[id] == nil, let phThumb = await fetchPhotoThumbnail(localIdentifier: localID) {
-                        thumbnails[id] = phThumb
-                        ProjectStore.saveThumbnail(phThumb, projectID: projectID, entryID: id)
+            // Pre-fetch all PhotoKit PHAssets once and warm PHCachingImageManager for fast parallel thumbnails.
+            let photoIDs = jobs.compactMap(\.photoLocalIdentifier)
+            let cachingManager = PHCachingImageManager()
+            let thumbTargetSize = CGSize(width: 320, height: 180)
+            let phAssetsByLocalID: [String: PHAsset]
+            if !photoIDs.isEmpty {
+                let fetched = await Task.detached(priority: .utility) {
+                    let result = PHAsset.fetchAssets(withLocalIdentifiers: photoIDs, options: nil)
+                    var map: [String: PHAsset] = [:]
+                    map.reserveCapacity(result.count)
+                    var allAssets: [PHAsset] = []
+                    allAssets.reserveCapacity(result.count)
+                    result.enumerateObjects { asset, _, _ in
+                        map[asset.localIdentifier] = asset
+                        allAssets.append(asset)
                     }
-                    if item.assetType == .video,
-                       mediaItems[idx].metadata == nil,
-                       let avAsset = await fetchPhotoAVAsset(localIdentifier: localID),
-                       let probed = try? await AVFoundationFrameDecoder.probeMetadataAndOrientation(
-                           asset: avAsset,
-                           filename: item.filename,
-                           fileSizeBytes: item.fileSizeBytes
-                       ) {
-                        if let currentIdx = mediaItems.firstIndex(where: { $0.id == id }) {
-                            mediaItems[currentIdx].metadata = probed.metadata
-                        }
-                    }
-                    continue
-                }
-
-                if item.assetType == .photo {
-                    let engine = photoEngine
-                    let fileURL = item.url
-                    if photoSpecByClipID[id] == nil {
-                        let badge = await Task.detached(priority: .utility) {
-                            engine.probeSpecBadge(from: fileURL)
-                        }.value
-                        photoSpecByClipID[id] = badge
-                    }
-                    if thumbnails[id] == nil {
-                        let cgBox = await Task.detached(priority: .utility) {
-                            SendableCGImageBox(image: engine.generateThumbnail(from: fileURL))
-                        }.value
-                        if let cgImg = cgBox.image {
-                            let img = UIImage(cgImage: cgImg)
-                            thumbnails[id] = img
-                            ProjectStore.saveThumbnail(img, projectID: projectID, entryID: id)
-                        }
-                    }
-                    try? await Task.sleep(for: .milliseconds(15))
-                    continue
-                }
-
-                if mediaItems[idx].metadata == nil {
-                    if let probed = await MediaBinScanner.probeMetadata(for: item.url) {
-                        if let currentIdx = mediaItems.firstIndex(where: { $0.id == id }) {
-                            mediaItems[currentIdx].metadata = probed
-                        }
-                    }
-                }
-                if thumbnails[id] == nil {
-                    if let cgImg = await MediaBinScanner.generateThumbnail(for: item.url) {
-                        let img = UIImage(cgImage: cgImg)
-                        thumbnails[id] = img
-                        ProjectStore.saveThumbnail(img, projectID: projectID, entryID: id)
-                    }
+                    let cacheOpts = PHImageRequestOptions()
+                    cacheOpts.deliveryMode = .highQualityFormat
+                    cacheOpts.resizeMode = .fast
+                    cacheOpts.isNetworkAccessAllowed = true
+                    cachingManager.startCachingImages(for: allAssets, targetSize: thumbTargetSize, contentMode: .aspectFill, options: cacheOpts)
+                    return map
+                }.value
+                phAssetsByLocalID = fetched
+            } else {
+                phAssetsByLocalID = [:]
+            }
+            defer {
+                if !phAssetsByLocalID.isEmpty {
+                    cachingManager.stopCachingImagesForAllAssets()
                 }
             }
-            persistActiveProject()
+
+            let engine = photoEngine
+            let maxConcurrency = 4
+            let flushBatchSize = 12
+            var pendingThumbnails: [UUID: UIImage] = [:]
+            var pendingSpecs: [UUID: String] = [:]
+            var pendingMetadata: [UUID: VideoClipMetadata] = [:]
+            var didMutateAnyMetadata = false
+
+            func flushPendingToMainActor() {
+                if !pendingThumbnails.isEmpty {
+                    for (id, img) in pendingThumbnails {
+                        thumbnails[id] = img
+                    }
+                    pendingThumbnails.removeAll(keepingCapacity: true)
+                }
+                if !pendingSpecs.isEmpty {
+                    for (id, spec) in pendingSpecs {
+                        photoSpecByClipID[id] = spec
+                    }
+                    pendingSpecs.removeAll(keepingCapacity: true)
+                    didMutateAnyMetadata = true
+                }
+                if !pendingMetadata.isEmpty {
+                    var idxByID: [UUID: Int] = Dictionary(minimumCapacity: mediaItems.count)
+                    for (idx, item) in mediaItems.enumerated() {
+                        idxByID[item.id] = idx
+                    }
+                    for (id, meta) in pendingMetadata {
+                        if let idx = idxByID[id] {
+                            mediaItems[idx].metadata = meta
+                        }
+                    }
+                    pendingMetadata.removeAll(keepingCapacity: true)
+                    didMutateAnyMetadata = true
+                }
+            }
+
+            var nextJobIndex = 0
+            await withTaskGroup(of: MediaProbeOutcome?.self) { group in
+                func enqueueOne() async {
+                    guard nextJobIndex < jobs.count else { return }
+                    // Yield while user is actively developing, running Smart Enhance, batch exporting, or batch downloading.
+                    while activeTab == .develop || isSmartEnhanceSheetPresented || activeDevelopLoadTask != nil || isBatchExporting || isBatchDownloadingToPhotos {
+                        flushPendingToMainActor()
+                        if Task.isCancelled || activeProject?.id != projectID { return }
+                        try? await Task.sleep(for: .milliseconds(400))
+                    }
+                    guard !Task.isCancelled, activeProject?.id == projectID else { return }
+                    let job = jobs[nextJobIndex]
+                    nextJobIndex += 1
+                    let preloadedPHAsset = job.photoLocalIdentifier.flatMap { phAssetsByLocalID[$0] }
+
+                    group.addTask(priority: .utility) {
+                        guard !Task.isCancelled else { return nil }
+                        var thumbBox: SendableUIImageBox?
+                        var specBadge: String?
+                        var videoMeta: VideoClipMetadata?
+
+                        if let phAsset = preloadedPHAsset {
+                            if job.needsThumbnail {
+                                let img = await Self.requestCachedPhotoThumbnail(
+                                    for: phAsset,
+                                    manager: cachingManager,
+                                    targetSize: thumbTargetSize
+                                )
+                                if let img {
+                                    ProjectStore.saveThumbnail(img, projectID: projectID, entryID: job.id)
+                                    thumbBox = SendableUIImageBox(image: img)
+                                }
+                            }
+                            if job.needsVideoMetadata,
+                               let avAsset = await Self.requestPhotoAVAsset(for: phAsset),
+                               let probed = try? await AVFoundationFrameDecoder.probeMetadataAndOrientation(
+                                   asset: avAsset,
+                                   filename: job.filename,
+                                   fileSizeBytes: job.fileSizeBytes
+                               ) {
+                                videoMeta = probed.metadata
+                            }
+                            return MediaProbeOutcome(id: job.id, thumbnail: thumbBox, specBadge: nil, videoMetadata: videoMeta)
+                        }
+
+                        if job.assetType == .photo {
+                            if job.needsSpec {
+                                specBadge = engine.probeSpecBadge(from: job.url)
+                            }
+                            if job.needsThumbnail, let cgImg = engine.generateThumbnail(from: job.url) {
+                                let img = UIImage(cgImage: cgImg)
+                                ProjectStore.saveThumbnail(img, projectID: projectID, entryID: job.id)
+                                thumbBox = SendableUIImageBox(image: img)
+                            }
+                            return MediaProbeOutcome(id: job.id, thumbnail: thumbBox, specBadge: specBadge, videoMetadata: nil)
+                        }
+
+                        if job.needsVideoMetadata {
+                            videoMeta = await MediaBinScanner.probeMetadata(for: job.url)
+                        }
+                        if job.needsThumbnail, let cgImg = await MediaBinScanner.generateThumbnail(for: job.url) {
+                            let img = UIImage(cgImage: cgImg)
+                            ProjectStore.saveThumbnail(img, projectID: projectID, entryID: job.id)
+                            thumbBox = SendableUIImageBox(image: img)
+                        }
+                        return MediaProbeOutcome(id: job.id, thumbnail: thumbBox, specBadge: nil, videoMetadata: videoMeta)
+                    }
+                }
+
+                for _ in 0..<min(maxConcurrency, jobs.count) {
+                    await enqueueOne()
+                }
+
+                for await outcome in group {
+                    if Task.isCancelled || activeProject?.id != projectID {
+                        group.cancelAll()
+                        break
+                    }
+                    if let outcome {
+                        if let img = outcome.thumbnail?.image {
+                            pendingThumbnails[outcome.id] = img
+                        }
+                        if let spec = outcome.specBadge {
+                            pendingSpecs[outcome.id] = spec
+                        }
+                        if let meta = outcome.videoMetadata {
+                            pendingMetadata[outcome.id] = meta
+                        }
+                        let bufferedCount = pendingThumbnails.count + pendingSpecs.count + pendingMetadata.count
+                        if bufferedCount >= flushBatchSize {
+                            flushPendingToMainActor()
+                        }
+                    }
+                    await enqueueOne()
+                }
+            }
+
+            flushPendingToMainActor()
+            if didMutateAnyMetadata || !jobs.isEmpty {
+                persistActiveProject()
+            }
         }
+    }
+
+    nonisolated private static func requestCachedPhotoThumbnail(
+        for phAsset: PHAsset,
+        manager: PHCachingImageManager,
+        targetSize: CGSize
+    ) async -> UIImage? {
+        let options = PHImageRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.deliveryMode = .highQualityFormat
+        options.resizeMode = .fast
+
+        let box = await withCheckedContinuation { (continuation: CheckedContinuation<SendableUIImageBox, Never>) in
+            manager.requestImage(
+                for: phAsset,
+                targetSize: targetSize,
+                contentMode: .aspectFill,
+                options: options
+            ) { image, _ in
+                continuation.resume(returning: SendableUIImageBox(image: image))
+            }
+        }
+        return box.image
+    }
+
+    nonisolated private static func requestPhotoAVAsset(for phAsset: PHAsset) async -> AVAsset? {
+        let options = PHVideoRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.deliveryMode = .highQualityFormat
+        options.version = .current
+
+        let box = await withCheckedContinuation { (continuation: CheckedContinuation<SendableAVAssetBox, Never>) in
+            PHImageManager.default().requestAVAsset(forVideo: phAsset, options: options) { avAsset, _, _ in
+                continuation.resume(returning: SendableAVAssetBox(asset: avAsset))
+            }
+        }
+        return box.asset
     }
 
     private func fetchPhotoAVAsset(localIdentifier: String) async -> AVAsset? {

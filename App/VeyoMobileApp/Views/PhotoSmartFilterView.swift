@@ -235,11 +235,27 @@ struct PhotoSmartFilterView: View {
             FaceRegistrationSheet(
                 target: target,
                 registeredPersons: registeredPersons,
+                onConfirmMatch: { personID in
+                    confirmFaceMatch(assetID: target.assetID, face: target.face, personID: personID)
+                },
+                onRejectMatch: { personID in
+                    rejectFaceMatch(assetID: target.assetID, face: target.face, personID: personID)
+                },
                 onRegisterNew: { name in
-                    registerNewPerson(name: name, from: target.face)
+                    registerNewPerson(
+                        name: name,
+                        from: target.face,
+                        assetID: target.assetID,
+                        rejectingFalseMatchPersonID: target.existingMatch?.personID
+                    )
                 },
                 onAttachToExisting: { personID in
-                    attachFace(target.face, toPersonID: personID)
+                    attachFace(
+                        target.face,
+                        assetID: target.assetID,
+                        toPersonID: personID,
+                        rejectingPreviousPersonID: target.existingMatch?.personID
+                    )
                 },
                 onRenameExisting: { personID, newName in
                     renamePerson(personID: personID, newName: newName)
@@ -559,6 +575,10 @@ struct PhotoSmartFilterView: View {
 
             if options.sceneMode != .landscape && !registeredPersons.isEmpty {
                 personFilterBar
+                if let selectedID = selectedPersonFilterID,
+                   let selectedPerson = registeredPersons.first(where: { $0.id == selectedID }) {
+                    personQuickActionBar(person: selectedPerson)
+                }
             }
 
             if photoItems.isEmpty {
@@ -862,6 +882,94 @@ struct PhotoSmartFilterView: View {
                     }
                     .buttonStyle(.plain)
                 }
+            }
+            .padding(.horizontal, 14)
+        }
+    }
+
+    private func personQuickActionBar(person: RegisteredPersonProfile) -> some View {
+        let personItems = modeScopedItems
+        let personItemIDs = Set(personItems.map(\.id))
+        let hasItems = !personItems.isEmpty
+        let canPaste = viewModel.canPasteGrade(to: personItemIDs)
+        let firstModelID = viewModel.aiGovernance.personalModels.first?.id
+
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 7) {
+                Button {
+                    guard let first = personItems.first else { return }
+                    analysisTask?.cancel()
+                    viewModel.applyPersonFilter(name: person.name, assetIDs: personItemIDs)
+                    Task {
+                        await viewModel.selectAndDevelop(item: first)
+                        dismiss()
+                    }
+                } label: {
+                    Label("仅修「\(person.name)」(\(personItems.count))", systemImage: "slider.horizontal.3")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(hasItems ? VeyoTheme.onAccent : VeyoTheme.textMuted)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(hasItems ? VeyoTheme.accent : VeyoTheme.controlSurface, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!hasItems)
+
+                Button {
+                    guard hasItems else { return }
+                    analysisTask?.cancel()
+                    viewModel.applyPersonFilter(name: person.name, assetIDs: personItemIDs)
+                    viewModel.activeTab = .mediaBin
+                    dismiss()
+                } label: {
+                    Label("相册看 TA", systemImage: "photo.stack")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(hasItems ? VeyoTheme.textPrimary : VeyoTheme.textMuted)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(VeyoTheme.surface, in: Capsule())
+                        .overlay(Capsule().stroke(VeyoTheme.border, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(!hasItems)
+
+                Menu {
+                    Button {
+                        viewModel.runBatchPersonalStyleRetouch(
+                            itemIDs: personItemIDs,
+                            modelID: firstModelID
+                        )
+                        showBanner("已对「\(person.name)」的 \(personItemIDs.count) 张照片发起批量 AI 修图")
+                    } label: {
+                        Label("批量 AI 风格修图 (\(personItemIDs.count) 张)", systemImage: "wand.and.stars")
+                    }
+
+                    Button {
+                        viewModel.pasteGradeToMediaItems(personItemIDs)
+                        showBanner("已将复制的调色粘贴到「\(person.name)」的 \(personItemIDs.count) 张照片")
+                    } label: {
+                        Label("粘贴调色到 TA (\(personItemIDs.count) 张)", systemImage: "doc.on.clipboard")
+                    }
+                    .disabled(!canPaste)
+
+                    Divider()
+
+                    Button {
+                        viewModel.setRating(5, for: personItemIDs)
+                        showBanner("已将「\(person.name)」的 \(personItemIDs.count) 张照片标为 5★")
+                    } label: {
+                        Label("全部标为 5★", systemImage: "star.fill")
+                    }
+                } label: {
+                    Label("批量修 TA", systemImage: "sparkles")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(hasItems ? VeyoTheme.accent : VeyoTheme.textMuted)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(VeyoTheme.surface, in: Capsule())
+                        .overlay(Capsule().stroke(VeyoTheme.accent.opacity(0.65), lineWidth: 1))
+                }
+                .disabled(!hasItems)
             }
             .padding(.horizontal, 14)
         }
@@ -1338,16 +1446,23 @@ struct PhotoSmartFilterView: View {
                                         VStack {
                                             HStack {
                                                 Spacer()
-                                                Text(match?.personName ?? "#\(face.id)")
+                                                let badgeLabel: String = {
+                                                    guard let match else { return "#\(face.id)" }
+                                                    if match.isUserConfirmed { return "✓ \(match.personName)" }
+                                                    return match.distance < 0.43 ? match.personName : "? \(match.personName)"
+                                                }()
+                                                let badgeBG: Color = {
+                                                    guard let match else { return Color.black.opacity(0.68) }
+                                                    if match.isUserConfirmed { return Color.green }
+                                                    return match.distance < 0.43 ? VeyoTheme.accent : VeyoTheme.warningAmber
+                                                }()
+                                                Text(badgeLabel)
                                                     .font(.system(size: 9, weight: .bold))
-                                                    .foregroundStyle(match != nil ? VeyoTheme.onAccent : .white)
+                                                    .foregroundStyle(match != nil ? Color.black : .white)
                                                     .lineLimit(1)
                                                     .padding(.horizontal, 5)
                                                     .padding(.vertical, 2)
-                                                    .background(
-                                                        match != nil ? VeyoTheme.accent : Color.black.opacity(0.68),
-                                                        in: Capsule()
-                                                    )
+                                                    .background(badgeBG, in: Capsule())
                                             }
                                             Spacer()
                                             if match == nil {
@@ -1361,6 +1476,13 @@ struct PhotoSmartFilterView: View {
                                                 .padding(.horizontal, 5)
                                                 .padding(.vertical, 2)
                                                 .background(Color.black.opacity(0.62), in: Capsule())
+                                            } else if match?.isUserConfirmed == false {
+                                                Text("确认/纠错")
+                                                    .font(.system(size: 8, weight: .bold))
+                                                    .foregroundStyle(.white.opacity(0.92))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.black.opacity(0.65), in: Capsule())
                                             }
                                         }
                                         .padding(4)
@@ -1666,26 +1788,107 @@ struct PhotoSmartFilterView: View {
         )
     }
 
-    private func registerNewPerson(name: String, from face: DetectedFaceFocusResult) {
+    private func confirmFaceMatch(assetID: UUID, face: DetectedFaceFocusResult, personID: UUID) {
+        guard let idx = registeredPersons.firstIndex(where: { $0.id == personID }) else { return }
+        let key = FaceIdentityMatcher.faceKey(assetID: assetID, faceID: face.id)
+        for pIdx in registeredPersons.indices where pIdx != idx {
+            registeredPersons[pIdx].confirmedFaceKeys.remove(key)
+        }
+        registeredPersons[idx].rejectedFaceKeys.remove(key)
+        registeredPersons[idx].confirmedFaceKeys.insert(key)
+        if let fp = face.featurePrintData,
+           !registeredPersons[idx].featurePrints.contains(fp),
+           registeredPersons[idx].featurePrints.count < 12 {
+            registeredPersons[idx].featurePrints.append(fp)
+        }
+        RegisteredPersonStore.save(registeredPersons)
+        recomputeAllFaceMatches()
+        showBanner("已确认是「\(registeredPersons[idx].name)」，已加强该人物识别特征")
+    }
+
+    private func rejectFaceMatch(assetID: UUID, face: DetectedFaceFocusResult, personID: UUID) {
+        guard let idx = registeredPersons.firstIndex(where: { $0.id == personID }) else { return }
+        let key = FaceIdentityMatcher.faceKey(assetID: assetID, faceID: face.id)
+        registeredPersons[idx].confirmedFaceKeys.remove(key)
+        registeredPersons[idx].rejectedFaceKeys.insert(key)
+        if let fp = face.featurePrintData,
+           !registeredPersons[idx].negativeFeaturePrints.contains(fp) {
+            if registeredPersons[idx].negativeFeaturePrints.count >= 16 {
+                registeredPersons[idx].negativeFeaturePrints.removeFirst()
+            }
+            registeredPersons[idx].negativeFeaturePrints.append(fp)
+        }
+        RegisteredPersonStore.save(registeredPersons)
+        recomputeAllFaceMatches()
+        showBanner("已标记不是「\(registeredPersons[idx].name)」，后续将避免误判")
+    }
+
+    private func registerNewPerson(
+        name: String,
+        from face: DetectedFaceFocusResult,
+        assetID: UUID,
+        rejectingFalseMatchPersonID: UUID? = nil
+    ) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let fp = face.featurePrintData else { return }
+        let key = FaceIdentityMatcher.faceKey(assetID: assetID, faceID: face.id)
+
+        // If this face was falsely matched to an existing person, record negative exclusion on that person without touching their profile.
+        if let wrongID = rejectingFalseMatchPersonID,
+           let wrongIdx = registeredPersons.firstIndex(where: { $0.id == wrongID }) {
+            registeredPersons[wrongIdx].confirmedFaceKeys.remove(key)
+            registeredPersons[wrongIdx].rejectedFaceKeys.insert(key)
+            if !registeredPersons[wrongIdx].negativeFeaturePrints.contains(fp) {
+                if registeredPersons[wrongIdx].negativeFeaturePrints.count >= 16 {
+                    registeredPersons[wrongIdx].negativeFeaturePrints.removeFirst()
+                }
+                registeredPersons[wrongIdx].negativeFeaturePrints.append(fp)
+            }
+        }
+
         let avatar = face.cropJPEGData ?? Data()
         let profile = RegisteredPersonProfile(
             name: trimmed,
             avatarJPEGData: avatar,
-            featurePrints: [fp]
+            featurePrints: [fp],
+            confirmedFaceKeys: [key]
         )
         registeredPersons.append(profile)
         RegisteredPersonStore.save(registeredPersons)
         recomputeAllFaceMatches()
         let matchedPhotos = photoCount(forPersonID: profile.id)
-        showBanner("已注册人物「\(trimmed)」，同批共匹配 \(matchedPhotos) 张照片")
+        showBanner("已注册新人物「\(trimmed)」，同批共匹配 \(matchedPhotos) 张照片")
     }
 
-    private func attachFace(_ face: DetectedFaceFocusResult, toPersonID personID: UUID) {
-        guard let idx = registeredPersons.firstIndex(where: { $0.id == personID }),
-              let fp = face.featurePrintData else { return }
-        if registeredPersons[idx].featurePrints.count < 8 {
+    private func attachFace(
+        _ face: DetectedFaceFocusResult,
+        assetID: UUID,
+        toPersonID personID: UUID,
+        rejectingPreviousPersonID: UUID? = nil
+    ) {
+        guard let idx = registeredPersons.firstIndex(where: { $0.id == personID }) else { return }
+        let key = FaceIdentityMatcher.faceKey(assetID: assetID, faceID: face.id)
+
+        if let prevID = rejectingPreviousPersonID, prevID != personID,
+           let prevIdx = registeredPersons.firstIndex(where: { $0.id == prevID }) {
+            registeredPersons[prevIdx].confirmedFaceKeys.remove(key)
+            registeredPersons[prevIdx].rejectedFaceKeys.insert(key)
+            if let fp = face.featurePrintData, !registeredPersons[prevIdx].negativeFeaturePrints.contains(fp) {
+                if registeredPersons[prevIdx].negativeFeaturePrints.count >= 16 {
+                    registeredPersons[prevIdx].negativeFeaturePrints.removeFirst()
+                }
+                registeredPersons[prevIdx].negativeFeaturePrints.append(fp)
+            }
+        }
+
+        for pIdx in registeredPersons.indices where pIdx != idx {
+            registeredPersons[pIdx].confirmedFaceKeys.remove(key)
+        }
+        registeredPersons[idx].rejectedFaceKeys.remove(key)
+        registeredPersons[idx].confirmedFaceKeys.insert(key)
+        if let fp = face.featurePrintData,
+           !registeredPersons[idx].featurePrints.contains(fp),
+           registeredPersons[idx].featurePrints.count < 12 {
             registeredPersons[idx].featurePrints.append(fp)
         }
         RegisteredPersonStore.save(registeredPersons)
@@ -1723,7 +1926,7 @@ struct PhotoSmartFilterView: View {
         for (assetID, result) in resultsByID {
             var perFace: [Int: FaceMatchResult] = [:]
             for face in result.faces {
-                if let match = FaceIdentityMatcher.bestMatch(for: face, in: profiles) {
+                if let match = FaceIdentityMatcher.bestMatch(for: face, assetID: assetID, in: profiles) {
                     perFace[face.id] = match
                 }
             }
@@ -1738,7 +1941,7 @@ struct PhotoSmartFilterView: View {
         guard !registeredPersons.isEmpty, !result.faces.isEmpty else { return }
         var perFace: [Int: FaceMatchResult] = [:]
         for face in result.faces {
-            if let match = FaceIdentityMatcher.bestMatch(for: face, in: registeredPersons) {
+            if let match = FaceIdentityMatcher.bestMatch(for: face, assetID: result.assetID, in: registeredPersons) {
                 perFace[face.id] = match
             }
         }
@@ -1955,12 +2158,23 @@ private struct FaceRegistrationSheet: View {
     @Environment(\.dismiss) private var dismiss
     let target: FaceRegistrationTarget
     let registeredPersons: [RegisteredPersonProfile]
+    let onConfirmMatch: (UUID) -> Void
+    let onRejectMatch: (UUID) -> Void
     let onRegisterNew: (String) -> Void
     let onAttachToExisting: (UUID) -> Void
     let onRenameExisting: (UUID, String) -> Void
     let onDeleteExisting: (UUID) -> Void
 
-    @State private var nameInput: String = ""
+    @State private var newPersonName: String = ""
+    @State private var renameInput: String = ""
+    @State private var isManageExpanded: Bool = false
+
+    private var otherRegisteredPersons: [RegisteredPersonProfile] {
+        guard let matchedID = target.existingMatch?.personID else {
+            return registeredPersons
+        }
+        return registeredPersons.filter { $0.id != matchedID }
+    }
 
     var body: some View {
         NavigationStack {
@@ -1972,7 +2186,7 @@ private struct FaceRegistrationSheet: View {
                             Image(uiImage: uiImg)
                                 .resizable()
                                 .scaledToFill()
-                                .frame(width: 96, height: 96)
+                                .frame(width: 92, height: 92)
                                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -1982,11 +2196,22 @@ private struct FaceRegistrationSheet: View {
 
                         VStack(alignment: .leading, spacing: 6) {
                             if let existing = target.existingMatch {
-                                Text("已识别：\(existing.personName)")
-                                    .font(.headline.weight(.bold))
-                                    .foregroundStyle(VeyoTheme.accent)
+                                HStack(spacing: 6) {
+                                    Text("识别为：\(existing.personName)")
+                                        .font(.headline.weight(.bold))
+                                        .foregroundStyle(VeyoTheme.accent)
+                                    Text(existing.confidenceLabel)
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(existing.isUserConfirmed ? Color.black : Color.white)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            existing.isUserConfirmed ? Color.green : (existing.distance < 0.43 ? VeyoTheme.accent : VeyoTheme.warningAmber),
+                                            in: Capsule()
+                                        )
+                                }
                             } else {
-                                Text("注册为新人物")
+                                Text("未识别人物")
                                     .font(.headline.weight(.bold))
                                     .foregroundStyle(VeyoTheme.textPrimary)
                             }
@@ -2006,52 +2231,99 @@ private struct FaceRegistrationSheet: View {
                     .padding(12)
                     .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
-                    // Name Input + Save
+                    // Explicit Human-in-the-Loop Feedback when AI proposed a match
+                    if let existing = target.existingMatch {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("标记是否正确？反馈将立即优化本批识别")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(VeyoTheme.textSecondary)
+
+                            HStack(spacing: 10) {
+                                Button {
+                                    onConfirmMatch(existing.personID)
+                                    dismiss()
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "checkmark.circle.fill")
+                                        Text(existing.isUserConfirmed ? "已确认是 TA" : "是「\(existing.personName)」")
+                                            .lineLimit(1)
+                                    }
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(.black)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 11)
+                                    .background(Color.green, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    onRejectMatch(existing.personID)
+                                    dismiss()
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "xmark.circle.fill")
+                                        Text("不是 TA")
+                                            .lineLimit(1)
+                                    }
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 11)
+                                    .background(VeyoTheme.destructive, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    // Always-available Register as NEW Person section (NEVER overwrites Person 1)
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(target.existingMatch != nil ? "修改人名" : "设置人名（方便后续筛选辨识）")
+                        Text(target.existingMatch != nil ? "直接注册为新人物（不会覆盖原人物）" : "注册为新人物（方便按人快筛与修图）")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(VeyoTheme.textSecondary)
 
-                        TextField("例如：小美、阿伟、新娘…", text: $nameInput)
+                        TextField("输入新人物名字，如：小美、阿伟、新娘…", text: $newPersonName)
                             .textFieldStyle(.plain)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 11)
                             .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(VeyoTheme.border, lineWidth: 1))
 
+                        let cleanNewName = newPersonName.trimmingCharacters(in: .whitespacesAndNewlines)
                         Button {
-                            let clean = nameInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !clean.isEmpty else { return }
-                            if let existing = target.existingMatch {
-                                onRenameExisting(existing.personID, clean)
-                            } else {
-                                onRegisterNew(clean)
-                            }
+                            guard !cleanNewName.isEmpty else { return }
+                            onRegisterNew(cleanNewName)
                             dismiss()
                         } label: {
-                            Text(target.existingMatch != nil ? "保存新名字" : "注册人物并自动匹配整批照片")
+                            Text("注册为新人物并自动匹配整批照片")
                                 .font(.subheadline.weight(.bold))
-                                .foregroundStyle(nameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? VeyoTheme.textMuted : VeyoTheme.onAccent)
+                                .foregroundStyle(cleanNewName.isEmpty ? VeyoTheme.textMuted : VeyoTheme.onAccent)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 12)
                                 .background(
-                                    nameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? VeyoTheme.controlSurface : VeyoTheme.accent,
+                                    cleanNewName.isEmpty ? VeyoTheme.controlSurface : VeyoTheme.accent,
                                     in: Capsule()
                                 )
                         }
                         .buttonStyle(.plain)
-                        .disabled(nameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(cleanNewName.isEmpty)
+
+                        if let existing = target.existingMatch {
+                            Text("提交后会自动把此脸从「\(existing.personName)」中排除，防止再次误判。")
+                                .font(.caption2)
+                                .foregroundStyle(VeyoTheme.textSecondary)
+                        }
                     }
 
-                    // Attach to existing registered person (improves multi-angle accuracy)
-                    if !registeredPersons.isEmpty {
+                    // Assign / Reassign to another existing registered person
+                    if !otherRegisteredPersons.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("或归类到已有注册人物（追加多角度特征）")
+                            Text(target.existingMatch != nil ? "或改归类到其他已注册人物" : "或归类到已有注册人物（追加多角度特征）")
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(VeyoTheme.textSecondary)
 
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 8)], spacing: 8) {
-                                ForEach(registeredPersons) { person in
+                                ForEach(otherRegisteredPersons) { person in
                                     Button {
                                         onAttachToExisting(person.id)
                                         dismiss()
@@ -2080,22 +2352,56 @@ private struct FaceRegistrationSheet: View {
                         }
                     }
 
+                    // Secondary collapsible section for renaming / deleting the matched person (prevents accidental overwrite)
                     if let existing = target.existingMatch {
-                        Button(role: .destructive) {
-                            onDeleteExisting(existing.personID)
-                            dismiss()
+                        DisclosureGroup(isExpanded: $isManageExpanded) {
+                            VStack(spacing: 10) {
+                                HStack(spacing: 8) {
+                                    TextField("输入新名字", text: $renameInput)
+                                        .textFieldStyle(.plain)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 9)
+                                        .background(VeyoTheme.controlSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                                    let cleanRename = renameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    Button("改名") {
+                                        guard !cleanRename.isEmpty else { return }
+                                        onRenameExisting(existing.personID, cleanRename)
+                                        dismiss()
+                                    }
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(cleanRename.isEmpty ? VeyoTheme.textMuted : VeyoTheme.onAccent)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 9)
+                                    .background(cleanRename.isEmpty ? VeyoTheme.controlSurface : VeyoTheme.accent, in: Capsule())
+                                    .buttonStyle(.plain)
+                                    .disabled(cleanRename.isEmpty)
+                                }
+
+                                Button(role: .destructive) {
+                                    onDeleteExisting(existing.personID)
+                                    dismiss()
+                                } label: {
+                                    Label("从人物库删除「\(existing.personName)」", systemImage: "trash")
+                                        .font(.caption.weight(.semibold))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 8)
+                                }
+                            }
+                            .padding(.top, 8)
                         } label: {
-                            Label("从人物库删除「\(existing.personName)」", systemImage: "trash")
+                            Text("管理「\(existing.personName)」档案（改名 / 删除）")
                                 .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
+                                .foregroundStyle(VeyoTheme.textSecondary)
                         }
+                        .padding(12)
+                        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
                 }
                 .padding(16)
             }
             .background(VeyoTheme.canvas.ignoresSafeArea())
-            .navigationTitle("人物注册与命名")
+            .navigationTitle("人物识别与纠错")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -2103,7 +2409,8 @@ private struct FaceRegistrationSheet: View {
                 }
             }
             .onAppear {
-                nameInput = target.existingMatch?.personName ?? ""
+                newPersonName = ""
+                renameInput = target.existingMatch?.personName ?? ""
             }
         }
         .preferredColorScheme(.dark)

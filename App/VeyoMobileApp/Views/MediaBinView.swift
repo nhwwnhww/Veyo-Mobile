@@ -83,6 +83,11 @@ struct MediaBinView: View {
                 }
             }
 
+            if let personName = viewModel.activePersonFilterName {
+                activePersonFilterBanner(personName: personName)
+                    .padding(.horizontal, 14)
+            }
+
             if viewModel.mediaItems.isEmpty {
                 emptyMediaBinView
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -192,6 +197,52 @@ struct MediaBinView: View {
     }
 
     // MARK: - Toolbars
+
+    private func activePersonFilterBanner(personName: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "person.crop.circle.badge.checkmark")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(VeyoTheme.accent)
+            Text("人物筛选：\(personName)（\(viewModel.filteredAndSortedItems.count) 张）")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(VeyoTheme.textPrimary)
+                .lineLimit(1)
+            Spacer()
+            if let first = viewModel.filteredAndSortedItems.first {
+                Button {
+                    Task {
+                        await viewModel.selectAndDevelop(item: first)
+                    }
+                } label: {
+                    Text("去调色")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(VeyoTheme.onAccent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(VeyoTheme.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            Button {
+                viewModel.clearPersonFilter()
+            } label: {
+                Text("清除")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(VeyoTheme.textSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(VeyoTheme.controlSurface, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(VeyoTheme.accent.opacity(0.6), lineWidth: 1)
+        )
+    }
 
     private var multiSelectHeaderBar: some View {
         HStack(spacing: 10) {
@@ -740,6 +791,7 @@ struct MediaBinView: View {
                 viewModel.filterState.mediaTypeFilter = .all
                 viewModel.filterState.availabilityFilter = .all
                 viewModel.filterState.ratingFilter = nil
+                viewModel.clearPersonFilter()
             }
             .buttonStyle(.bordered)
             .tint(VeyoTheme.accent)

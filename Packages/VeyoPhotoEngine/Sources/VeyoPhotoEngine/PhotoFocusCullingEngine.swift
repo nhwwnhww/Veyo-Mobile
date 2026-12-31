@@ -238,6 +238,12 @@ public struct RegisteredPersonProfile: Identifiable, Codable, Equatable, Sendabl
     public var name: String
     public var avatarJPEGData: Data
     public var featurePrints: [Data]
+    /// Feature prints explicitly marked by the user as "NOT this person" to prevent recurring false matches.
+    public var negativeFeaturePrints: [Data]
+    /// Specific `"assetUUID#faceID"` keys explicitly rejected for this person.
+    public var rejectedFaceKeys: Set<String>
+    /// Specific `"assetUUID#faceID"` keys explicitly confirmed as this person by the user.
+    public var confirmedFaceKeys: Set<String>
     public var createdAt: Date
 
     public init(
@@ -245,13 +251,37 @@ public struct RegisteredPersonProfile: Identifiable, Codable, Equatable, Sendabl
         name: String,
         avatarJPEGData: Data,
         featurePrints: [Data],
+        negativeFeaturePrints: [Data] = [],
+        rejectedFaceKeys: Set<String> = [],
+        confirmedFaceKeys: Set<String> = [],
         createdAt: Date = Date()
     ) {
         self.id = id
         self.name = name
         self.avatarJPEGData = avatarJPEGData
         self.featurePrints = featurePrints
+        self.negativeFeaturePrints = negativeFeaturePrints
+        self.rejectedFaceKeys = rejectedFaceKeys
+        self.confirmedFaceKeys = confirmedFaceKeys
         self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, avatarJPEGData, featurePrints
+        case negativeFeaturePrints, rejectedFaceKeys, confirmedFaceKeys
+        case createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        avatarJPEGData = try c.decode(Data.self, forKey: .avatarJPEGData)
+        featurePrints = try c.decode([Data].self, forKey: .featurePrints)
+        negativeFeaturePrints = try c.decodeIfPresent([Data].self, forKey: .negativeFeaturePrints) ?? []
+        rejectedFaceKeys = try c.decodeIfPresent(Set<String>.self, forKey: .rejectedFaceKeys) ?? []
+        confirmedFaceKeys = try c.decodeIfPresent(Set<String>.self, forKey: .confirmedFaceKeys) ?? []
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
     }
 }
 
@@ -259,18 +289,36 @@ public struct FaceMatchResult: Equatable, Sendable {
     public let personID: UUID
     public let personName: String
     public let distance: Float
+    public let isUserConfirmed: Bool
 
-    public init(personID: UUID, personName: String, distance: Float) {
+    public init(
+        personID: UUID,
+        personName: String,
+        distance: Float,
+        isUserConfirmed: Bool = false
+    ) {
         self.personID = personID
         self.personName = personName
         self.distance = distance
+        self.isUserConfirmed = isUserConfirmed
+    }
+
+    public var confidenceLabel: String {
+        if isUserConfirmed { return "已确认" }
+        return distance < 0.43 ? "高置信" : "待确认"
     }
 }
 
 /// On-device face similarity matcher powered by Apple Vision VNFeaturePrintObservation.
 public enum FaceIdentityMatcher {
-    /// Default Euclidean feature-print distance threshold for same-person matching.
-    public static let defaultMatchThreshold: Float = 0.64
+    /// Tighter default Euclidean feature-print distance threshold to prevent cross-person false positives.
+    public static let defaultMatchThreshold: Float = 0.50
+    /// Minimum distance gap required between top-1 and top-2 candidates to avoid ambiguous misattribution.
+    public static let minMarginBetweenTopTwo: Float = 0.055
+
+    public static func faceKey(assetID: UUID, faceID: Int) -> String {
+        "\(assetID.uuidString)#\(faceID)"
+    }
 
     public static func computeDistance(between dataA: Data, and dataB: Data) -> Float? {
         guard let obsA = try? NSKeyedUnarchiver.unarchivedObject(ofClass: VNFeaturePrintObservation.self, from: dataA),
@@ -288,32 +336,90 @@ public enum FaceIdentityMatcher {
 
     public static func bestMatch(
         for face: DetectedFaceFocusResult,
+        assetID: UUID? = nil,
         in profiles: [RegisteredPersonProfile],
         threshold: Float = defaultMatchThreshold
     ) -> FaceMatchResult? {
-        guard let targetData = face.featurePrintData, !profiles.isEmpty,
+        guard !profiles.isEmpty else { return nil }
+
+        let key = assetID.map { faceKey(assetID: $0, faceID: face.id) }
+
+        // 1. Honor explicit user confirmation first (always wins without drift).
+        if let key {
+            for profile in profiles where profile.confirmedFaceKeys.contains(key) {
+                return FaceMatchResult(
+                    personID: profile.id,
+                    personName: profile.name,
+                    distance: 0.0,
+                    isUserConfirmed: true
+                )
+            }
+        }
+
+        guard let targetData = face.featurePrintData,
               let targetObs = try? NSKeyedUnarchiver.unarchivedObject(ofClass: VNFeaturePrintObservation.self, from: targetData) else {
             return nil
         }
 
-        var bestProfile: RegisteredPersonProfile?
-        var bestDistance: Float = threshold
+        var candidates: [(profile: RegisteredPersonProfile, distance: Float)] = []
+        candidates.reserveCapacity(profiles.count)
 
         for profile in profiles {
+            // 2. Respect explicit user rejection for this specific face.
+            if let key, profile.rejectedFaceKeys.contains(key) {
+                continue
+            }
+
+            var minPosDist: Float = .greatestFiniteMagnitude
             for sampleData in profile.featurePrints {
                 guard let sampleObs = try? NSKeyedUnarchiver.unarchivedObject(ofClass: VNFeaturePrintObservation.self, from: sampleData) else {
                     continue
                 }
                 var dist: Float = .greatestFiniteMagnitude
-                if (try? targetObs.computeDistance(&dist, to: sampleObs)) != nil, dist < bestDistance {
-                    bestDistance = dist
-                    bestProfile = profile
+                if (try? targetObs.computeDistance(&dist, to: sampleObs)) != nil, dist < minPosDist {
+                    minPosDist = dist
                 }
+            }
+            guard minPosDist < threshold else { continue }
+
+            // 3. Reject if face is close to any negative sample marked "NOT this person".
+            if !profile.negativeFeaturePrints.isEmpty {
+                var minNegDist: Float = .greatestFiniteMagnitude
+                for negData in profile.negativeFeaturePrints {
+                    guard let negObs = try? NSKeyedUnarchiver.unarchivedObject(ofClass: VNFeaturePrintObservation.self, from: negData) else {
+                        continue
+                    }
+                    var dist: Float = .greatestFiniteMagnitude
+                    if (try? targetObs.computeDistance(&dist, to: negObs)) != nil, dist < minNegDist {
+                        minNegDist = dist
+                    }
+                }
+                if minNegDist < minPosDist + 0.04 || minNegDist < 0.36 {
+                    continue
+                }
+            }
+
+            candidates.append((profile, minPosDist))
+        }
+
+        guard !candidates.isEmpty else { return nil }
+        candidates.sort { $0.distance < $1.distance }
+
+        let top = candidates[0]
+        // 4. Ambiguity guard: if top-1 and top-2 are too close and top-1 isn't ultra-confident, leave unassigned.
+        if candidates.count >= 2 {
+            let runnerUp = candidates[1]
+            if (runnerUp.distance - top.distance) < minMarginBetweenTopTwo && top.distance > 0.36 {
+                return nil
             }
         }
 
-        guard let matched = bestProfile else { return nil }
-        return FaceMatchResult(personID: matched.id, personName: matched.name, distance: bestDistance)
+        return FaceMatchResult(
+            personID: top.profile.id,
+            personName: top.profile.name,
+            distance: top.distance,
+            isUserConfirmed: false
+        )
     }
 
     /// Counts how many other faces across all analyzed photos closely match a given face.

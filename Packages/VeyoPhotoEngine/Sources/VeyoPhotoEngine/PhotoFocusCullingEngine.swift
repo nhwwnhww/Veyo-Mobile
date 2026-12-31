@@ -792,10 +792,93 @@ public struct PhotoFocusAnalysisResult: Equatable, Sendable {
     }
 }
 
+/// Fast on-device portrait detection result used by "人像特挑" (Portrait Quick-Pick).
+public struct QuickPortraitDetectionResult: Equatable, Sendable {
+    public let isPortrait: Bool
+    public let faceCount: Int
+    public let largestFaceAreaRatio: Double
+    public let hasHumanBody: Bool
+
+    public init(
+        isPortrait: Bool,
+        faceCount: Int,
+        largestFaceAreaRatio: Double,
+        hasHumanBody: Bool
+    ) {
+        self.isPortrait = isPortrait
+        self.faceCount = faceCount
+        self.largestFaceAreaRatio = largestFaceAreaRatio
+        self.hasHumanBody = hasHumanBody
+    }
+}
+
 /// High-precision on-device Vision + Optical Sharpness photo culling engine.
 /// Designed to run off the main actor inside bounded concurrency TaskGroups.
 public struct PhotoFocusCullingEngine: Sendable {
     public init() {}
+
+    /// Ultra-fast on-device portrait detector for "人像特挑" on large batches (640px thumbnails).
+    /// Uses VNDetectFaceRectanglesRequest (plus optional human-body fallback for back-view portraits)
+    /// and ignores tiny distant passersby so wide street/landscape shots are not misclassified.
+    public func quickDetectPortrait(
+        cgImage: CGImage,
+        ignoreTinyPassersby: Bool = true,
+        includeBackViewHumans: Bool = false
+    ) -> QuickPortraitDetectionResult {
+        autoreleasepool {
+            guard cgImage.width >= 32, cgImage.height >= 32 else {
+                return QuickPortraitDetectionResult(
+                    isPortrait: false,
+                    faceCount: 0,
+                    largestFaceAreaRatio: 0,
+                    hasHumanBody: false
+                )
+            }
+
+            let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
+            let faceReq = VNDetectFaceRectanglesRequest()
+            try? handler.perform([faceReq])
+
+            let faces = (faceReq.results ?? []).filter {
+                $0.boundingBox.width > 0.002 && $0.boundingBox.height > 0.002
+            }
+            let largestArea = faces.map { Double($0.boundingBox.width * $0.boundingBox.height) }.max() ?? 0.0
+            let minAreaThreshold = ignoreTinyPassersby ? 0.0045 : 0.0015
+
+            if !faces.isEmpty && largestArea >= minAreaThreshold {
+                return QuickPortraitDetectionResult(
+                    isPortrait: true,
+                    faceCount: faces.count,
+                    largestFaceAreaRatio: largestArea,
+                    hasHumanBody: true
+                )
+            }
+
+            if includeBackViewHumans {
+                let humanReq = VNDetectHumanRectanglesRequest()
+                humanReq.upperBodyOnly = false
+                try? handler.perform([humanReq])
+                let prominentHuman = (humanReq.results ?? []).contains { obs in
+                    obs.confidence >= 0.65 && Double(obs.boundingBox.width * obs.boundingBox.height) >= 0.04
+                }
+                if prominentHuman {
+                    return QuickPortraitDetectionResult(
+                        isPortrait: true,
+                        faceCount: 0,
+                        largestFaceAreaRatio: largestArea,
+                        hasHumanBody: true
+                    )
+                }
+            }
+
+            return QuickPortraitDetectionResult(
+                isPortrait: false,
+                faceCount: faces.count,
+                largestFaceAreaRatio: largestArea,
+                hasHumanBody: false
+            )
+        }
+    }
 
     /// Runs on-device Vision + optical sharpness & scene analysis.
     /// Set `includeForegroundMask = false` for a fast preliminary pass (skips neural foreground segmentation).

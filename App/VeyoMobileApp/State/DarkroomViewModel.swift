@@ -108,6 +108,14 @@ public final class DarkroomViewModel {
     public var filterState: MediaBinFilterState = .init()
     public var activePersonFilterName: String? = nil
     public var activePersonFilterAssetIDs: Set<UUID>? = nil
+    public var isPortraitQuickPickActive: Bool = false
+    public var isPortraitQuickPickScanning: Bool = false
+    public var portraitQuickPickScannedCount: Int = 0
+    public var portraitQuickPickTotalCount: Int = 0
+    public var portraitQuickPickIncludeBackView: Bool = false
+    public var portraitQuickPickDetectedIDs: Set<UUID> = []
+    private var portraitQuickPickCache: [UUID: QuickPortraitDetectionResult] = [:]
+    private var portraitQuickPickTask: Task<Void, Never>?
     public var selectedClipID: UUID?
     public var isScanningFolder: Bool = false
     public var isTransitioningVideoFrame: Bool = false
@@ -539,11 +547,12 @@ public final class DarkroomViewModel {
     }
 
     public var filteredAndSortedItems: [MediaBinItem] {
-        let base: [MediaBinItem]
+        var base = mediaItems
         if let allowedIDs = activePersonFilterAssetIDs {
-            base = mediaItems.filter { allowedIDs.contains($0.id) }
-        } else {
-            base = mediaItems
+            base = base.filter { allowedIDs.contains($0.id) }
+        }
+        if isPortraitQuickPickActive {
+            base = base.filter { $0.assetType == .photo && portraitQuickPickDetectedIDs.contains($0.id) }
         }
         return base.filteredAndSorted(by: filterState)
     }
@@ -556,6 +565,247 @@ public final class DarkroomViewModel {
     public func clearPersonFilter() {
         activePersonFilterName = nil
         activePersonFilterAssetIDs = nil
+    }
+
+    public func togglePortraitQuickPick() {
+        if isPortraitQuickPickActive {
+            clearPortraitQuickPick()
+        } else {
+            isPortraitQuickPickActive = true
+            runPortraitQuickPickScan(forceRescan: false)
+        }
+    }
+
+    public func clearPortraitQuickPick() {
+        portraitQuickPickTask?.cancel()
+        portraitQuickPickTask = nil
+        isPortraitQuickPickActive = false
+        isPortraitQuickPickScanning = false
+        portraitQuickPickScannedCount = 0
+        portraitQuickPickTotalCount = 0
+    }
+
+    public func setPortraitQuickPickIncludeBackView(_ include: Bool) {
+        guard portraitQuickPickIncludeBackView != include else { return }
+        portraitQuickPickIncludeBackView = include
+        if isPortraitQuickPickActive {
+            runPortraitQuickPickScan(forceRescan: include)
+        }
+    }
+
+    private struct PortraitQuickPickJob: Sendable {
+        let id: UUID
+        let url: URL
+        let photoLocalIdentifier: String?
+        let cachedThumbnail: SendableUIImageBox?
+    }
+
+    private struct PortraitQuickPickOutcome: Sendable {
+        let id: UUID
+        let result: QuickPortraitDetectionResult
+    }
+
+    public func runPortraitQuickPickScan(forceRescan: Bool = false) {
+        guard let projectID = activeProject?.id else { return }
+        portraitQuickPickTask?.cancel()
+
+        let photoItems = mediaItems.filter { $0.assetType == .photo && $0.availability == .available }
+        guard !photoItems.isEmpty else {
+            portraitQuickPickDetectedIDs = []
+            isPortraitQuickPickScanning = false
+            portraitQuickPickScannedCount = 0
+            portraitQuickPickTotalCount = 0
+            showToast("当前相册暂无可筛选的在线照片")
+            return
+        }
+
+        let includeBackView = portraitQuickPickIncludeBackView
+        var initialMatches: Set<UUID> = []
+        var jobs: [PortraitQuickPickJob] = []
+        jobs.reserveCapacity(photoItems.count)
+
+        for item in photoItems {
+            if !forceRescan, let cached = portraitQuickPickCache[item.id] {
+                if cached.isPortrait && (includeBackView || cached.faceCount > 0) {
+                    initialMatches.insert(item.id)
+                }
+                continue
+            }
+            let thumbBox: SendableUIImageBox? = thumbnails[item.id].map { SendableUIImageBox(image: $0) }
+            jobs.append(PortraitQuickPickJob(
+                id: item.id,
+                url: item.url,
+                photoLocalIdentifier: item.photoLocalIdentifier,
+                cachedThumbnail: thumbBox
+            ))
+        }
+
+        portraitQuickPickDetectedIDs = initialMatches
+        let alreadyDone = photoItems.count - jobs.count
+        portraitQuickPickScannedCount = alreadyDone
+        portraitQuickPickTotalCount = photoItems.count
+
+        if jobs.isEmpty {
+            isPortraitQuickPickScanning = false
+            showToast(initialMatches.isEmpty ? "当前相册未检测到明显人像" : "人像特挑：已筛选出 \(initialMatches.count) 张人像")
+            return
+        }
+
+        isPortraitQuickPickScanning = true
+        portraitQuickPickTask = Task {
+            let photoIDs = jobs.compactMap(\.photoLocalIdentifier)
+            let cachingManagerBox = SendablePHCachingManagerBox(manager: PHCachingImageManager())
+            let targetSize = CGSize(width: 640, height: 640)
+            let phAssetsByLocalID: [String: SendablePHAssetBox]
+            if !photoIDs.isEmpty {
+                phAssetsByLocalID = await Task.detached(priority: .userInitiated) {
+                    let fetched = PHAsset.fetchAssets(withLocalIdentifiers: photoIDs, options: nil)
+                    var map: [String: SendablePHAssetBox] = [:]
+                    map.reserveCapacity(fetched.count)
+                    var allAssets: [PHAsset] = []
+                    allAssets.reserveCapacity(fetched.count)
+                    fetched.enumerateObjects { asset, _, _ in
+                        map[asset.localIdentifier] = SendablePHAssetBox(asset: asset)
+                        allAssets.append(asset)
+                    }
+                    let opts = PHImageRequestOptions()
+                    opts.deliveryMode = .fastFormat
+                    opts.resizeMode = .fast
+                    opts.isNetworkAccessAllowed = true
+                    cachingManagerBox.manager.startCachingImages(for: allAssets, targetSize: targetSize, contentMode: .aspectFit, options: opts)
+                    return map
+                }.value
+            } else {
+                phAssetsByLocalID = [:]
+            }
+            defer {
+                if !phAssetsByLocalID.isEmpty {
+                    cachingManagerBox.manager.stopCachingImagesForAllAssets()
+                }
+            }
+
+            let engine = PhotoFocusCullingEngine()
+            let maxConcurrency = 4
+            let flushBatchSize = 8
+            var pendingResults: [(UUID, QuickPortraitDetectionResult)] = []
+            pendingResults.reserveCapacity(flushBatchSize)
+
+            @MainActor func flushBatch() {
+                guard !pendingResults.isEmpty else { return }
+                for (id, res) in pendingResults {
+                    portraitQuickPickCache[id] = res
+                    if res.isPortrait && (includeBackView || res.faceCount > 0) {
+                        portraitQuickPickDetectedIDs.insert(id)
+                    } else {
+                        portraitQuickPickDetectedIDs.remove(id)
+                    }
+                }
+                portraitQuickPickScannedCount += pendingResults.count
+                pendingResults.removeAll(keepingCapacity: true)
+            }
+
+            var nextIdx = 0
+            await withTaskGroup(of: PortraitQuickPickOutcome?.self) { group in
+                @MainActor func enqueueOne() {
+                    guard nextIdx < jobs.count else { return }
+                    let job = jobs[nextIdx]
+                    nextIdx += 1
+                    let phAssetBox = job.photoLocalIdentifier.flatMap { phAssetsByLocalID[$0] }
+
+                    group.addTask(priority: .userInitiated) {
+                        guard !Task.isCancelled else { return nil }
+                        let cgImage: CGImage?
+                        if let cachedCG = job.cachedThumbnail?.image?.cgImage,
+                           max(cachedCG.width, cachedCG.height) >= 280 {
+                            cgImage = cachedCG
+                        } else if let phAssetBox {
+                            cgImage = await Self.requestQuickPortraitCGImage(
+                                for: phAssetBox.asset,
+                                manager: cachingManagerBox.manager,
+                                targetSize: targetSize
+                            )
+                        } else {
+                            cgImage = Self.loadQuickPortraitCGImageFromFile(url: job.url, maxPixelSize: 640)
+                        }
+
+                        guard let cgImage else {
+                            return PortraitQuickPickOutcome(
+                                id: job.id,
+                                result: QuickPortraitDetectionResult(isPortrait: false, faceCount: 0, largestFaceAreaRatio: 0, hasHumanBody: false)
+                            )
+                        }
+                        let res = engine.quickDetectPortrait(
+                            cgImage: cgImage,
+                            ignoreTinyPassersby: true,
+                            includeBackViewHumans: includeBackView
+                        )
+                        return PortraitQuickPickOutcome(id: job.id, result: res)
+                    }
+                }
+
+                for _ in 0..<min(maxConcurrency, jobs.count) {
+                    enqueueOne()
+                }
+
+                for await outcome in group {
+                    if Task.isCancelled || activeProject?.id != projectID || !isPortraitQuickPickActive {
+                        group.cancelAll()
+                        break
+                    }
+                    if let outcome {
+                        pendingResults.append((outcome.id, outcome.result))
+                        if pendingResults.count >= flushBatchSize {
+                            flushBatch()
+                        }
+                    }
+                    enqueueOne()
+                }
+            }
+
+            flushBatch()
+            guard !Task.isCancelled, activeProject?.id == projectID else { return }
+            isPortraitQuickPickScanning = false
+            let count = portraitQuickPickDetectedIDs.count
+            showToast(count == 0 ? "当前相册未检测到明显人像" : "人像特挑完成：共挑出 \(count) 张人像照片")
+        }
+    }
+
+    nonisolated private static func requestQuickPortraitCGImage(
+        for phAsset: PHAsset,
+        manager: PHCachingImageManager,
+        targetSize: CGSize
+    ) async -> CGImage? {
+        let options = PHImageRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.deliveryMode = .highQualityFormat
+        options.resizeMode = .fast
+
+        let box = await withCheckedContinuation { (continuation: CheckedContinuation<SendableCGImageBox, Never>) in
+            manager.requestImage(
+                for: phAsset,
+                targetSize: targetSize,
+                contentMode: .aspectFit,
+                options: options
+            ) { image, _ in
+                continuation.resume(returning: SendableCGImageBox(image: image?.cgImage))
+            }
+        }
+        return box.image
+    }
+
+    nonisolated private static func loadQuickPortraitCGImageFromFile(url: URL, maxPixelSize: Int) -> CGImage? {
+        let didAccess = url.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess { url.stopAccessingSecurityScopedResource() }
+        }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary)
     }
 
     public var currentMediaIndexInBin: Int? {
@@ -882,6 +1132,8 @@ public final class DarkroomViewModel {
         filterState = .init()
         activePersonFilterName = nil
         activePersonFilterAssetIDs = nil
+        clearPortraitQuickPick()
+        portraitQuickPickCache.removeAll()
         folderBookmarksByKey = loadedProject.folderBookmarks
 
         var restoredItems: [MediaBinItem] = []
@@ -1052,6 +1304,8 @@ public final class DarkroomViewModel {
         selectedWorkspaceClipID = nil
         activePersonFilterName = nil
         activePersonFilterAssetIDs = nil
+        clearPortraitQuickPick()
+        portraitQuickPickCache.removeAll()
         workspacePlayheadSeconds = 0
         workspaceUndoStack = []
         workspaceRedoStack = []

@@ -88,6 +88,11 @@ struct MediaBinView: View {
                     .padding(.horizontal, 14)
             }
 
+            if viewModel.isPortraitQuickPickActive {
+                portraitQuickPickBanner
+                    .padding(.horizontal, 14)
+            }
+
             if viewModel.mediaItems.isEmpty {
                 emptyMediaBinView
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -198,6 +203,92 @@ struct MediaBinView: View {
 
     // MARK: - Toolbars
 
+    private var portraitQuickPickBanner: some View {
+        let count = viewModel.filteredAndSortedItems.count
+        return VStack(spacing: 6) {
+            HStack(spacing: 7) {
+                Image(systemName: "person.crop.rectangle.stack.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(VeyoTheme.accent)
+
+                if viewModel.isPortraitQuickPickScanning {
+                    Text("人像特挑中 \(viewModel.portraitQuickPickScannedCount)/\(viewModel.portraitQuickPickTotalCount) · 已挑出 \(count) 张")
+                        .font(.caption.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                        .lineLimit(1)
+                } else {
+                    Text("人像特挑：共 \(count) 张人像")
+                        .font(.caption.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(VeyoTheme.textPrimary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    viewModel.setPortraitQuickPickIncludeBackView(!viewModel.portraitQuickPickIncludeBackView)
+                } label: {
+                    Text(viewModel.portraitQuickPickIncludeBackView ? "含背影 ✓" : "含背影")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(viewModel.portraitQuickPickIncludeBackView ? VeyoTheme.onAccent : VeyoTheme.textSecondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(
+                            viewModel.portraitQuickPickIncludeBackView ? VeyoTheme.accent : VeyoTheme.controlSurface,
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
+
+                if let first = viewModel.filteredAndSortedItems.first {
+                    Button {
+                        Task {
+                            await viewModel.selectAndDevelop(item: first)
+                        }
+                    } label: {
+                        Text("仅修人像")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(VeyoTheme.onAccent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(VeyoTheme.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    viewModel.clearPortraitQuickPick()
+                } label: {
+                    Text("退出")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(VeyoTheme.textSecondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(VeyoTheme.controlSurface, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if viewModel.isPortraitQuickPickScanning && viewModel.portraitQuickPickTotalCount > 0 {
+                ProgressView(
+                    value: Double(viewModel.portraitQuickPickScannedCount),
+                    total: Double(viewModel.portraitQuickPickTotalCount)
+                )
+                .tint(VeyoTheme.accent)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(VeyoTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(VeyoTheme.accent.opacity(0.6), lineWidth: 1)
+        )
+    }
+
     private func activePersonFilterBanner(personName: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "person.crop.circle.badge.checkmark")
@@ -307,6 +398,44 @@ struct MediaBinView: View {
                                 active ? VeyoTheme.activePill : VeyoTheme.controlSurface,
                                 in: Capsule()
                             )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if viewModel.mediaItems.contains(where: { $0.assetType == .photo }) {
+                    let active = viewModel.isPortraitQuickPickActive
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        viewModel.togglePortraitQuickPick()
+                    } label: {
+                        HStack(spacing: 4) {
+                            if viewModel.isPortraitQuickPickScanning {
+                                ProgressView()
+                                    .scaleEffect(0.6)
+                                    .tint(VeyoTheme.onAccent)
+                            } else {
+                                Image(systemName: "person.crop.rectangle.stack")
+                                    .font(.system(size: 10, weight: .bold))
+                            }
+                            Text(
+                                viewModel.isPortraitQuickPickScanning && viewModel.portraitQuickPickTotalCount > 0
+                                    ? "人像 \(viewModel.portraitQuickPickScannedCount)/\(viewModel.portraitQuickPickTotalCount)"
+                                    : "人像特挑"
+                            )
+                            .monospacedDigit()
+                            .lineLimit(1)
+                        }
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(active ? VeyoTheme.onAccent : VeyoTheme.accent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(
+                            active ? VeyoTheme.accent : VeyoTheme.controlSurface,
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().stroke(active ? Color.clear : VeyoTheme.accent.opacity(0.45), lineWidth: 1)
+                        )
                     }
                     .buttonStyle(.plain)
                 }
@@ -792,6 +921,7 @@ struct MediaBinView: View {
                 viewModel.filterState.availabilityFilter = .all
                 viewModel.filterState.ratingFilter = nil
                 viewModel.clearPersonFilter()
+                viewModel.clearPortraitQuickPick()
             }
             .buttonStyle(.bordered)
             .tint(VeyoTheme.accent)

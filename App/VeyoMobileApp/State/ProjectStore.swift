@@ -7,9 +7,9 @@ import VeyoMobileCore
 /// Deleting a project removes only its index and thumbnail cache — never user media files.
 @MainActor
 public enum ProjectStore {
-    private static let maxThumbnailsPerProject = 200
-    private static let maxThumbnailPixelSide: CGFloat = 320
-    private static let jpegQuality: CGFloat = 0.55
+    nonisolated private static let maxThumbnailsPerProject = 200
+    nonisolated private static let maxThumbnailPixelSide: CGFloat = 320
+    nonisolated private static let jpegQuality: CGFloat = 0.55
 
     private static var projectsDirectory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -19,7 +19,7 @@ public enum ProjectStore {
         return dir
     }
 
-    private static var thumbnailsRootDirectory: URL {
+    nonisolated private static var thumbnailsRootDirectory: URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let dir = base.appendingPathComponent("VeyoThumbnails", isDirectory: true)
@@ -31,13 +31,13 @@ public enum ProjectStore {
         projectsDirectory.appendingPathComponent("\(id.uuidString).veyoproj.json")
     }
 
-    private static func thumbnailDirectory(for projectID: UUID) -> URL {
+    nonisolated private static func thumbnailDirectory(for projectID: UUID) -> URL {
         let dir = thumbnailsRootDirectory.appendingPathComponent(projectID.uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
 
-    private static func thumbnailFileURL(projectID: UUID, entryID: UUID) -> URL {
+    nonisolated private static func thumbnailFileURL(projectID: UUID, entryID: UUID) -> URL {
         thumbnailDirectory(for: projectID).appendingPathComponent("\(entryID.uuidString).jpg")
     }
 
@@ -124,7 +124,7 @@ public enum ProjectStore {
 
     // MARK: - Bounded Compressed Thumbnail Cache
 
-    public static func saveThumbnail(_ image: UIImage, projectID: UUID, entryID: UUID) {
+    nonisolated public static func saveThumbnail(_ image: UIImage, projectID: UUID, entryID: UUID) {
         let resized = downscale(image, maxSide: maxThumbnailPixelSide)
         guard let data = resized.jpegData(compressionQuality: jpegQuality) else { return }
         let url = thumbnailFileURL(projectID: projectID, entryID: entryID)
@@ -132,13 +132,13 @@ public enum ProjectStore {
         trimThumbnailCacheIfNeeded(projectID: projectID)
     }
 
-    public static func loadThumbnail(projectID: UUID, entryID: UUID) -> UIImage? {
+    nonisolated public static func loadThumbnail(projectID: UUID, entryID: UUID) -> UIImage? {
         let url = thumbnailFileURL(projectID: projectID, entryID: entryID)
         guard let data = try? Data(contentsOf: url) else { return nil }
         return UIImage(data: data)
     }
 
-    public static func deleteThumbnail(projectID: UUID, entryID: UUID) {
+    nonisolated public static func deleteThumbnail(projectID: UUID, entryID: UUID) {
         let url = thumbnailFileURL(projectID: projectID, entryID: entryID)
         try? FileManager.default.removeItem(at: url)
     }
@@ -156,7 +156,7 @@ public enum ProjectStore {
         return nil
     }
 
-    private static func downscale(_ image: UIImage, maxSide: CGFloat) -> UIImage {
+    nonisolated private static func downscale(_ image: UIImage, maxSide: CGFloat) -> UIImage {
         let w = image.size.width
         let h = image.size.height
         let longest = max(w, h)
@@ -169,7 +169,7 @@ public enum ProjectStore {
         }
     }
 
-    private static func trimThumbnailCacheIfNeeded(projectID: UUID) {
+    nonisolated private static func trimThumbnailCacheIfNeeded(projectID: UUID) {
         let fm = FileManager.default
         let dir = thumbnailDirectory(for: projectID)
         guard let files = try? fm.contentsOfDirectory(
